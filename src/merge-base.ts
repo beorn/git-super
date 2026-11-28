@@ -93,7 +93,18 @@ function objectExists(root: string, revision: string): boolean {
 function isAncestor(root: string, ancestor: string, descendant: string): boolean {
   const result = tryGit(root, ["merge-base", "--is-ancestor", ancestor, descendant])
   if (result.exitCode === 0) return true
-  if (result.exitCode === 1) return false
+  if (result.exitCode === 1) {
+    // 39361: a shallow clone hides every commit past .git/shallow, so its "no" can be a lie (2026-11-28: a
+    // `git fetch --depth=1` turned /hh/hightea shallow and merged commits read as unmerged). A "yes" stays true.
+    if (runGit(root, ["rev-parse", "--is-shallow-repository"]).trim() === "true") {
+      throw new Error(
+        `git super: ${root} is a shallow clone, so it cannot answer whether ${ancestor} is an ancestor of ` +
+          `${descendant} (history past .git/shallow is hidden). Run 'git fetch --unshallow origin' there; never ` +
+          "pass --depth to a fetch in a shared clone.",
+      )
+    }
+    return false
+  }
   throw gitError(root, ["merge-base", "--is-ancestor", ancestor, descendant], result.exitCode, result.stderr)
 }
 
