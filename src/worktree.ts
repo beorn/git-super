@@ -2558,6 +2558,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
               const { dev, ino } = lstatSync(stagingPath, { bigint: true })
               // The sibling survives a partial phase-two walk. A failed native reply
               // still takes the restore path above this boundary and creates no proof.
+              // No fsync is needed for safety: missing or torn proof keeps the stage.
               writeFileSync(
                 proof,
                 JSON.stringify({ path: resolvedPath, gitDir, device: String(dev), inode: String(ino) }) + "\n",
