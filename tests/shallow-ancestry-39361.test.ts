@@ -16,6 +16,7 @@ import { advanceRepository, canonicalTmpdir, createRepository, git } from "./fix
 describe("merge-base in a full clone turned shallow (39361)", () => {
   const roots: string[] = []
   afterEach(() => {
+    // raw-delete-allow: test-owned mkdtemp scratch under the canonical tmpdir
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
   })
 
