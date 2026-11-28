@@ -506,7 +506,6 @@ describe("retention custody scan — gate 5 (#27443(b))", () => {
     const sidecarDir = tmp("git-super-custody-label-sidecars-")
     const component = await componentOf(fixture.atRisk, sidecarDir, "owned")
     const scan = await scanCustody(fixture.root, [component], fixture.stores, [], { sidecarDir })
-    if (kind === "disjoint histories") console.error("DETAIL " + scan.detail)
     // The full-closure algorithm: stores by realpath, refs by name, each ref's full closure in its own store (honouring
     // that store's replace refs, as the generic runner does); the first ref whose closure holds an OID is its witness.
     // #35062 (@cto 34920-shared-index-ruling-1931 §1): only independent commit tips are ranked (per store, the first
