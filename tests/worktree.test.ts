@@ -237,6 +237,9 @@ describe("createGitWorktreeStore", () => {
       expect((await store.list()).some((row) => row.path === target)).toBe(false)
       expect(lines).toContainEqual(expect.stringContaining(`${target}: native removal verified;`))
       expect(lines).toContainEqual(expect.stringContaining(`staging deletion in flight at ${dirname(pendingPath!)}`))
+      expect(JSON.parse(readFileSync(`${dirname(pendingPath!)}.native-removed.json`, "utf8"))).toMatchObject({
+        path: target,
+      })
       expect(lines.some((line) => line.includes("remainder cleanup completed"))).toBe(false)
     } finally {
       resume.resolve()
@@ -246,6 +249,42 @@ describe("createGitWorktreeStore", () => {
     }
     expect(lines.filter((line) => line.includes("native removal verified;"))).toHaveLength(1)
     expect(lines.filter((line) => line.includes("remainder cleanup completed"))).toHaveLength(1)
+    expect(existsSync(`${dirname(pendingPath!)}.native-removed.json`)).toBe(false)
+  })
+
+  /** The native process reply can fail after Git has removed the registration. */
+  it("restores bytes without a cleanup marker when the native removal reply is lost", async () => {
+    const root = await mkdtemp(join(canonicalTmpdir(), "git-super-lost-removal-reply-"))
+    try {
+      const repo = join(root, "repo")
+      createRepository(repo, "tracked.txt", "committed fixture\n")
+      const target = join(root, "target")
+      const native = createLocalGitProcess()
+      let removed = false
+      const store = createGitWorktreeStore({
+        repo,
+        gitProcess: {
+          async run(request) {
+            const result = await native.run(request)
+            if (request.args[0] !== "worktree" || request.args[1] !== "remove") return result
+            expect(result.code).toBe(0)
+            removed = true
+            return { code: 1, stdout: "", stderr: "fixture lost the native removal reply" }
+          },
+        },
+      })
+      await store.add({ kind: "detached", path: target, ref: "HEAD" })
+      await writeFile(join(target, "unique.txt"), "recoverable work\n")
+
+      await expect(store.remove(target)).rejects.toThrow("fixture lost the native removal reply")
+
+      expect(removed).toBe(true)
+      expect((await store.list()).some((row) => row.path === target)).toBe(false)
+      expect(readFileSync(join(target, "unique.txt"), "utf8")).toBe("recoverable work\n")
+      expect(readdirSync(join(root, ".trash"))).toEqual([])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 
   it("does not restore a verified removal when its progress report sink throws", async () => {
@@ -264,9 +303,12 @@ describe("createGitWorktreeStore", () => {
       await expect(store.remove(target)).rejects.toThrow("progress sink failed")
       expect(existsSync(target)).toBe(false)
       expect((await store.list()).some((row) => row.path === target)).toBe(false)
-      const staged = readdirSync(join(root, ".trash"))
+      const trash = join(root, ".trash")
+      const staged = readdirSync(trash, { withFileTypes: true }).filter((entry) => entry.isDirectory())
       expect(staged).toHaveLength(1)
-      expect(readFileSync(join(root, ".trash", staged[0]!, "tracked.txt"), "utf8")).toBe("preserved bytes\n")
+      const remainder = join(trash, staged[0]!.name)
+      expect(readFileSync(join(remainder, "tracked.txt"), "utf8")).toBe("preserved bytes\n")
+      expect(JSON.parse(readFileSync(`${remainder}.native-removed.json`, "utf8"))).toMatchObject({ path: target })
       const lease = tryAcquireFlock(join(repo, ".git/yrd-worktree-mutations/writer.lock"))
       expect(lease).not.toBeNull()
       lease?.release()

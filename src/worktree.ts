@@ -1850,6 +1850,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         }
       }
       let stagingPath: string | undefined
+      let stagingProof: string | undefined
       let nativeRemovalVerified = false
       let stagingRemainder = false
       let borrowed: Readonly<{ borrowers: readonly string[] }> | undefined
@@ -2551,6 +2552,22 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           }
           nativeRemovalVerified = true
           markPhase("gitWorktreeRemove", removeStarted)
+          if (stagingPath !== undefined) {
+            const proof = `${stagingPath}.native-removed.json`
+            try {
+              const { dev, ino } = lstatSync(stagingPath, { bigint: true })
+              // The sibling survives a partial phase-two walk. A failed native reply
+              // still takes the restore path above this boundary and creates no proof.
+              writeFileSync(
+                proof,
+                JSON.stringify({ path: resolvedPath, gitDir, device: String(dev), inode: String(ino) }) + "\n",
+                { flag: "wx", mode: 0o600 },
+              )
+              stagingProof = proof
+            } catch (error) {
+              console.warn(`git-super: could not record verified staged removal at '${proof}': ${String(error)}`)
+            }
+          }
         } catch (error) {
           if (stagingPath !== undefined && existsSync(stagingPath)) {
             let retainedStaging = stagingPath
@@ -2650,6 +2667,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
               `${path}: staging deletion in flight at ${stagingPath}; individual leaf operations awaited`,
             )
             await deleteStagedTree(stagingPath, execution)
+            if (stagingProof !== undefined) rmSync(stagingProof, { force: true })
             try {
               checkRemovalExecution(execution)
               await rmdir(dirname(stagingPath))
