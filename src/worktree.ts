@@ -16,7 +16,7 @@ import {
 import { createHash, randomUUID } from "node:crypto"
 import { spawnSync } from "node:child_process"
 import { setTimeout as delay } from "node:timers/promises"
-import { appendFile, lstat, readFile, rmdir, writeFile } from "node:fs/promises"
+import { appendFile, lstat, readFile, rm, rmdir, writeFile } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { tmpdir } from "node:os"
@@ -2668,7 +2668,10 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
               `${path}: staging deletion in flight at ${stagingPath}; individual leaf operations awaited`,
             )
             await deleteStagedTree(stagingPath, execution)
-            if (stagingProof !== undefined) rmSync(stagingProof, { force: true })
+            if (stagingProof !== undefined) {
+              checkRemovalExecution(execution)
+              await rm(stagingProof, { force: true })
+            }
             try {
               checkRemovalExecution(execution)
               await rmdir(dirname(stagingPath))
