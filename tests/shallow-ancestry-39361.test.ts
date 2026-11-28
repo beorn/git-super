@@ -1,4 +1,8 @@
 /**
+ * @failure  a full clone turned shallow by `git fetch --depth=1` answers "not an ancestor" for merged history
+ * @level    l2
+ * @consumer hh 39361 (2026-11-28 /hh/hightea shallow incident): git super merge-base landed checks
+ * @testonly none
  * @reach fs-walk <fixture-only: shallow clone of a mkdtempSync origin>
  */
 import { mkdtempSync, rmSync } from "node:fs"
