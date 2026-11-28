@@ -283,6 +283,7 @@ describe("createGitWorktreeStore", () => {
       expect(readFileSync(join(target, "unique.txt"), "utf8")).toBe("recoverable work\n")
       expect(readdirSync(join(root, ".trash"))).toEqual([])
     } finally {
+      // raw-delete-allow: root is this test's fresh mkdtemp fixture, never a caller-supplied worktree.
       await rm(root, { recursive: true, force: true })
     }
   })
