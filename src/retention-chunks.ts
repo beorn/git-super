@@ -27,12 +27,13 @@ import {
   type RetentionBatchOptions,
   type RetentionBatchResult,
 } from "./retention-batch.ts"
+import { BATCH_ESTATE_BOUNDS } from "./retention-estate.ts"
 
 export type RetentionChunkOptions = RetentionBatchOptions &
   Readonly<{
     /** Entries proved-and-retired per call. Default 50: small enough that one chunk's proofs fit a share of the budget. */
     chunkSize?: number
-    /** Total time across every chunk, monotonic-checked before each chunk starts. Absent means unbounded. */
+    /** Total time across discovery and proof in every chunk. Absent means unbounded. */
     deadlineMs?: number
     /**
      * The rotating start. One JSON object, `{ "lastExamined": "<entry path>" }`, rewritten atomically after each chunk.
@@ -160,16 +161,22 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
     const slice = reprove ?? ordered.slice(at, at + chunkSize)
     reprove = undefined
     const chunksLeft = Math.max(1, Math.ceil((ordered.length - at) / chunkSize))
-    // Fair share of what is left, never less than a chunk can use, never more than the whole remainder.
-    const chunkBudget = Math.min(left, Math.max(MIN_CHUNK_MS, Math.floor(left / chunksLeft)))
     // #34127: only the first chunk ages `.retired`, so one run ages once and reports one row per directory.
     const { retiredMaxAgeMs, ...perChunk } = options
-    const chunk = await retireRetainedBatch({
-      ...perChunk,
-      ...(chunks.length === 0 && retiredMaxAgeMs !== undefined ? { retiredMaxAgeMs } : {}),
-      entries: slice,
-      proofDeadlineMs: chunkBudget,
-    })
+    const scanBounds = options.scanBounds ?? BATCH_ESTATE_BOUNDS
+    const chunk = await retireRetainedBatch(
+      {
+        ...perChunk,
+        ...(chunks.length === 0 && retiredMaxAgeMs !== undefined ? { retiredMaxAgeMs } : {}),
+        entries: slice,
+        scanBounds: { ...scanBounds, scanMs: Math.min(left, scanBounds.scanMs) },
+      },
+      (scanFinishedAt) => {
+        // Discovery uses the run's time. Divide the remaining proof time only after it finishes.
+        const proofTimeLeft = deadline === undefined ? Number.POSITIVE_INFINITY : Math.max(0, deadline - scanFinishedAt)
+        return Math.min(proofTimeLeft, Math.max(MIN_CHUNK_MS, Math.floor(proofTimeLeft / chunksLeft)))
+      },
+    )
     chunks.push(chunk)
     rows.push(...chunk.rows)
     examined += chunk.rows.length

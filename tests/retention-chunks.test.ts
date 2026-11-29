@@ -25,10 +25,15 @@ import {
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { tryAcquireFlock } from "@bearly/flock"
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { runCli } from "../src/cli.ts"
 import { retireRetainedBatchInChunks, type RetentionChunkOptions } from "../src/retention-chunks.ts"
 import { scanEstate } from "../src/retention-estate.ts"
+
+vi.mock("../src/retention-estate.ts", async (importOriginal) => {
+  const estate = await importOriginal<typeof import("../src/retention-estate.ts")>()
+  return { ...estate, scanEstate: vi.fn(estate.scanEstate) }
+})
 
 const environment: NodeJS.ProcessEnv = {
   ...process.env,
@@ -172,6 +177,25 @@ describe("chunked retained retirement (#34127)", () => {
     const cursor = JSON.parse(readFileSync(cursorFile, "utf8")) as { lastExamined: string }
     expect(result.nextCursor).toBe(cursor.lastExamined)
   }, 120_000)
+
+  it("charges slow discovery to the run while leaving a proof slice for the first entry", async () => {
+    const clock = { now: 0 }
+    const estate = await vi.importActual<typeof import("../src/retention-estate.ts")>("../src/retention-estate.ts")
+    vi.mocked(scanEstate).mockImplementationOnce(async (...args) => {
+      const snapshot = await estate.scanEstate(...args)
+      clock.now = 40_000
+      return snapshot
+    })
+    const result = await retireRetainedBatchInChunks(
+      options({
+        apply: false,
+        deadlineMs: 55_000,
+        monotonic: () => clock.now,
+      }),
+    )
+    expect(result.chunks[0]?.rows[0]?.outcome, result.chunks[0]?.stopped).toBe("would-retire")
+    expect(result.chunks[0]?.preliminaryEntryTimings?.[result.chunks[0]?.rows[0]?.entry ?? ""]?.sliceMs).toBe(15_000)
+  })
 
   it("the next run begins after the cursor and wraps, so a kept head cannot starve the tail", async () => {
     const cursorFile = join(fixtureRoot, "cursor.json")

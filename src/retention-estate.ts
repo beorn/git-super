@@ -52,12 +52,6 @@ export const BATCH_ESTATE_BOUNDS: EstateScanBounds = { maxAlternatesFiles: 300_0
  * alone, which any writer can set back.
  */
 export interface EstateWalkRecord {
-  /**
-   * Every directory the walk read, by path: `ino:mtimeMs:ctimeMs`, taken before it was read. The lease window no
-   * longer re-stats this set (#33010: 10,132,305 directories cost 560 s), but it is still the walk's own proof that
-   * a bounded pool visited exactly the nodes a serial walk does.
-   */
-  readonly dirs: Map<string, string>
   /** Every reached object directory's `info/alternates`, by path: `ino:size:ctimeMs`, or `absent`. */
   readonly alternates: Map<string, string>
   /** Every `objects` symlink the walk met, by path: its resolved target. */
@@ -67,7 +61,7 @@ export interface EstateWalkRecord {
 }
 
 export function newEstateWalkRecord(): EstateWalkRecord {
-  return { dirs: new Map(), alternates: new Map(), objectLinks: new Map(), registries: new Map() }
+  return { alternates: new Map(), objectLinks: new Map(), registries: new Map() }
 }
 
 function fileStamp(path: string): string {
@@ -90,15 +84,10 @@ function registryDigest(dir: string): string {
   return hash.digest("hex")
 }
 
-// The walk's own copy of those three stamps, and of the canonical/object-dir reads, in async form. A `*Sync` call made
+// The walk's own copy of the file and registry stamps, and of the canonical/object-dir reads, in async form. A `*Sync` call made
 // from inside an async worker blocks the one thread every worker shares, so the pool still ran at about two cores: the
 // first concurrent version scanned the whole estate in 346 s that way, against a 180 s target (#34272). `estateDelta`
 // keeps the sync forms above — it runs after the scan, on the apply path, and is not what a dry-run waits for.
-async function dirStampAsync(path: string): Promise<string> {
-  const stamp = await lstatAsync(path)
-  return `${stamp.ino}:${stamp.mtimeMs}:${stamp.ctimeMs}`
-}
-
 async function fileStampAsync(path: string): Promise<string> {
   // ENOENT is handled here, in words, rather than left to `throwIfNoEntry` on the promises API (@cto 7a5c26cd B3): the
   // package also supports a Node whose promises option I have not verified, and "absent" must not rest on a quirk.
@@ -439,15 +428,11 @@ export async function scanEstate(
   const visit = async (current: string): Promise<void> => {
     let entries
     try {
-      const stamp = await dirStampAsync(current)
-      if (record !== undefined) record.dirs.set(current, stamp)
       entries = await readdir(current, { withFileTypes: true })
     } catch (error) {
-      // A recorded walk (a retirement batch) tolerates a directory that vanished after its parent listed it: it lends
-      // nothing now, and if it was moved into a directory already read, that directory's stamp moved, so the
-      // lease-held estateDelta re-reads it and finds the store (#33010). An unrecorded walk has no such check.
+      // A recorded walk tolerates a vanished child. It lends nothing at that path and the held delta checks known
+      // stores and discovers new ones within its bounded search (#33010).
       if (record !== undefined && (error as NodeJS.ErrnoException).code === "ENOENT" && !roots.includes(current)) {
-        record.dirs.delete(current)
         vanishedDuringWalk += 1
         return
       }

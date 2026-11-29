@@ -565,7 +565,10 @@ function borrowerOrder(
   return ordered
 }
 
-export async function retireRetainedBatch(options: RetentionBatchOptions): Promise<RetentionBatchResult> {
+export async function retireRetainedBatch(
+  options: RetentionBatchOptions,
+  proofBudgetAfterScan?: (scanFinishedAt: number) => number,
+): Promise<RetentionBatchResult> {
   const apply = options.apply === true
   const borrowerScanRoots = [...new Set([...options.namespaceRoots, ...(options.borrowerNamespaceRoots ?? [])])]
   const monotonic = options.monotonic ?? (() => performance.now())
@@ -576,9 +579,9 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
   const batchStarted = monotonic()
   const proofStartWall = batchStarted
   const budget = options.holdBudgetMs ?? 60_000
-  // In the verifier's default clock domain (Date.now), so the same absolute value bounds both the batch loop and the
-  // custody walks inside each proof.
-  const proofDeadline = options.proofDeadlineMs === undefined ? undefined : monotonic() + options.proofDeadlineMs
+  // The direct batch uses its own proof budget. A chunked run assigns a slice from its remaining time after discovery.
+  let proofBudgetMs = options.proofDeadlineMs
+  let proofDeadline = proofBudgetMs === undefined ? undefined : monotonic() + proofBudgetMs
   const proofDeadlinePassed = (): boolean => proofDeadline !== undefined && monotonic() >= proofDeadline
   const root = realpathSync(options.root)
   const common = realpathSync(options.common)
@@ -737,10 +740,15 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
   const record = newEstateWalkRecord()
   const scanStarted = monotonic()
   const scan = await scanEstate(borrowerScanRoots, entries, options.scanBounds ?? BATCH_ESTATE_BOUNDS, Date.now, record)
+  const scanFinished = monotonic()
+  if (proofBudgetAfterScan !== undefined) {
+    proofBudgetMs = proofBudgetAfterScan(scanFinished)
+    proofDeadline = scanFinished + proofBudgetMs
+  }
   const scanSummary = {
     status: scan.status,
     detail: scan.detail,
-    ms: Math.round(monotonic() - scanStarted),
+    ms: Math.round(scanFinished - scanStarted),
     alternatesFiles: scan.alternatesFiles,
     excluded: scan.danglingAlternates.length,
   }
@@ -928,7 +936,7 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
       entryTiming.endMs = monotonic() - batchStarted
       kept.set(
         entry,
-        `unproved: the batch proof deadline (${String(options.proofDeadlineMs)} ms) passed before this entry's proof began; select it again in a later batch`,
+        `unproved: the batch proof deadline (${String(proofBudgetMs)} ms) passed before this entry's proof began; select it again in a later batch`,
       )
       continue
     }
@@ -959,7 +967,7 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
         monotonic() >= share.deadline &&
         proof.verdict === "unknown"
       const slice = sliced
-        ? ` (entry proof slice of ${String(share.ms)} ms of the ${String(options.proofDeadlineMs)} ms batch budget)`
+        ? ` (entry proof slice of ${String(share.ms)} ms of the ${String(proofBudgetMs)} ms batch budget)`
         : ""
       kept.set(entry, `${proof.verdict}: ${proof.reasons.join("; ")}${slice}`)
     }
@@ -1026,7 +1034,7 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
   for (const [entry, reason] of kept) rows.set(entry, { entry, outcome: "kept", reason })
   // A proof the deadline cut short already reads `unknown` in its own row; this names the cut for the whole batch.
   const deadlineStop = proofDeadlinePassed()
-    ? `proof-deadline: the batch proof deadline (${String(options.proofDeadlineMs)} ms) passed during the preliminary proofs; ${String(notStarted)} entr(ies) were not started and any proof still running was kept unknown`
+    ? `proof-deadline: the batch proof deadline (${String(proofBudgetMs)} ms) passed during the preliminary proofs; ${String(notStarted)} entr(ies) were not started and any proof still running was kept unknown`
     : undefined
 
   // Every Git owner of a reached object directory outside the batch, plus registry holders: their EXISTING writer
@@ -1091,10 +1099,11 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
   // cannot create, move or empty an outside object directory, and an outside borrower INTO a removal already blocks
   // that entry on its own (survivorIntoRemoval) — so the batch continues with the proved ones.
   const identityUnknown = new Map<string, string[]>()
+  // Restrict the edges to this borrower once, then test the smaller set against unproved lenders.
   for (const entry of entries) {
-    const lenders = unproved.filter((objects) =>
-      scan.borrowers.some((edge) => within(entry, edge.borrower) && within(objects, edge.target)),
-    )
+    if (unproved.length === 0) break
+    const borrowed = scan.borrowers.filter((edge) => within(entry, edge.borrower))
+    const lenders = unproved.filter((objects) => borrowed.some((edge) => within(objects, edge.target)))
     if (lenders.length === 0) continue
     identityUnknown.set(entry, lenders)
     kept.set(

@@ -401,8 +401,8 @@ describe("retention estate scan — gate 3 (#27443(b))", async () => {
       expect(concurrent.borrowers.map((edge) => edge.target)).toContain(store)
 
       expect(canonicalEstateScan(concurrent)).toBe(canonicalEstateScan(serial))
-      // The lease-held delta re-stats what the walk recorded, so the record must match entry for entry too.
-      for (const field of ["dirs", "alternates", "objectLinks", "registries"] as const) {
+      // The evidence used by the held delta must match entry for entry too.
+      for (const field of ["alternates", "objectLinks", "registries"] as const) {
         expect([...concurrentRecord[field].entries()].sort()).toEqual([...serialRecord[field].entries()].sort())
       }
       expect((await estateDelta(concurrentRecord, concurrent, { selected: [] })).status).toBe("unchanged")
