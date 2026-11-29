@@ -5,6 +5,7 @@ import { basename, dirname, join, sep } from "node:path"
 import { acquireExclusive, isExclusiveBusy, type WriterLock } from "./exclusive.ts"
 import { cleanGitRepositoryEnvironment } from "./git.ts"
 import { createLocalGitProcess, type GitProcess } from "./process.ts"
+import { trackRetainedPreparation } from "./retained-preparation.ts"
 import {
   manifest,
   metadataFileDigest,
@@ -394,7 +395,14 @@ export async function compactRetainedModules(
   options: CompactionOptions,
 ): Promise<CompactionResult> {
   if (proof.retained === null) return { status: "skipped" }
-  const retained = proof.retained
+  return await trackRetainedPreparation(options.common, compactRetainedModulesUnwatched(proof, proof.retained, options))
+}
+
+async function compactRetainedModulesUnwatched(
+  proof: RetainedCopyProof,
+  retained: string,
+  options: CompactionOptions,
+): Promise<CompactionResult> {
   try {
     if (!(await compactionStat(retained, options.execution))) {
       throw Object.assign(new Error(`retained copy ${retained} is missing; compaction refused`), {

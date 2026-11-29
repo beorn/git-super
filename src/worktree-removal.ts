@@ -33,6 +33,7 @@ import { readCommitSubmodules, readPrivateSubmodules, type SelectedCommitSubmodu
 import type { PrivateGitProjection } from "./private-git-projection.ts"
 import { alternatesLineage, alternatesLineageSync } from "./alternates.ts"
 import { storeRemote } from "./module-store-custody.ts"
+import { awaitRetainedPreparations } from "./retained-preparation.ts"
 import { validateExcludedSubmodules, withGitTimeout } from "./git.ts"
 import type { GitProcess } from "./process.ts"
 import type { ConsultedRepository, NotCompared } from "./diff.ts"
@@ -1939,6 +1940,9 @@ async function guardRetainedBorrowers(
   for (const name of registrations) {
     const registration = join(registry, name)
     let retained = registration
+    // A copy this process is still compacting holds a transient `packed-refs.lock`; its holder is this
+    // very store, so join that work before reading a lock as a barrier (hh 38712).
+    await awaitRetainedPreparations(common)
     try {
       const record = readRetainedPointer(registration)
       retained = record.retained
