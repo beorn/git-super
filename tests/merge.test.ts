@@ -5017,6 +5017,85 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
     expect(git(fixture.product, "status", "--porcelain=v1")).toBe("")
   })
 
+  /** @failure #39580: retaining a composed pin is a network push, but it ran under the merge's 30 s per-call bound,
+   *          so a slow push to the component remote was killed and the merge refused as gitlink-compose-unavailable
+   *          with "terminated by signal SIGTERM"; a rerun then succeeded. */
+  it("gives the pin push a network bound beyond the per-call bound, so a slow push still retains (39580)", async () => {
+    const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-slow-pin-push-"))
+    roots.push(fixtureRoot)
+    const fixture = createProductFixture(fixtureRoot)
+    const pins = divergedAlphaPins(
+      fixture,
+      [["main-side.ts", "export const main = 1\n"]],
+      [["change-side.ts", "export const change = 1\n"]],
+    )
+    // The component remote takes 2.5 s to accept any push: longer than this merge's 1.5 s per-call bound.
+    const hooks = join(fixture.alpha, git(fixture.alpha, "rev-parse", "--git-path", "hooks"))
+    mkdirSync(hooks, { recursive: true })
+    writeFileSync(join(hooks, "pre-receive"), "#!/bin/sh\nsleep 2.5\ncat >/dev/null\n")
+    chmodSync(join(hooks, "pre-receive"), 0o755)
+    const local = createLocalGitProcess()
+    const pushBounds: (number | undefined)[] = []
+
+    const result = await superMerge({
+      repo: fixture.product,
+      commit: pins.candidate,
+      timeoutMs: 1_500,
+      git: {
+        run: async (request) => {
+          if (request.args[0] === "push") pushBounds.push(request.timeoutMs)
+          return local.run(request)
+        },
+      },
+    })
+
+    expect(result).toMatchObject({ state: "updated", partial: false })
+    const composed = result.gitlinks.find((row) => row.path === "packages/alpha")?.recordedPin ?? ""
+    expect(retainedPins(fixture.alpha)).toContain(`refs/git-super/pins/${composed}`)
+    // The push alone got the network bound; the merge's own per-call bound stayed in force everywhere else.
+    expect(pushBounds).toEqual([120_000])
+  }, 30_000)
+
+  /** @failure #39580: a pin push the merge's bound stopped read as a foreign "native Git terminated by signal SIGTERM",
+   *          sending the operator after a killer that was git-super's own timeout. */
+  it("names a timed-out pin push as a timeout with its bound, never a bare SIGTERM (39580)", async () => {
+    const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-timed-out-pin-push-"))
+    roots.push(fixtureRoot)
+    const fixture = createProductFixture(fixtureRoot)
+    const pins = divergedAlphaPins(
+      fixture,
+      [["main-side.ts", "export const main = 1\n"]],
+      [["change-side.ts", "export const change = 1\n"]],
+    )
+    const local = createLocalGitProcess()
+
+    const result = await superMerge({
+      repo: fixture.product,
+      commit: pins.candidate,
+      git: {
+        run: async (request) => {
+          if (request.args[0] !== "push") return local.run(request)
+          // What the local runner returns when its own bound kills the child (process.ts sets timedOut).
+          return {
+            args: request.args,
+            code: 143,
+            durationMs: request.timeoutMs ?? 0,
+            repo: request.repo,
+            stderr: "native Git terminated by signal SIGTERM",
+            stdout: "",
+            timedOut: true,
+          }
+        },
+      },
+    })
+
+    expect(result).toMatchObject({ state: "failed", partial: false, detail: { code: "gitlink-compose-unavailable" } })
+    const message = (result as { detail?: { message?: string } }).detail?.message ?? ""
+    expect(message).toMatch(/git push --quiet --force-with-lease=refs\/git-super\/pins\/[0-9a-f]{40}:0{40} origin .* did not finish within 120000 ms in /u)
+    expect(message).toContain("git-super stopped it")
+    expect(retainedPins(fixture.alpha)).toEqual([])
+  })
+
   /** @failure A preview's merge publishes the composed child as a permanent pin at the component origin and in its
    *          store, though its caller keeps custody of the result itself (27510). */
   it("composes the same child with no pin anywhere when the caller keeps custody (retainPins false, 27510)", async () => {
