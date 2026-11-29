@@ -157,11 +157,30 @@ export interface EstateScan {
   readonly survivorIntoRemoval: readonly EstateBorrower[]
   /** Alternates lines naming a path that does not exist, excluded by name (#33010). */
   readonly danglingAlternates: readonly DanglingAlternate[]
+  /**
+   * Every borrower-registry directory or record the walk could not read or reconcile (#39425). The walk finishes and
+   * names them all; any entry makes the scan `unknown`, so a caller that requires `pass` still refuses.
+   */
+  readonly unreadableRegistries: readonly UnreadableRegistry[]
+}
+
+/** A borrower-registry directory or record that is no proof: its path and why (#39425). */
+export interface UnreadableRegistry {
+  readonly path: string
+  readonly reason: string
 }
 
 /** Complete estate identity: only the named top-level sets are unordered; no fields or duplicates are omitted. */
 export function canonicalEstateScan(scan: object): string {
-  const sets = new Set(["roots", "objectDirs", "registries", "borrowers", "survivorIntoRemoval", "danglingAlternates"])
+  const sets = new Set([
+    "roots",
+    "objectDirs",
+    "registries",
+    "borrowers",
+    "survivorIntoRemoval",
+    "danglingAlternates",
+    "unreadableRegistries",
+  ])
   const compare = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0)
   const edgePart = (value: unknown, field: string): string => {
     if (value !== null && typeof value === "object") {
@@ -271,6 +290,7 @@ export async function scanEstate(
         registries: [],
         survivorIntoRemoval: [],
         danglingAlternates: [],
+        unreadableRegistries: [],
       }
     }
     roots.push(canonical(root))
@@ -280,6 +300,7 @@ export async function scanEstate(
   const registryDirs = new Set<string>()
   const borrowers: EstateBorrower[] = []
   const danglingAlternates: DanglingAlternate[] = []
+  const unreadableRegistries: UnreadableRegistry[] = []
   let alternatesFiles = 0
   let vanishedDuringWalk = 0
 
@@ -293,6 +314,7 @@ export async function scanEstate(
     registries: [...registryDirs].sort(),
     survivorIntoRemoval: [],
     danglingAlternates,
+    unreadableRegistries: [...unreadableRegistries].sort(compareUnreadable),
   })
 
   // One worklist of object directories, seeded from the filesystem walk AND from every alternate /
@@ -351,18 +373,23 @@ export async function scanEstate(
     return undefined
   }
 
-  // Read every borrower-registry record; an unreadable, malformed or stale proof is `unknown`. The
-  // record names a survivor retained borrower of the holder's stores, so it is recorded as a reverse
-  // link and a survivor-into-R is blocked without invoking the mutating lender guard.
-  const readRegistry = async (dir: string): Promise<EstateScan | undefined> => {
+  // Read every borrower-registry record. The record names a survivor retained borrower of the holder's stores, so it is
+  // recorded as a reverse link and a survivor-into-R is blocked without invoking the mutating lender guard. An
+  // unreadable, malformed or stale proof is no proof (#39425): it is named in `unreadableRegistries` and the walk goes
+  // on, so one run reports every such registry; any one of them leaves the whole scan `unknown` below.
+  const readRegistry = async (dir: string): Promise<void> => {
     registryDirs.add(dir)
+    const unreadable = (path: string, reason: string): void => {
+      unreadableRegistries.push({ path, reason })
+    }
     let names: string[]
     try {
       const digest = await registryDigestAsync(dir)
       if (record !== undefined) record.registries.set(dir, digest)
       names = (await readdir(dir)).filter((name) => name.endsWith(".json")).sort()
     } catch (error) {
-      return unknown(`cannot read borrower registry ${dir}: ${error instanceof Error ? error.message : String(error)}`)
+      unreadable(dir, `cannot read borrower registry ${dir}: ${error instanceof Error ? error.message : String(error)}`)
+      return
     }
     const holder = await canonicalAsync(dirname(dir))
     for (const name of names) {
@@ -371,20 +398,25 @@ export async function scanEstate(
       try {
         bytes = await readFileAsync(file, "utf8")
       } catch (error) {
-        return unknown(
+        unreadable(
+          file,
           `cannot read borrower registry record ${file}: ${error instanceof Error ? error.message : String(error)}`,
         )
+        continue
       }
       let record: unknown
       try {
         record = JSON.parse(bytes)
       } catch (error) {
-        return unknown(
+        unreadable(
+          file,
           `borrower registry record ${file} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
         )
+        continue
       }
       if (record === null || typeof record !== "object" || Array.isArray(record)) {
-        return unknown(`borrower registry record ${file} is not a JSON object`)
+        unreadable(file, `borrower registry record ${file} is not a JSON object`)
+        continue
       }
       const row = record as Record<string, unknown>
       if (
@@ -393,25 +425,28 @@ export async function scanEstate(
         typeof row.manifest !== "string" ||
         row.manifest.trim() === ""
       ) {
-        return unknown(`borrower registry record ${file} lacks a retained path and a manifest path`)
+        unreadable(file, `borrower registry record ${file} lacks a retained path and a manifest path`)
+        continue
       }
-      // Reconcile the record with the manifest it names: a stale or unreadable proof is unknown.
+      // Reconcile the record with the manifest it names: a stale or unreadable proof is no proof.
       let manifestBytes: string
       try {
         manifestBytes = await readFileAsync(row.manifest as string, "utf8")
       } catch (error) {
-        return unknown(
+        unreadable(
+          file,
           `borrower registry record ${file} names an unreadable manifest ${row.manifest}: ${error instanceof Error ? error.message : String(error)}`,
         )
+        continue
       }
       try {
         JSON.parse(manifestBytes)
       } catch {
-        return unknown(`borrower registry record ${file} names a manifest that is not valid JSON: ${row.manifest}`)
+        unreadable(file, `borrower registry record ${file} names a manifest that is not valid JSON: ${row.manifest}`)
+        continue
       }
       borrowers.push({ borrower: await canonicalAsync(row.retained as string), target: holder })
     }
-    return undefined
   }
 
   // The walk is I/O bound and the estate is millions of directories (#34270: a 240 s capped one-thread walk still had
@@ -491,11 +526,7 @@ export async function scanEstate(
         continue
       }
       if (entry.name === "git-super-retained-borrowers") {
-        const registry = await readRegistry(path)
-        if (registry !== undefined) {
-          walkFailure ??= registry
-          return
-        }
+        await readRegistry(path)
         continue
       }
       if (!queuedRoots.has(path)) pending.push(path)
@@ -536,6 +567,14 @@ export async function scanEstate(
   const walkers = Math.max(1, bounds.workers ?? Math.min(16, Math.max(2, cpus().length)))
   await Promise.all(Array.from({ length: walkers }, () => walker()))
   if (walkFailure !== undefined) return walkFailure
+  if (unreadableRegistries.length > 0) {
+    const sorted = [...unreadableRegistries].sort(compareUnreadable)
+    const first = sorted[0] as UnreadableRegistry
+    return unknown(
+      `${sorted.length} borrower registry director(ies) or record(s) unreadable, so the inventory is incomplete; first: ${first.reason}` +
+        ` (walk finished: ${objectDirs.size} object dir(s), ${alternatesFiles} alternates file(s))`,
+    )
+  }
 
   borrowers.sort(compareEstateEdges)
   danglingAlternates.sort((left, right) => {
@@ -553,6 +592,7 @@ export async function scanEstate(
       registries: [...registryDirs].sort(),
       survivorIntoRemoval: [],
       danglingAlternates,
+      unreadableRegistries: [],
     },
     removalRoots,
   )
@@ -607,6 +647,10 @@ export function forgetRetiredEstatePaths(scan: EstateScan, retired: readonly str
     survivorIntoRemoval: scan.survivorIntoRemoval.filter((edge) => !removed(edge.borrower)),
     danglingAlternates: scan.danglingAlternates.filter((row) => !removed(row.store)),
   }
+}
+
+function compareUnreadable(left: UnreadableRegistry, right: UnreadableRegistry): number {
+  return left.path < right.path ? -1 : left.path > right.path ? 1 : 0
 }
 
 /**
