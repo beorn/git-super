@@ -32,6 +32,7 @@ import {
   type GitWorktreeStoreOptions,
 } from "../src/worktree.ts"
 import { manifest, rehomeBorrowers, retainedManifestOf, type WorktreeRemovalProof } from "../src/worktree-removal.ts"
+import { trackRetainedPreparation } from "../src/retained-preparation.ts"
 import type { GitProcessRequest } from "../src/process.ts"
 import {
   canonicalTmpdir,
@@ -1979,6 +1980,78 @@ describe("createGitWorktreeStore", () => {
       await rm(root, { recursive: true, force: true })
     }
   })
+
+  /**
+   * @failure A concurrent removal refused on a sibling retained copy's transient packed-refs.lock while
+   *          this same store was still compacting that copy; the lock's holder was the store itself and
+   *          the file was already gone by the time the refusal was built (hh 38712, CI flake e413dcdc).
+   * @level l1
+   * @consumer Yrd worktree removals: one borrower's copy is proved independent while a sibling's retention finishes
+   */
+  it("waits for a retained copy this store is still compacting instead of refusing on its packed-refs.lock", async () => {
+    const root = await mkdtemp(join(canonicalTmpdir(), "git-super-retained-compaction-wait-"))
+    try {
+      const fixture = createProductFixture(root)
+      const store = createLocalGitWorktreeStore({ repo: fixture.product })
+      const owner = await addAlphaWorktree(store, root, "owner")
+      const borrower = await addAlphaWorktree(store, root, "borrower")
+      await linkObjects(borrower.moduleDir, owner.objects)
+      const proofs: WorktreeRemovalProof[] = []
+      const retention = {
+        root: join(root, "retained"),
+        report: async (proof: WorktreeRemovalProof) => {
+          await historicalRetainedBorrower(proof, fixture.product)
+          proofs.push(proof)
+        },
+      }
+      await store.remove(borrower.linked, { retention })
+      const retained = proofs[0]!.retained!
+      const common = git(fixture.product, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim()
+      const lock = join(retained, "packages/alpha", "packed-refs.lock")
+
+      // A copy with nothing in flight: its lock is a genuine barrier and the refusal names it.
+      writeFileSync(lock, "")
+      const finished = await store.remove(owner.linked, { retention }).then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+      expect(finished).toBeInstanceOf(Error)
+      expect((finished as Error).message).toContain("Git lock")
+      expect((finished as Error).message).toContain("packed-refs.lock")
+      await rm(lock, { force: true })
+
+      // The same lock while this store is still compacting that copy: the removal joins the work, then
+      // refuses for the copy's real dependency instead of for the lock it is itself creating. Held long
+      // enough that a refusal would arrive before the release.
+      let release!: () => void
+      const compacting = trackRetainedPreparation(
+        common,
+        new Promise<void>((resolve) => {
+          release = resolve
+        }),
+      )
+      writeFileSync(lock, "")
+      const removal = store.remove(owner.linked, { retention }).then(
+        (value) => ({ kind: "removed" as const, value }),
+        (error: unknown) => ({ kind: "refused" as const, error }),
+      )
+      const early = await Promise.race([
+        removal,
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 3_000)),
+      ])
+      expect(early, "the removal waits for the in-flight compaction instead of refusing on its lock").toBe(undefined)
+      await rm(lock, { force: true })
+      release()
+      await compacting
+      const refused = await removal
+      expect(refused.kind).toBe("refused")
+      expect((refused as { error: Error }).error.message).toContain(retained)
+      expect((refused as { error: Error }).error.message).not.toContain("Git lock")
+      expect(existsSync(owner.linked)).toBe(true)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 60_000)
 
   // @failure The last closure crosses the enrollment deadline but its plan still authorizes pointer writes.
   // @level l1
