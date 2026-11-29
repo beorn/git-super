@@ -278,6 +278,8 @@ type CheckoutFailure = Readonly<{
 }>
 
 const DEFAULT_GIT_TIMEOUT_MS = 30_000
+// Publishing a composed pin can transfer a pack. Give that network write its own budget (#39581).
+const PIN_PUSH_BUDGET_MS = 120_000
 /**
  * The concluding commit runs the repository's hooks, which are the repository's code and not one plumbing call:
  * bounded by a plumbing call's timeout, a slow pre-commit hook killed a finished merge and left it staged for a
@@ -2958,10 +2960,13 @@ async function composeGitlinks(
     const store = join(root, path)
     const ref = pinRef(sha)
     const args = ["push", "--quiet", `--force-with-lease=${ref}:${ABSENT_OBJECT}`, "origin", `${sha}:${ref}`]
-    const pushed = await run(git, store, args, timeoutMs)
-    if (pushed.code !== 0) {
+    const pushBudgetMs = Math.max(timeoutMs, PIN_PUSH_BUDGET_MS)
+    const pushed = await run(git, store, args, pushBudgetMs)
+    if (pushed.code !== 0 || pushed.timedOut === true || pushed.failure !== undefined) {
+      const failure = gitFailureText(store, args, pushed)
+      const detail = pushed.timedOut === true ? `${failure}; timed out after ${String(pushBudgetMs)}ms` : failure
       return {
-        failure: composeUnavailable(root, [path], `retain ${sha} at ${ref}`, gitFailureText(store, args, pushed)),
+        failure: composeUnavailable(root, [path], `retain ${sha} at ${ref}`, detail),
       }
     }
   }

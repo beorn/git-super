@@ -4788,6 +4788,56 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
     return git(repository, "for-each-ref", "--format=%(refname)", "refs/git-super/pins").split("\n").filter(Boolean)
   }
 
+  /**
+   * @failure A composed pin push takes longer than local Git plumbing, so catch-up refuses a valid merge (#39581).
+   * @level l1
+   * @consumer placement catch-up through git super merge
+   */
+  it.each(["slow", "rejected", "timed out"] as const)(
+    "keeps the composed pin push bounded when it is %s",
+    async (scenario) => {
+      const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-compose-push-"))
+      roots.push(fixtureRoot)
+      const fixture = createProductFixture(fixtureRoot)
+      const pins = divergedAlphaPins(fixture, [["ours", "ours\n"]], [["theirs", "theirs\n"]])
+      const submodule = join(fixture.product, "packages/alpha")
+      const originalHead = git(fixture.product, "rev-parse", "HEAD")
+      const local = createLocalGitProcess()
+      const result = await superMerge({
+        repo: fixture.product,
+        commit: pins.candidate,
+        git: {
+          run: async (request) => {
+            if (request.repo === submodule && request.args[0] === "push") {
+              expect(
+                request.args.some((arg) => /^--force-with-lease=refs\/git-super\/pins\/[0-9a-f]+:0{40}$/u.test(arg)),
+              ).toBe(true)
+              if (scenario === "rejected") return { code: 1, stdout: "", stderr: "remote: pin refused" }
+              // Model a 45 s pack transfer without making the suite wait 45 s.
+              if (scenario === "timed out" || (request.timeoutMs ?? 0) < 45_000) {
+                return { code: 143, stdout: "", stderr: "native Git terminated by signal SIGTERM", timedOut: true }
+              }
+            }
+            return local.run(request)
+          },
+        },
+      })
+
+      if (scenario === "slow") {
+        expect(result).toMatchObject({ state: "updated", partial: false })
+        const recorded = git(fixture.product, "rev-parse", "HEAD:packages/alpha")
+        expect(git(fixture.alpha, "rev-parse", `refs/git-super/pins/${recorded}`)).toBe(recorded)
+        return
+      }
+      expect(result).toMatchObject({ state: "failed", partial: false, detail: { code: "gitlink-compose-unavailable" } })
+      expect(result.detail?.message).toContain(
+        scenario === "rejected" ? "remote: pin refused" : "timed out after 120000ms",
+      )
+      expect(git(fixture.product, "rev-parse", "HEAD")).toBe(originalHead)
+      expect(retainedPins(fixture.alpha)).toEqual([])
+    },
+  )
+
   it("merges the component itself when the two sides changed disjoint files", async () => {
     const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-compose-disjoint-"))
     roots.push(fixtureRoot)
