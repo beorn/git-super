@@ -2023,6 +2023,15 @@ describe("createGitWorktreeStore", () => {
       expect((finished as Error).message).toMatch(/Git lock|Git objects link/u)
       await rm(lock, { force: true })
 
+      // The lock branch itself is unchanged: a copy with no other barrier in the way stops at the lock
+      // and names its path and holder, whichever entry the walk reads first.
+      const bare = join(root, "bare-copy")
+      mkdirSync(join(bare, "packages", "alpha"), { recursive: true })
+      writeFileSync(join(bare, "packages", "alpha", "packed-refs.lock"), "")
+      await expect(manifest(bare, { common, checkout: bare, modules: bare })).rejects.toThrow(
+        /Git lock .*packed-refs\.lock prevents worktree removal; resolve its holder/u,
+      )
+
       // The same lock while this store is still compacting that copy: the removal joins the work, then
       // refuses for the copy's real dependency instead of for the lock it is itself creating. Held long
       // enough that a refusal would arrive before the release.
