@@ -32,10 +32,12 @@ export function trackRetainedPreparation<T>(common: string, work: Promise<T>): P
   const pending = inFlight.get(key) ?? new Set<Promise<void>>()
   pending.add(settled)
   inFlight.set(key, pending)
-  void settled.then(() => {
+  const release = (): true => {
     pending.delete(settled)
     if (pending.size === 0 && inFlight.get(key) === pending) inFlight.delete(key)
-  })
+    return true
+  }
+  void settled.then(release, release)
   return work
 }
 

@@ -395,7 +395,7 @@ export async function compactRetainedModules(
   options: CompactionOptions,
 ): Promise<CompactionResult> {
   if (proof.retained === null) return { status: "skipped" }
-  return await trackRetainedPreparation(options.common, compactRetainedModulesUnwatched(proof, proof.retained, options))
+  return trackRetainedPreparation(options.common, compactRetainedModulesUnwatched(proof, proof.retained, options))
 }
 
 async function compactRetainedModulesUnwatched(
