@@ -425,67 +425,69 @@ function provenAbsent(path: string): boolean {
   }
 }
 
-type ColdOwner = Readonly<{ source: string; digest: string; absent: string }>
-type ColdOwnerRead = ColdOwner | Readonly<{ failure: string }>
+type ColdOwnerSource = Readonly<{ path: string; retained: boolean }>
+type ColdOwnerProof = Readonly<{ source: string; digest: string; absent: string }>
+type ColdOwnerClassification = "cold" | "live" | Readonly<{ failure: string }>
 
-/** Cold is an observed absent worktree, never a directory-class assumption (@cto 76cc52e6). */
-function coldOwner(
-  owner: string,
-  root: string,
-  common: string,
-  cache: Map<string, ColdOwnerRead | undefined>,
-): ColdOwnerRead | undefined {
-  let source: string | undefined
-  let retained = false
+function coldOwnerSource(owner: string, root: string, common: string): ColdOwnerSource | undefined {
   if (within(root, owner)) {
     const name = relative(root, owner).split(sep)[0]
     if (name !== undefined && within(join(root, name, "modules"), owner)) {
-      source = join(root, name, "manifest.json")
-      retained = true
+      return { path: join(root, name, "manifest.json"), retained: true }
     }
   } else if (within(join(common, "worktrees"), owner)) {
     const name = relative(join(common, "worktrees"), owner).split(sep)[0]
-    if (name !== undefined) source = join(common, "worktrees", name, "gitdir")
+    if (name !== undefined) return { path: join(common, "worktrees", name, "gitdir"), retained: false }
   }
-  if (source === undefined) return undefined
-  if (cache.has(source)) return cache.get(source)
-  cache.set(source, undefined)
-  try {
-    if (lstatSync(source, { throwIfNoEntry: false })?.isFile() !== true) return undefined
-    const bytes = readFileSync(source)
-    let absent: unknown
-    if (retained) {
-      const manifest: unknown = JSON.parse(bytes.toString("utf8"))
-      if (typeof manifest === "object" && manifest !== null && "path" in manifest) absent = manifest.path
-    } else {
-      const gitdir = bytes.toString("utf8").trim()
-      if (isAbsolute(gitdir) && basename(gitdir) === ".git") absent = dirname(gitdir)
-    }
-    // A batch may read thousands of manifests. Keep their fingerprints for the held recheck.
-    const proof =
-      typeof absent === "string" && isAbsolute(absent) && provenAbsent(absent)
-        ? { source, digest: hash("sha256", bytes, "hex"), absent }
-        : undefined
-    cache.set(source, proof)
-    return proof
-  } catch (error) {
-    // delete-fallback-allow: failed evidence keeps every owner live, requiring existing leases or connected keeps; it is reported, never used as absence proof (#33010).
-    const failure = { failure: `${source}: ${error instanceof Error ? error.message : String(error)}` }
-    cache.set(source, failure)
-    return failure
-  }
+  return undefined
 }
 
-function coldOwnerChanged(proofs: ReadonlyMap<string, ColdOwner>): string | undefined {
-  const checked = new Set<string>()
-  for (const [owner, proof] of proofs) {
-    if (checked.has(proof.source)) continue
-    checked.add(proof.source)
-    if (hash("sha256", readFileSync(proof.source), "hex") !== proof.digest || !provenAbsent(proof.absent)) {
-      return `cold owner ${owner} changed: ${proof.source} or absent worktree ${proof.absent}`
+/** Cold is an observed absent worktree, never a directory-class assumption (@cto 76cc52e6). */
+function readColdOwner(source: ColdOwnerSource): { bytes: Buffer; absent: string } | undefined {
+  if (lstatSync(source.path, { throwIfNoEntry: false })?.isFile() !== true) return undefined
+  const bytes = readFileSync(source.path)
+  let absent: unknown
+  if (source.retained) {
+    const manifest: unknown = JSON.parse(bytes.toString("utf8"))
+    if (typeof manifest === "object" && manifest !== null && "path" in manifest) absent = manifest.path
+  } else {
+    const gitdir = bytes.toString("utf8").trim()
+    if (isAbsolute(gitdir) && basename(gitdir) === ".git") absent = dirname(gitdir)
+  }
+  return typeof absent === "string" && isAbsolute(absent) && provenAbsent(absent) ? { bytes, absent } : undefined
+}
+
+function coldOwnerChanged(proofs: Iterable<ColdOwnerProof>): string | undefined {
+  for (const proof of proofs) {
+    try {
+      if (hash("sha256", readFileSync(proof.source), "hex") !== proof.digest || !provenAbsent(proof.absent)) {
+        return `cold owner evidence changed: ${proof.source} or absent worktree ${proof.absent}`
+      }
+    } catch (error) {
+      return `cannot recheck cold owner evidence ${proof.source}: ${error instanceof Error ? error.message : String(error)}`
     }
   }
   return undefined
+}
+
+/** One entry's external lenders, borrowers and witness chains in the complete scan. */
+function connectedOwnerPaths(
+  entry: string,
+  scan: EstateScan,
+  lendersByBorrower: ReadonlyMap<string, readonly string[]>,
+  proof: RetentionVerifyResult,
+): Iterable<string> {
+  const pending = new Set((proof.witnesses ?? []).flatMap((witness) => [witness.store, join(witness.store, "objects")]))
+  for (const edge of scan.borrowers) {
+    if (within(entry, edge.borrower)) pending.add(edge.target)
+    if (within(entry, edge.target)) pending.add(edge.borrower)
+  }
+  const owners = new Set<string>()
+  for (const path of pending) {
+    owners.add(basename(path) === "objects" ? dirname(path) : path)
+    for (const lender of lendersByBorrower.get(path) ?? []) pending.add(lender)
+  }
+  return owners
 }
 
 /** This entry's view of the shared scan: only survivors that borrow into THIS entry block it. */
@@ -1062,22 +1064,40 @@ export async function retireRetainedBatch(
   }
   for (const registry of scan.registries) owners.add(dirname(registry))
   const ownerList = [...owners].sort()
-  const cold = new Map<string, ColdOwner>()
-  const coldCache = new Map<string, ColdOwnerRead | undefined>()
+  const coldClassifications = new Map<string, ColdOwnerClassification>()
   const coldProofFailedOwners: string[] = []
   const coldProofFailures: string[] = []
+  const liveOwners: string[] = []
+  let coldOwners = 0
   for (const owner of ownerList) {
-    const proof = coldOwner(owner, root, common, coldCache)
-    if (proof === undefined) continue
-    if ("failure" in proof) {
+    const source = coldOwnerSource(owner, root, common)
+    let classification: ColdOwnerClassification = "live"
+    if (source !== undefined) {
+      const cached = coldClassifications.get(source.path)
+      if (cached !== undefined) {
+        classification = cached
+      } else {
+        try {
+          classification = readColdOwner(source) === undefined ? "live" : "cold"
+        } catch (error) {
+          classification = { failure: `${source.path}: ${error instanceof Error ? error.message : String(error)}` }
+        }
+        coldClassifications.set(source.path, classification)
+      }
+    }
+    if (classification === "cold") {
+      coldOwners += 1
+      continue
+    }
+    liveOwners.push(owner)
+    if (typeof classification === "object") {
       coldProofFailedOwners.push(owner)
-      coldProofFailures.push(`${owner}: ${proof.failure}`)
+      coldProofFailures.push(`${owner}: ${classification.failure}`)
       console.warn(
-        `retention: cannot prove cold owner ${owner}: ${proof.failure}; owner evidence is incomplete, so the batch stops before any deletion`,
+        `retention: cannot prove cold owner ${owner}: ${classification.failure}; owner evidence is incomplete, so the batch stops before any deletion`,
       )
-    } else cold.set(owner, proof)
+    }
   }
-  const liveOwners = ownerList.filter((owner) => !cold.has(owner))
   const leaseMissing = liveOwners.filter(
     (owner) => lstatSync(join(owner, "yrd-worktree-mutations", "writer.lock"), { throwIfNoEntry: false }) === undefined,
   )
@@ -1136,7 +1156,7 @@ export async function retireRetainedBatch(
   ownerSummary.current = {
     total: ownerList.length,
     leaseMissing: leaseMissing.length,
-    cold: cold.size,
+    cold: coldOwners,
     liveUnleased: leaseMissing.length,
     coldProofFailed: coldProofFailedOwners.length,
     coldProofFailedOwners,
@@ -1166,7 +1186,6 @@ export async function retireRetainedBatch(
   const candidates = borrowerOrder(entries, scan.borrowers, kept)
   candidatesForResult = candidates
   for (const [entry, reason] of kept) rows.set(entry, { entry, outcome: "kept", reason })
-  const leasedOwners = liveOwners.filter((owner) => !leaseMissing.includes(owner))
 
   if (!apply) {
     for (const entry of candidates) {
@@ -1220,6 +1239,14 @@ export async function retireRetainedBatch(
   }
   let next = 0
   if (candidates.length > 0) {
+    const missingLeases = new Set(leaseMissing)
+    const leasedOwners = liveOwners.filter((owner) => !missingLeases.has(owner))
+    const lendersByBorrower = new Map<string, string[]>()
+    for (const { borrower, target } of passScan.borrowers) {
+      const lenders = lendersByBorrower.get(borrower)
+      if (lenders === undefined) lendersByBorrower.set(borrower, [target])
+      else lenders.push(target)
+    }
     const commonPath = join(common, "yrd-worktree-mutations", "writer.lock")
     const reportReapedLease = (path: string, detail: string): void => {
       console.warn(`retention: ${detail} (${path})`)
@@ -1294,11 +1321,10 @@ export async function retireRetainedBatch(
           vanishedStores: delta.vanishedStores,
         }
       }
-      const coldChanged = coldOwnerChanged(cold)
       deltaMs = Math.round(monotonic() - heldFrom)
-      if (delta.status === "changed" || coldChanged !== undefined) {
+      if (delta.status === "changed") {
         deltaStatus = "changed"
-        stopped = `census-shifted: ${coldChanged ?? (delta.status === "changed" ? delta.detail : "cold owner changed")}; the batch deleted nothing more`
+        stopped = `census-shifted: ${delta.detail}; the batch deleted nothing more`
       } else {
         // Each entry costs about what the last one did; stop before the hold would pass the budget.
         let lastEntryMs = 0
@@ -1319,13 +1345,35 @@ export async function retireRetainedBatch(
               }),
             )
           }
-          const changedCold = coldOwnerChanged(cold)
-          if (changedCold !== undefined) {
-            stopped = `census-shifted: ${changedCold}; the batch deleted nothing more`
+          const pre = preliminary.get(entry) as RetentionVerifyResult
+          // The shared census keeps classifications. Only the current entry keeps a digest and absence proof.
+          const entryColdProofs = new Map<string, ColdOwnerProof>()
+          for (const owner of connectedOwnerPaths(entry, passScan, lendersByBorrower, pre)) {
+            const source = coldOwnerSource(owner, root, common)
+            if (
+              source === undefined ||
+              coldClassifications.get(source.path) !== "cold" ||
+              entryColdProofs.has(source.path)
+            ) {
+              continue
+            }
+            try {
+              const reading = readColdOwner(source)
+              if (reading === undefined) throw new Error("the recorded worktree is no longer proved absent")
+              entryColdProofs.set(source.path, {
+                source: source.path,
+                digest: hash("sha256", reading.bytes, "hex"),
+                absent: reading.absent,
+              })
+            } catch (error) {
+              stopped = `census-shifted: cannot prove cold owner ${owner} from ${source.path}: ${error instanceof Error ? error.message : String(error)}; the batch deleted nothing more`
+              break
+            }
+          }
+          if (stopped !== undefined) {
             rows.set(entry, { entry, outcome: "kept", reason: stopped })
             break
           }
-          const pre = preliminary.get(entry) as RetentionVerifyResult
           const held = await inspectRetainedEntryInBatch(
             verifyOptions(entry, "held"),
             entryView(scan, entry),
@@ -1351,14 +1399,14 @@ export async function retireRetainedBatch(
             closeOverKeptBorrowers(entries, scan.borrowers, kept)
             for (const [member, reason] of kept) rows.set(member, { entry: member, outcome: "kept", reason })
           } else {
+            const changedCold = coldOwnerChanged(entryColdProofs.values())
+            if (changedCold !== undefined) {
+              stopped = `census-shifted: ${changedCold}; the batch deleted nothing more`
+              rows.set(entry, { entry, outcome: "kept", reason: stopped })
+              break
+            }
             let phase = "deletion"
             try {
-              const changedCold = coldOwnerChanged(cold)
-              if (changedCold !== undefined) {
-                stopped = `census-shifted: ${changedCold}; the batch deleted nothing more`
-                rows.set(entry, { entry, outcome: "kept", reason: stopped })
-                break
-              }
               // Invalidate selection before bulk removal: a kill/partial removal leaves a named manifest-less
               // remainder for the next census, never another automatically selected expired store (@cto d35ae483).
               rmSync(join(entry, "manifest.json"), { force: false })
@@ -1374,9 +1422,6 @@ export async function retireRetainedBatch(
                 }
               }
               verifiedRemoved.push(entry)
-              for (const owner of cold.keys()) {
-                if (within(entry, owner)) cold.delete(owner)
-              }
             } catch (error) {
               const state = lstatSync(entry, { throwIfNoEntry: false }) === undefined ? "gone" : "partly present"
               rows.set(entry, {

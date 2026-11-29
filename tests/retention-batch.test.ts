@@ -1528,7 +1528,7 @@ describe("retention retirement batch (#33010)", async () => {
   })
 
   /** Point the third store's manifest under a regular file and drop its lease, so only cold proof can clear it. */
-  function strandThirdStore(): { entries: string[]; ancestor: string; worktree: string } {
+  function strandThirdStore(): { entries: string[]; ancestor: string } {
     const names = readdirSync(root).sort()
     const third = join(root, names[2] as string)
     const manifest = JSON.parse(readFileSync(join(third, "manifest.json"), "utf8")) as { path: string }
@@ -1537,15 +1537,14 @@ describe("retention retirement batch (#33010)", async () => {
     writeFileSync(ancestor, "not a directory\n")
     manifest.path = join(ancestor, "old-worktree")
     writeFileSync(join(third, "manifest.json"), JSON.stringify(manifest))
-    return { entries: names.slice(0, 2).map((name) => join(root, name)), ancestor, worktree: manifest.path }
+    return { entries: names.slice(0, 2).map((name) => join(root, name)), ancestor }
   }
 
-  // @cto 34920-retention-calls-r1 item 1: ENOTDIR is absence at discovery AND at the held recheck. An ancestor that
-  // becomes a directory proves nothing by itself; only the recorded worktree reappearing ends the batch.
-  it.each(["absent", "ancestor-dir", "revived"])(
-    "rechecks a worktree recorded under a non-directory before deletion (%s)",
+  // ENOTDIR is absence. A directory replacing the non-directory ancestor does not revive its recorded worktree.
+  it.each(["absent", "ancestor-dir"])(
+    "classifies a worktree recorded under a non-directory as absent (%s)",
     async (mode) => {
-      const { entries, ancestor, worktree } = strandThirdStore()
+      const { entries, ancestor } = strandThirdStore()
       try {
         const result = await retireRetainedBatch({
           ...options({
@@ -1553,22 +1552,16 @@ describe("retention retirement batch (#33010)", async () => {
             afterScan: () => {
               if (mode === "absent") return
               rmSync(ancestor)
-              mkdirSync(mode === "revived" ? worktree : ancestor, { recursive: true })
+              mkdirSync(ancestor)
             },
           }),
           entries,
         })
         expect(result.owners?.coldProofFailed).toBe(0)
         expect(result.owners?.liveUnleased).toBe(0)
-        if (mode === "revived") {
-          expect(result.stopped, JSON.stringify(result.rows)).toContain(`absent worktree ${worktree}`)
-          expect(result.rows.every((row) => row.outcome === "kept")).toBe(true)
-          expect(readdirSync(root)).toHaveLength(3)
-        } else {
-          expect(result.stopped, JSON.stringify(result.rows)).toBeUndefined()
-          expect(result.rows.map((row) => row.outcome)).toEqual(["retired", "retired"])
-          expect(readdirSync(root)).toHaveLength(1)
-        }
+        expect(result.stopped, JSON.stringify(result.rows)).toBeUndefined()
+        expect(result.rows.map((row) => row.outcome)).toEqual(["retired", "retired"])
+        expect(readdirSync(root)).toHaveLength(1)
       } finally {
         rmSync(ancestor, { recursive: true, force: true })
       }
@@ -1636,11 +1629,9 @@ describe("retention retirement batch (#33010)", async () => {
     }
   })
 
-  // Accepted requirement: a linked-worktree owner is cold only while its recorded worktree is absent; the
-  // ordinary estate delta cannot see a re-created empty worktree (no objects), so this needs its own regression.
-  it.each(["absent", "revived", "gitdir-changed"])(
-    "rechecks cold linked-worktree evidence before deletion (%s)",
-    async (mode) => {
+  it.each([false, true])(
+    "distinguishes an unrelated revival from a new borrower at the held delta (borrows=%s)",
+    async (borrows) => {
       const owner = join(common, "worktrees", "cold-owner")
       mkdirSync(owner, { recursive: true })
       git(owner, ["init", "--bare", "-q"])
@@ -1649,20 +1640,24 @@ describe("retention retirement batch (#33010)", async () => {
       const worktree = join(fixtureRoot, "revived-owner")
       const gitdir = join(owner, "gitdir")
       writeFileSync(gitdir, `${join(worktree, ".git")}\n`)
+      const lender = join(root, readdirSync(root).sort()[0]!)
+      const alternates = join(owner, "objects", "info", "alternates")
       const result = await retireRetainedBatch(
         options({
           apply: true,
           afterScan: () => {
-            if (mode === "revived") mkdirSync(worktree)
-            if (mode === "gitdir-changed") writeFileSync(gitdir, `${join(worktree, ".git")} `)
+            mkdirSync(worktree)
+            if (borrows) writeFileSync(alternates, `${join(lender, "modules", "vendor", "dep", "objects")}\n`)
           },
         }),
       )
       expect(result.owners?.cold).toBeGreaterThan(0)
       expect(result.owners?.liveUnleased).toBe(0)
-      if (mode !== "absent") {
-        expect(result.stopped, JSON.stringify(result.rows)).toContain("cold owner")
-        expect(result.rows.every((row) => row.outcome === "kept")).toBe(true)
+      if (borrows) {
+        expect(result.stopped, JSON.stringify(result.rows)).toContain(
+          `alternates file ${alternates} now names selected entry ${lender}`,
+        )
+        expect(result.rows.find((row) => row.entry === lender)?.outcome).toBe("kept")
         expect(readdirSync(root)).toHaveLength(3)
       } else {
         expect(result.stopped).toBeUndefined()
@@ -1670,6 +1665,53 @@ describe("retention retirement batch (#33010)", async () => {
           result.rows.map((row) => row.outcome),
           JSON.stringify(result.rows),
         ).toEqual(["retired", "retired", "retired"])
+      }
+    },
+  )
+
+  it.each(["stable", "digest", "revived"])(
+    "rechecks a connected cold lender at the deletion edge (%s)",
+    async (mode) => {
+      const owner = join(common, "worktrees", "cold-owner")
+      mkdirSync(owner, { recursive: true })
+      git(owner, ["init", "--bare", "-q"])
+      git(owner, ["fetch", "-q", join(fixtureRoot, "dependency"), "main:refs/heads/main"])
+      git(owner, ["symbolic-ref", "HEAD", "refs/heads/main"])
+      const absent = join(fixtureRoot, "revived-owner")
+      const gitdir = join(owner, "gitdir")
+      writeFileSync(gitdir, `${join(absent, ".git")}\n`)
+      const entry = join(root, readdirSync(root).sort()[0]!)
+      // The correctly retained entry already borrows from the shared submodule store. Give that lender a second hop.
+      const alternates = join(common, "modules", "vendor", "dep", "objects", "info", "alternates")
+      const priorAlternates = existsSync(alternates) ? readFileSync(alternates, "utf8") : undefined
+      writeFileSync(alternates, `${priorAlternates?.trimEnd() ?? ""}\n${join(owner, "objects")}\n`)
+
+      const inspect = vi.mocked(inspectRetainedEntryInBatch)
+      const original = await vi.importActual<typeof import("../src/retention-verify.ts")>("../src/retention-verify.ts")
+      inspect.mockImplementation(async (...args) => {
+        const proof = await original.inspectRetainedEntryInBatch(...args)
+        if (basename(args[0].artifactDir ?? "") === "held" && proof.verdict === "candidate") {
+          if (mode === "digest") writeFileSync(gitdir, `${join(absent, ".git")} `)
+          if (mode === "revived") mkdirSync(absent)
+        }
+        return proof
+      })
+      try {
+        const result = await retireRetainedBatch(options({ apply: true, entries: [entry] }))
+        if (mode === "stable") {
+          expect(result.rows[0]?.outcome, JSON.stringify(result.rows)).toBe("retired")
+          expect(existsSync(entry)).toBe(false)
+        } else {
+          expect(result.rows[0]?.reason).toContain(
+            `cold owner evidence changed: ${gitdir} or absent worktree ${absent}`,
+          )
+          expect(result.rows[0]?.outcome).toBe("kept")
+          expect(existsSync(entry)).toBe(true)
+        }
+      } finally {
+        inspect.mockImplementation(original.inspectRetainedEntryInBatch)
+        if (priorAlternates === undefined) rmSync(alternates)
+        else writeFileSync(alternates, priorAlternates)
       }
     },
   )

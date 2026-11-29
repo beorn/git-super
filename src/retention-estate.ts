@@ -420,8 +420,9 @@ export async function scanEstate(
   // A bounded pool visits the SAME nodes: same roots, same push rule, same store/registry handling, same `unknown`
   // policy, same record — only the overlap changes. Every collected set is sorted below, so the bytes this produces do
   // not depend on scheduling.
-  const visited = new Set<string>()
-  const pending: string[] = [...roots]
+  // Ordinary directories have one lexical parent. Only explicitly queued roots can overlap another walk.
+  const queuedRoots = new Set(roots)
+  const pending: string[] = [...queuedRoots]
   let inFlight = 0
   let walkFailure: EstateScan | undefined
 
@@ -432,7 +433,7 @@ export async function scanEstate(
     } catch (error) {
       // A recorded walk tolerates a vanished child. It lends nothing at that path and the held delta checks known
       // stores and discovers new ones within its bounded search (#33010).
-      if (record !== undefined && (error as NodeJS.ErrnoException).code === "ENOENT" && !roots.includes(current)) {
+      if (record !== undefined && (error as NodeJS.ErrnoException).code === "ENOENT" && !queuedRoots.has(current)) {
         vanishedDuringWalk += 1
         return
       }
@@ -443,7 +444,7 @@ export async function scanEstate(
       const path = join(current, entry.name)
       if (entry.isSymbolicLink()) {
         if (entry.name !== "objects") {
-          if (entry.isDirectory()) pending.push(path)
+          if (entry.isDirectory() && !queuedRoots.has(path)) pending.push(path)
           continue
         }
         let target: string
@@ -482,7 +483,7 @@ export async function scanEstate(
         }
         continue
       }
-      pending.push(path)
+      if (!queuedRoots.has(path)) pending.push(path)
     }
   }
 
@@ -505,8 +506,6 @@ export async function scanEstate(
         })
         continue
       }
-      if (visited.has(current)) continue
-      visited.add(current)
       inFlight += 1
       try {
         await visit(current)

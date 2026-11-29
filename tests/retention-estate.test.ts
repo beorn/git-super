@@ -379,13 +379,14 @@ describe("retention estate scan — gate 3 (#27443(b))", async () => {
       return { namespace, removal, store, linked }
     }
 
-    test("a store, an `objects` link and a registry at different depths canonicalise identically at any worker count", async () => {
+    test("overlapping roots discover each object link and registry once, independent of worker count", async () => {
       const { namespace, removal, store, linked } = scene()
+      const roots = [namespace, join(namespace, "a"), join(namespace, "d", "e"), namespace]
       const concurrentRecord = newEstateWalkRecord()
-      const concurrent = await scanEstate([namespace], [removal], DEFAULT_ESTATE_BOUNDS, Date.now, concurrentRecord)
+      const concurrent = await scanEstate(roots, [removal], DEFAULT_ESTATE_BOUNDS, Date.now, concurrentRecord)
       const serialRecord = newEstateWalkRecord()
       const serial = await scanEstate(
-        [namespace],
+        roots,
         [removal],
         { ...DEFAULT_ESTATE_BOUNDS, workers: 1 },
         Date.now,
