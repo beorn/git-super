@@ -26,8 +26,11 @@ const removeOwnedRoots = (): void => {
   for (const root of ownedRoots) {
     try {
       rmSync(root, { recursive: true, force: true })
-    } catch {
-      // Best effort: the process is already leaving; a failure here must not mask the exit reason.
+    } catch (error) {
+      // Best effort: the process is already leaving, so a failure here must not change the exit code — but it is
+      // never silent: the surviving root is named on stderr, which is how the leftover gets found later.
+      const reason = error instanceof Error ? error.message : String(error)
+      process.stderr.write(`owned-root: could not remove ${root} at exit: ${reason}\n`)
     }
   }
   ownedRoots.clear()
