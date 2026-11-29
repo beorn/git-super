@@ -354,7 +354,7 @@ describe("retention estate scan — gate 3 (#27443(b))", async () => {
         borrow(borrower, lender)
         const delta = await estateDelta(record, scan, { selected })
         expect(delta.status).toBe("changed")
-        expect(delta.detail).toContain(join(borrower, "info", "alternates"))
+        expect(delta.status === "changed" && delta.detail).toContain(join(borrower, "info", "alternates"))
       },
     )
 
