@@ -1,14 +1,10 @@
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { expect } from "vitest"
 import { spawnSync } from "node:child_process"
 import type { GitProcessRequest } from "../src/process.ts"
 
-/** Git reports physical repository roots; Darwin's tmpdir is commonly a /var alias for /private/var. */
-export function canonicalTmpdir(): string {
-  return realpathSync(tmpdir())
-}
+export { canonicalTmpdir, createOwnedTmpRoot, ownedRootsInProcess, releaseOwnedTmpRoot } from "./owned-root.ts"
 
 /**
  * Git's own background work, off for every fixture command (#27900). A fixture `git commit` otherwise starts a

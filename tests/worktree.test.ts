@@ -33,7 +33,14 @@ import {
 } from "../src/worktree.ts"
 import { manifest, rehomeBorrowers, retainedManifestOf, type WorktreeRemovalProof } from "../src/worktree-removal.ts"
 import type { GitProcessRequest } from "../src/process.ts"
-import { canonicalTmpdir, createProductFixture, createRepository, NO_BACKGROUND_MAINTENANCE } from "./fixture.ts"
+import {
+  canonicalTmpdir,
+  createOwnedTmpRoot,
+  createProductFixture,
+  createRepository,
+  NO_BACKGROUND_MAINTENANCE,
+  releaseOwnedTmpRoot,
+} from "./fixture.ts"
 import { runCli } from "../src/cli.ts"
 import { discoverRepository } from "../src/push.ts"
 import { createLocalGitProcess } from "../src/process.ts"
@@ -2480,7 +2487,7 @@ describe("createGitWorktreeStore", () => {
   it.each(["gone", "repointed"] as const)(
     "protects an objects owner until its retained borrower is resolved; resolution=%s",
     async (resolution) => {
-      const root = await mkdtemp(join(canonicalTmpdir(), "git-super-retained-object-custody-"))
+      const root = await createOwnedTmpRoot("git-super-retained-object-custody-")
       try {
         const fixture = createProductFixture(root)
         const store = createLocalGitWorktreeStore({ repo: fixture.product })
@@ -2544,7 +2551,7 @@ describe("createGitWorktreeStore", () => {
         expect(existsSync(entry)).toBe(false)
         expect(git(fixture.product, ["worktree", "list", "--porcelain"])).not.toContain(owner.linked)
       } finally {
-        await rm(root, { recursive: true, force: true })
+        await releaseOwnedTmpRoot(root)
       }
     },
   )
