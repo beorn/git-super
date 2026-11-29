@@ -279,6 +279,13 @@ type CheckoutFailure = Readonly<{
 
 const DEFAULT_GIT_TIMEOUT_MS = 30_000
 /**
+ * Retaining a composed pin is a network push to the component remote, not a local read: the 30 s per-call bound
+ * killed slow pushes that a rerun then finished in 13 s (#39580). It matches the remote-read bound in
+ * module-store-custody.ts. A caller's larger bound still wins. The lease against an absent ref makes a rerun of a push
+ * that did land answer "Everything up-to-date", so a longer wait never risks a second write.
+ */
+const PIN_PUSH_TIMEOUT_MS = 120_000
+/**
  * The concluding commit runs the repository's hooks, which are the repository's code and not one plumbing call:
  * bounded by a plumbing call's timeout, a slow pre-commit hook killed a finished merge and left it staged for a
  * person to recover (25807 row 2). It waits up to the merge's budget, the fleet's ten-minute ceiling.
@@ -2958,10 +2965,16 @@ async function composeGitlinks(
     const store = join(root, path)
     const ref = pinRef(sha)
     const args = ["push", "--quiet", `--force-with-lease=${ref}:${ABSENT_OBJECT}`, "origin", `${sha}:${ref}`]
-    const pushed = await run(git, store, args, timeoutMs)
+    const pushTimeoutMs = Math.max(timeoutMs, PIN_PUSH_TIMEOUT_MS)
+    const pushed = await run(git, store, args, pushTimeoutMs)
     if (pushed.code !== 0) {
       return {
-        failure: composeUnavailable(root, [path], `retain ${sha} at ${ref}`, gitFailureText(store, args, pushed)),
+        failure: composeUnavailable(
+          root,
+          [path],
+          `retain ${sha} at ${ref}`,
+          gitFailureText(store, args, pushed, pushTimeoutMs),
+        ),
       }
     }
   }
@@ -3217,7 +3230,17 @@ function composeUnavailable(
   )
 }
 
-function gitFailureText(repository: string, args: readonly string[], result: GitProcessResult): string {
+function gitFailureText(
+  repository: string,
+  args: readonly string[],
+  result: GitProcessResult,
+  timeoutMs?: number,
+): string {
+  // A child this merge's own bound stopped is a timeout, never a foreign signal (#39580).
+  if (result.timedOut === true) {
+    const bound = timeoutMs === undefined ? "its per-call bound" : `${String(timeoutMs)} ms`
+    return `git ${args.join(" ")} did not finish within ${bound} in ${repository}, so git-super stopped it (exit ${String(result.code)})`
+  }
   return `git ${args.join(" ")} failed in ${repository} (exit ${String(result.code)})${result.stderr ? `: ${result.stderr}` : ""}`
 }
 
