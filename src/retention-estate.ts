@@ -433,9 +433,24 @@ export async function scanEstate(
     } catch (error) {
       // A recorded walk tolerates a vanished child. It lends nothing at that path and the held delta checks known
       // stores and discovers new ones within its bounded search (#33010).
-      if (record !== undefined && (error as NodeJS.ErrnoException).code === "ENOENT" && !queuedRoots.has(current)) {
-        vanishedDuringWalk += 1
-        return
+      if (record !== undefined && !queuedRoots.has(current)) {
+        const code = (error as NodeJS.ErrnoException).code
+        let vanished = code === "ENOENT"
+        if (code === "ENOTDIR" && !removalRoots.some((root) => within(root, current) || within(current, root))) {
+          // A queued scratch directory can become a regular file. Confirm the leaf without following links.
+          try {
+            vanished = (await lstatAsync(current)).isFile()
+          } catch (replacementError) {
+            walkFailure ??= unknown(
+              `cannot confirm replacement for ${current} after ENOTDIR: ${replacementError instanceof Error ? replacementError.message : String(replacementError)}`,
+            )
+            return
+          }
+        }
+        if (vanished) {
+          vanishedDuringWalk += 1
+          return
+        }
       }
       walkFailure ??= unknown(`cannot read ${current}: ${error instanceof Error ? error.message : String(error)}`)
       return

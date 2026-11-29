@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -306,6 +307,56 @@ describe("retention estate scan — gate 3 (#27443(b))", async () => {
         "unknown",
       )
     })
+
+    // #39402: a queued scratch directory became a plain file during a live estate scan.
+    test.each(["recorded scratch", "unrecorded scratch", "symlink", "selected entry", "namespace root"] as const)(
+      "classifies a directory replacement at %s",
+      async (scenario) => {
+        const namespace = tmp("git-super-estate-replaced-")
+        const outside = tmp("git-super-estate-former-")
+        const lender = objectDir(namespace, "lender")
+        const doomed = join(namespace, "doomed")
+        mkdirSync(doomed)
+        const record = newEstateWalkRecord()
+        const changedPath = scenario === "namespace root" ? namespace : doomed
+        const selected = scenario === "selected entry" ? [doomed] : [lender]
+        let calls = 0
+        const clock = (): number => {
+          if (++calls === (scenario === "namespace root" ? 2 : 3)) {
+            renameSync(changedPath, join(outside, "former-directory"))
+            if (scenario === "symlink") {
+              const target = join(outside, "external-file")
+              writeFileSync(target, "replacement")
+              symlinkSync(target, changedPath)
+            } else {
+              writeFileSync(changedPath, "replacement")
+            }
+          }
+          return 0
+        }
+
+        const scan = await scanEstate(
+          [namespace],
+          selected,
+          { ...DEFAULT_ESTATE_BOUNDS, workers: 1 },
+          clock,
+          scenario === "unrecorded scratch" ? undefined : record,
+        )
+        if (scenario !== "recorded scratch") {
+          expect(scan.status).toBe("unknown")
+          expect(scan.detail).toContain("ENOTDIR")
+          return
+        }
+        expect(scan.status).toBe("pass")
+        expect(scan.detail).toContain("vanished during the walk")
+        renameSync(doomed, join(outside, "former-file"))
+        const borrower = objectDir(namespace, "doomed")
+        borrow(borrower, lender)
+        const delta = await estateDelta(record, scan, { selected })
+        expect(delta.status).toBe("changed")
+        expect(delta.detail).toContain(join(borrower, "info", "alternates"))
+      },
+    )
 
     // The window no longer walks 10 M directories, so a store the scan never saw is found by the bounded discovery
     // walk of the namespace root. Whatever it borrows decides whether it is churn.
