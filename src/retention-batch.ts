@@ -62,6 +62,8 @@ export type RetentionBatchOptions = Readonly<{
   root: string
   common: string
   namespaceRoots: readonly string[]
+  /** Additional borrower-proof roots. Ageing remains confined to namespaceRoots. */
+  borrowerNamespaceRoots?: readonly string[]
   /** One durable directory; each entry's proofs go under `<artifactDir>/<entry name>/{pre,held}`. */
   artifactDir: string
   /** False (the default) is a dry run: nothing is leased or deleted. */
@@ -561,6 +563,7 @@ function borrowerOrder(
 
 export async function retireRetainedBatch(options: RetentionBatchOptions): Promise<RetentionBatchResult> {
   const apply = options.apply === true
+  const borrowerScanRoots = [...new Set([...options.namespaceRoots, ...(options.borrowerNamespaceRoots ?? [])])]
   const monotonic = options.monotonic ?? (() => performance.now())
   // 34127 (@cto e8f6c3b5): entry boundaries are monotonic offsets from here.
   // 34127 (@cto turn58): the proof deadline is expressed in that same monotonic clock and handed to the verifier, so an
@@ -581,6 +584,7 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
   }
   if (new Set(entries).size !== entries.length) throw new Error("batch names an entry twice")
   const rows = new Map<string, BatchRow>()
+  const preliminary = new Map<string, RetentionVerifyResult>()
   const warnings: { entry: string; phase: "pre" | "held"; message: string }[] = []
   // 34127 (@cto 2026-11-24): set once the preliminary pass has ordered its proved entries; absent until then.
   let candidatesForResult: readonly string[] | undefined
@@ -708,7 +712,7 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
       monotonic,
       entry,
       root,
-      namespaceRoots: options.namespaceRoots,
+      namespaceRoots: borrowerScanRoots,
       artifactDir: join(options.artifactDir, basename(entry), phase),
       commonArtifactDir: join(options.artifactDir, "common"),
       ...(options.gitRun === undefined ? {} : { gitRun: options.gitRun }),
@@ -728,13 +732,7 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
   // ---- One shared scan, recorded for the delta ------------------------------------------------
   const record = newEstateWalkRecord()
   const scanStarted = monotonic()
-  const scan = await scanEstate(
-    options.namespaceRoots,
-    entries,
-    options.scanBounds ?? BATCH_ESTATE_BOUNDS,
-    Date.now,
-    record,
-  )
+  const scan = await scanEstate(borrowerScanRoots, entries, options.scanBounds ?? BATCH_ESTATE_BOUNDS, Date.now, record)
   const scanSummary = {
     status: scan.status,
     detail: scan.detail,
@@ -911,7 +909,6 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
   // ---- Preliminary gates per entry, no lease ----------------------------------------------------
   // #35062: one witness index for the whole preliminary pass, built by the first member with at-risk objects.
   const preliminaryIndex = new CustodyIndexScope(join(options.artifactDir, "common", "custody-index", "pre"))
-  const preliminary = new Map<string, RetentionVerifyResult>()
   const kept = new Map<string, string>()
   let notStarted = 0
   let entriesLeft = entries.length
@@ -982,7 +979,7 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
     const roundScope = new CustodyRunScope(join(options.artifactDir, "common", "custody-fragments", `vanish-${round}`))
     vanishRounds.push([...new Set(hit.flatMap((entry) => preliminary.get(entry)?.vanishedAtRead ?? []))].sort())
     passScan = await scanEstate(
-      options.namespaceRoots,
+      borrowerScanRoots,
       entries,
       options.scanBounds ?? BATCH_ESTATE_BOUNDS,
       Date.now,

@@ -486,6 +486,20 @@ describe("retention retirement batch (#33010)", async () => {
     expect(errors).toContain("namespace")
     expect(readdirSync(root)).toHaveLength(3)
   })
+
+  it("keeps the complete batch without a lease window when the estate scan exceeds its alternates cap", async () => {
+    const entries = readdirSync(root).sort()
+    const result = await retireRetainedBatch(
+      options({ apply: true, scanBounds: { maxAlternatesFiles: 0, scanMs: 30_000 } }),
+    )
+
+    expect(result.stopped).toContain("alternates-file bound")
+    expect(result.stoppedKind).toBe("stop")
+    expect(result.windows).toEqual([])
+    expect(result.rows).toHaveLength(entries.length)
+    for (const row of result.rows) expect(row).toMatchObject({ outcome: "kept", reason: result.stopped })
+    expect(readdirSync(root).sort()).toEqual(entries)
+  })
   // #35047: a 20-entry preliminary pass ran past Yrd's 1200 s timeout with no report and its walk still running. Under
   // the batch proof deadline every unproved entry is kept with the cause and the run reports its stop. 34127 (@cto
   // 2026-11-24 chunk ruling): that stop is a TIME stop, so the run exits 0 with its remainder named; only a condition
@@ -1329,26 +1343,37 @@ describe("retention retirement batch (#33010)", async () => {
 
   // The case the rescoped delta exists for: a borrower of a SELECTED entry can appear anywhere, so the window's
   // bounded discovery walk must read it and stop before anything is deleted.
-  it("a lease-free clone borrowing a selected entry between scan and delta ends the batch with nothing deleted", async () => {
-    const [first] = readdirSync(root).sort() as [string]
-    const lender = join(root, first, "modules", "vendor", "dep", "objects")
-    const result = await retireRetainedBatch(
-      options({
-        apply: true,
-        afterScan: () => {
-          const objects = join(fixtureRoot, "hand-clone", ".git", "objects")
-          mkdirSync(join(objects, "info"), { recursive: true })
-          mkdirSync(join(objects, "pack"), { recursive: true })
-          writeFileSync(join(objects, "info", "alternates"), `${lender}\n`)
-        },
-      }),
-    )
-    expect(result.stopped).toContain("census-shifted")
-    expect(result.stopped).toContain(join(fixtureRoot, "hand-clone"))
-    expect(result.rows.map((row) => row.outcome)).toEqual(["kept", "kept", "kept"])
-    expect(readdirSync(root)).toHaveLength(3)
-    expect(result.windows).toEqual([expect.objectContaining({ entries: [], delta: "changed" })])
-  })
+  it.each(["managed", "borrower-only"])(
+    "a lease-free %s clone appearing between scan and delta keeps its selected lender",
+    async (scope) => {
+      const [first] = readdirSync(root).sort() as [string]
+      const lender = join(root, first, "modules", "vendor", "dep", "objects")
+      const extraRoot = mkdtempSync(join(tmpdir(), "git-super-borrower-delta-"))
+      try {
+        const borrower = join(scope === "managed" ? fixtureRoot : extraRoot, "hand-clone")
+        const result = await retireRetainedBatch(
+          options({
+            apply: true,
+            ...(scope === "borrower-only" ? { borrowerNamespaceRoots: [extraRoot] } : {}),
+            afterScan: () => {
+              const objects = join(borrower, ".git", "objects")
+              mkdirSync(join(objects, "info"), { recursive: true })
+              mkdirSync(join(objects, "pack"), { recursive: true })
+              writeFileSync(join(objects, "info", "alternates"), `${lender}\n`)
+            },
+          }),
+        )
+        expect(result.stopped).toContain("census-shifted")
+        expect(result.stopped).toContain(borrower)
+        expect(result.rows.map((row) => row.outcome)).toEqual(["kept", "kept", "kept"])
+        expect(readdirSync(root)).toHaveLength(3)
+        expect(result.windows).toEqual([expect.objectContaining({ entries: [], delta: "changed" })])
+      } finally {
+        // raw-delete-allow: the borrower namespace is a mkdtemp fixture created by this test.
+        rmSync(extraRoot, { recursive: true, force: true })
+      }
+    },
+  )
 
   // @cto 2026-11-14 (34127 REVISE): the shape a churning worktree leaves mid-scan. A recorded store that is GONE by
   // the time the lease window opens is caught by the estate delta, not by the owner pass — so any future rule that
@@ -1918,6 +1943,30 @@ describe("retired-namespace ageing (#34127)", () => {
     const result = await retireRetainedBatch(options({ apply: true }))
     expect(result.retiredAged).toBeUndefined()
     expect(existsSync(aged.dir)).toBe(true)
+  })
+
+  it("ages only managed roots while protecting their lenders from borrowers in the additional root", async () => {
+    const borrowerRoot = mkdtempSync(join(tmpdir(), "git-super-borrower-namespace-"))
+    try {
+      const old = eligible.getTime() - AGE - DAY
+      const lender = retiredStore(dateName(old), old)
+      const outside = join(borrowerRoot, ".retired", dateName(old))
+      const objects = join(outside, "store", "objects")
+      mkdirSync(join(objects, "info"), { recursive: true })
+      mkdirSync(join(objects, "pack"), { recursive: true })
+      borrow(objects, lender.objects)
+      utimesSync(outside, new Date(old), new Date(old))
+
+      const result = await retireRetainedBatch(
+        options({ apply: true, borrowerNamespaceRoots: [borrowerRoot], retiredMaxAgeMs: AGE }),
+      )
+      expect(row(result, lender.dir)).toMatchObject({ outcome: "kept", reason: expect.stringContaining(outside) })
+      expect(row(result, outside)).toBeUndefined()
+      expect(existsSync(outside)).toBe(true)
+    } finally {
+      // raw-delete-allow: the borrower namespace is a mkdtemp fixture created by this test.
+      rmSync(borrowerRoot, { recursive: true, force: true })
+    }
   })
   // Commander and the command node's param schema each drop a key they do not know; only a CLI run proves the 7-day
   // limit reaches the batch.

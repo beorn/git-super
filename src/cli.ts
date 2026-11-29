@@ -941,6 +941,12 @@ async function runInvocation(
       (value: string, previous: string[]) => [...previous, value],
       [],
     )
+    .option(
+      "--borrower-namespace <path>",
+      "additional borrower proof root outside the .retired ageing scope; repeat for each root",
+      (value: string, previous: string[]) => [...previous, value],
+      [],
+    )
     .option("--apply", "delete only entries passing preliminary and lease-held proofs; omitted means dry run")
     .option(
       "--rank-only",
@@ -978,6 +984,7 @@ async function runInvocation(
         common: string
         artifactDir: string
         namespace: string[]
+        borrowerNamespace: string[]
         apply?: boolean
         rankOnly?: boolean
         rankDeadlineSeconds?: string
@@ -988,6 +995,11 @@ async function runInvocation(
         custodyTargetBranch?: string
       }
       if (options.rankOnly === true) {
+        if (options.borrowerNamespace.length > 0) {
+          usage =
+            "git super worktree retention retire-batch: --borrower-namespace requires a retirement proof; --rank-only does not scan"
+          return
+        }
         if (options.proofDeadlineSeconds !== undefined) {
           usage = "git super worktree retention retire-batch: --proof-deadline-seconds does not apply with --rank-only"
           return
@@ -1038,6 +1050,7 @@ async function runInvocation(
             common: options.common,
             artifactDir: options.artifactDir,
             namespaceRoots: options.namespace,
+            borrowerNamespaceRoots: options.borrowerNamespace,
             ...(options.apply === true ? { apply: true } : {}),
             ...(options.custodyTargetBranch === undefined ? {} : { targetBranch: options.custodyTargetBranch }),
             ...(chunkSize === undefined ? {} : { chunkSize }),
@@ -1058,6 +1071,7 @@ async function runInvocation(
           common: options.common,
           artifactDir: options.artifactDir,
           namespaceRoots: options.namespace,
+          borrowerNamespaceRoots: options.borrowerNamespace,
           ...(options.apply === true ? { apply: true } : {}),
           ...(options.custodyTargetBranch === undefined ? {} : { targetBranch: options.custodyTargetBranch }),
           proofDeadlineMs: proofSeconds * 1000,
