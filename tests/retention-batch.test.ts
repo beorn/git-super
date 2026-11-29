@@ -486,6 +486,20 @@ describe("retention retirement batch (#33010)", async () => {
     expect(errors).toContain("namespace")
     expect(readdirSync(root)).toHaveLength(3)
   })
+
+  it("keeps the complete batch without a lease window when the estate scan exceeds its alternates cap", async () => {
+    const entries = readdirSync(root).sort()
+    const result = await retireRetainedBatch(
+      options({ apply: true, scanBounds: { maxAlternatesFiles: 0, scanMs: 30_000 } }),
+    )
+
+    expect(result.stopped).toContain("alternates-file bound")
+    expect(result.stoppedKind).toBe("stop")
+    expect(result.windows).toEqual([])
+    expect(result.rows).toHaveLength(entries.length)
+    for (const row of result.rows) expect(row).toMatchObject({ outcome: "kept", reason: result.stopped })
+    expect(readdirSync(root).sort()).toEqual(entries)
+  })
   // #35047: a 20-entry preliminary pass ran past Yrd's 1200 s timeout with no report and its walk still running. Under
   // the batch proof deadline every unproved entry is kept with the cause and the run reports its stop. 34127 (@cto
   // 2026-11-24 chunk ruling): that stop is a TIME stop, so the run exits 0 with its remainder named; only a condition

@@ -584,6 +584,7 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
   }
   if (new Set(entries).size !== entries.length) throw new Error("batch names an entry twice")
   const rows = new Map<string, BatchRow>()
+  const preliminary = new Map<string, RetentionVerifyResult>()
   const warnings: { entry: string; phase: "pre" | "held"; message: string }[] = []
   // 34127 (@cto 2026-11-24): set once the preliminary pass has ordered its proved entries; absent until then.
   let candidatesForResult: readonly string[] | undefined
@@ -908,7 +909,6 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
   // ---- Preliminary gates per entry, no lease ----------------------------------------------------
   // #35062: one witness index for the whole preliminary pass, built by the first member with at-risk objects.
   const preliminaryIndex = new CustodyIndexScope(join(options.artifactDir, "common", "custody-index", "pre"))
-  const preliminary = new Map<string, RetentionVerifyResult>()
   const kept = new Map<string, string>()
   let notStarted = 0
   let entriesLeft = entries.length
