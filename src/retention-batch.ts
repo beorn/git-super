@@ -35,6 +35,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
+import { lstat as lstatAsync, realpath as realpathAsync } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { acquireFlockWithTimeout, type FlockHandle } from "@bearly/flock"
 import { reapStaleWriterLease } from "./exclusive.ts"
@@ -1045,22 +1046,53 @@ export async function retireRetainedBatch(
   const owners = new Set<string>([common])
   const unproved: string[] = []
   const retiredExcluded: string[] = []
-  for (const objects of [
+  const objectPaths = [
     ...passScan.objectDirs,
     ...passScan.borrowers.filter((edge) => basename(edge.borrower) === "objects").map((edge) => edge.borrower),
-  ]) {
-    if (entries.some((entry) => within(entry, objects))) continue
-    if (retiredRoots.some((retiredRoot) => within(retiredRoot, objects))) {
-      if (!retiredExcluded.includes(objects)) retiredExcluded.push(objects)
-      continue
-    }
-    const owner = dirname(objects)
-    if (lstatSync(join(owner, "objects"), { throwIfNoEntry: false }) === undefined) {
-      unproved.push(objects)
-      continue
-    }
-    if (realpathSync(join(owner, "objects")) !== realpathSync(objects)) unproved.push(objects)
-    else owners.add(owner)
+  ]
+  type OwnerProbe = Readonly<{ kind: "owned" | "unproved" | "retired"; path: string }>
+  const ownerProbes = new Array<OwnerProbe | undefined>(objectPaths.length)
+  let nextOwnerIndex = 0
+  let ownerProbeFailed = false
+  // #39402: bounded readers overlap cold path probes. Collect by scan order so a lease or refusal's evidence stays stable.
+  const ownerReaders = await Promise.allSettled(
+    Array.from({ length: Math.min(8, objectPaths.length) }, async () => {
+      try {
+        while (!ownerProbeFailed) {
+          const index = nextOwnerIndex++
+          const objects = objectPaths[index]
+          if (objects === undefined) return
+          if (entries.some((entry) => within(entry, objects))) continue
+          if (retiredRoots.some((retiredRoot) => within(retiredRoot, objects))) {
+            ownerProbes[index] = { kind: "retired", path: objects }
+            continue
+          }
+          const owner = dirname(objects)
+          const ownedObjects = join(owner, "objects")
+          try {
+            await lstatAsync(ownedObjects)
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+            ownerProbes[index] = { kind: "unproved", path: objects }
+            continue
+          }
+          ownerProbes[index] =
+            (await realpathAsync(ownedObjects)) === (await realpathAsync(objects))
+              ? { kind: "owned", path: owner }
+              : { kind: "unproved", path: objects }
+        }
+      } catch (error) {
+        ownerProbeFailed = true
+        throw error
+      }
+    }),
+  )
+  const failedOwnerReader = ownerReaders.find((reader) => reader.status === "rejected")
+  if (failedOwnerReader !== undefined) throw failedOwnerReader.reason
+  for (const probe of ownerProbes) {
+    if (probe?.kind === "owned") owners.add(probe.path)
+    if (probe?.kind === "unproved") unproved.push(probe.path)
+    if (probe?.kind === "retired" && !retiredExcluded.includes(probe.path)) retiredExcluded.push(probe.path)
   }
   for (const registry of scan.registries) owners.add(dirname(registry))
   const ownerList = [...owners].sort()
