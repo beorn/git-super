@@ -458,6 +458,12 @@ function readColdOwner(source: ColdOwnerSource): { bytes: Buffer; absent: string
   return typeof absent === "string" && isAbsolute(absent) && provenAbsent(absent) ? { bytes, absent } : undefined
 }
 
+function hasGitStorage(owner: string): boolean {
+  return ["objects", "commondir", "gitdir"].some(
+    (name) => lstatSync(join(owner, name), { throwIfNoEntry: false }) !== undefined,
+  )
+}
+
 function coldOwnerChanged(proofs: Iterable<ColdOwnerProof>): string | undefined {
   for (const proof of proofs) {
     try {
@@ -1097,7 +1103,33 @@ export async function retireRetainedBatch(
     if (probe?.kind === "unproved") unproved.push(probe.path)
     if (probe?.kind === "retired" && !retiredExcluded.includes(probe.path)) retiredExcluded.push(probe.path)
   }
-  for (const registry of scan.registries) owners.add(dirname(registry))
+  const ownedRegistryDigests = new Set<string>()
+  for (const registry of scan.registries) {
+    if (!owners.has(dirname(registry))) continue
+    const digest = record.registries.get(registry)
+    if (digest !== undefined) ownedRegistryDigests.add(digest)
+  }
+  const copiedRegistryOwners: string[] = []
+  for (const registry of scan.registries) {
+    const owner = dirname(registry)
+    const digest = record.registries.get(registry)
+    // A byte-identical registry in an object-less metadata copy has no writer to lease. The real holder
+    // still follows its normal custody checks, and the copy stays in the estate and its digest recheck.
+    if (
+      apply &&
+      !owners.has(owner) &&
+      !entries.some((entry) => within(entry, owner)) &&
+      digest !== undefined &&
+      ownedRegistryDigests.has(digest) &&
+      lstatSync(join(owner, "HEAD"), { throwIfNoEntry: false })?.isFile() &&
+      lstatSync(join(owner, "config"), { throwIfNoEntry: false })?.isFile() &&
+      !hasGitStorage(owner)
+    ) {
+      copiedRegistryOwners.push(owner)
+      continue
+    }
+    owners.add(owner)
+  }
   const ownerList = [...owners].sort()
   const coldClassifications = new Map<string, ColdOwnerClassification>()
   const coldProofFailedOwners: string[] = []
@@ -1434,9 +1466,13 @@ export async function retireRetainedBatch(
             closeOverKeptBorrowers(entries, scan.borrowers, kept)
             for (const [member, reason] of kept) rows.set(member, { entry: member, outcome: "kept", reason })
           } else {
-            const changedCold = coldOwnerChanged(entryColdProofs.values())
-            if (changedCold !== undefined) {
-              stopped = `census-shifted: ${changedCold}; the batch deleted nothing more`
+            const revivedCopy = copiedRegistryOwners.find(hasGitStorage)
+            const changedOwner =
+              revivedCopy === undefined
+                ? coldOwnerChanged(entryColdProofs.values())
+                : `copied borrower registry holder ${revivedCopy} acquired Git storage`
+            if (changedOwner !== undefined) {
+              stopped = `census-shifted: ${changedOwner}; the batch deleted nothing more`
               rows.set(entry, { entry, outcome: "kept", reason: stopped })
               break
             }

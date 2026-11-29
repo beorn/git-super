@@ -343,6 +343,67 @@ describe("retention retirement batch (#33010)", async () => {
       rmSync(pointer, { force: true })
     }
   })
+  it.each([
+    ["byte-identical copy", "retired", undefined],
+    ["unmatched copy", "kept", "external writer lease owner is not a Git directory"],
+    ["copy whose registry changes after the scan", "kept", "changed since the scan"],
+    ["copy that gains Git storage after the scan", "kept", "acquired Git storage"],
+  ] as const)(
+    "preserves the live registry proof beside a %s",
+    async (shape, outcome, stop) => {
+      const [entry, borrower] = options().entries as [string, string]
+      const liveRegistry = join(common, "git-super-retained-borrowers")
+      const copy = join(fixtureRoot, "earlier-proof", "entry", "pre", "metadata", "product")
+      const copyRegistry = join(copy, basename(liveRegistry))
+      mkdirSync(liveRegistry, { recursive: true })
+      mkdirSync(join(copy, "yrd-worktree-mutations"), { recursive: true })
+      writeFileSync(
+        join(liveRegistry, "borrower.json"),
+        JSON.stringify({ retained: borrower, manifest: join(borrower, "manifest.json") }),
+      )
+      for (const file of ["HEAD", "config", "yrd-worktree-mutations/writer.lock"]) {
+        cpSync(join(common, file), join(copy, file))
+      }
+      cpSync(liveRegistry, copyRegistry, { recursive: true })
+      if (shape === "unmatched copy") {
+        const record = join(copyRegistry, "borrower.json")
+        writeFileSync(record, readFileSync(record, "utf8") + "\n")
+      }
+      try {
+        const live = await scanEstate([fixtureRoot], [common])
+        expect(live.survivorIntoRemoval).toContainEqual({ borrower, target: common })
+        expect(live.objectDirs.some((path) => path.startsWith(copy + "/"))).toBe(false)
+        const input = options({ entries: [entry] })
+        const preview = await retireRetainedBatch(input)
+        expect(preview.rows[0]?.outcome).toBe("would-retire")
+        const actual = await retireRetainedBatch({
+          ...input,
+          apply: true,
+          afterScan: () => {
+            if (shape === "copy that gains Git storage after the scan") mkdirSync(join(copy, "objects"))
+            if (shape === "copy whose registry changes after the scan") {
+              const record = join(copyRegistry, "borrower.json")
+              writeFileSync(record, readFileSync(record, "utf8") + "\n")
+            }
+          },
+        })
+        expect(actual.rows[0]?.outcome, JSON.stringify(actual.rows)).toBe(outcome)
+        expect(existsSync(entry)).toBe(outcome === "kept")
+        if (stop !== undefined) expect(actual.stopped).toContain(stop)
+        expect(existsSync(borrower)).toBe(true)
+        expect(existsSync(join(copyRegistry, "borrower.json"))).toBe(true)
+        expect((await scanEstate([fixtureRoot], [common])).survivorIntoRemoval).toContainEqual({
+          borrower,
+          target: common,
+        })
+      } finally {
+        rmSync(liveRegistry, { recursive: true, force: true })
+        rmSync(join(fixtureRoot, "earlier-proof"), { recursive: true, force: true })
+      }
+    },
+    120_000,
+  )
+
   // CTO 2cdcedf4: deleting a selected registry holder must not make the batch re-read its missing registry or
   // owning manifest. Existing fixtures have registries only outside the removal set.
   it("retires a sealed registry holder and continues through every later batch entry", async () => {
