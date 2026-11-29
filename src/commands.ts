@@ -69,6 +69,7 @@ export type RetentionBatchParams = Pick<
   | "root"
   | "common"
   | "namespaceRoots"
+  | "borrowerNamespaceRoots"
   | "artifactDir"
   | "apply"
   | "proofDeadlineMs"
@@ -82,6 +83,7 @@ export type RetentionChunksParams = Pick<
   | "root"
   | "common"
   | "namespaceRoots"
+  | "borrowerNamespaceRoots"
   | "artifactDir"
   | "apply"
   | "chunkSize"
@@ -515,6 +517,12 @@ function retiredMaxAge(input: Readonly<Record<string, unknown>>): { retiredMaxAg
   return { retiredMaxAgeMs: age }
 }
 
+function batchBorrowerNamespaces(input: Readonly<Record<string, unknown>>): string[] {
+  const roots = stringArray(input.borrowerNamespaceRoots, "borrowerNamespaceRoots")
+  if (roots.some((root) => root.trim() === "")) throw new Error("--borrower-namespace requires a nonempty path")
+  return roots
+}
+
 const retentionBatch = commandNode<CommandContext, RetentionBatchParams, RetentionBatchResult>({
   title: "Retire selected retained entries on one estate scan",
   description:
@@ -536,6 +544,7 @@ const retentionBatch = commandNode<CommandContext, RetentionBatchParams, Retenti
       root: held.root,
       common: held.common,
       namespaceRoots: held.namespaceRoots,
+      borrowerNamespaceRoots: batchBorrowerNamespaces(input),
       artifactDir: held.artifactDir,
       ...(held.custodyTargetBranch === undefined ? {} : { targetBranch: held.custodyTargetBranch }),
       ...(input.apply === true ? { apply: true } : {}),
@@ -582,6 +591,7 @@ export const retentionChunks = commandNode<CommandContext, RetentionChunksParams
       root: held.root,
       common: held.common,
       namespaceRoots: held.namespaceRoots,
+      borrowerNamespaceRoots: batchBorrowerNamespaces(input),
       artifactDir: held.artifactDir,
       ...(held.custodyTargetBranch === undefined ? {} : { targetBranch: held.custodyTargetBranch }),
       ...(input.apply === true ? { apply: true } : {}),

@@ -62,6 +62,8 @@ export type RetentionBatchOptions = Readonly<{
   root: string
   common: string
   namespaceRoots: readonly string[]
+  /** Additional borrower-proof roots. Ageing remains confined to namespaceRoots. */
+  borrowerNamespaceRoots?: readonly string[]
   /** One durable directory; each entry's proofs go under `<artifactDir>/<entry name>/{pre,held}`. */
   artifactDir: string
   /** False (the default) is a dry run: nothing is leased or deleted. */
@@ -561,6 +563,7 @@ function borrowerOrder(
 
 export async function retireRetainedBatch(options: RetentionBatchOptions): Promise<RetentionBatchResult> {
   const apply = options.apply === true
+  const borrowerScanRoots = [...new Set([...options.namespaceRoots, ...(options.borrowerNamespaceRoots ?? [])])]
   const monotonic = options.monotonic ?? (() => performance.now())
   // 34127 (@cto e8f6c3b5): entry boundaries are monotonic offsets from here.
   // 34127 (@cto turn58): the proof deadline is expressed in that same monotonic clock and handed to the verifier, so an
@@ -708,7 +711,7 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
       monotonic,
       entry,
       root,
-      namespaceRoots: options.namespaceRoots,
+      namespaceRoots: borrowerScanRoots,
       artifactDir: join(options.artifactDir, basename(entry), phase),
       commonArtifactDir: join(options.artifactDir, "common"),
       ...(options.gitRun === undefined ? {} : { gitRun: options.gitRun }),
@@ -728,13 +731,7 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
   // ---- One shared scan, recorded for the delta ------------------------------------------------
   const record = newEstateWalkRecord()
   const scanStarted = monotonic()
-  const scan = await scanEstate(
-    options.namespaceRoots,
-    entries,
-    options.scanBounds ?? BATCH_ESTATE_BOUNDS,
-    Date.now,
-    record,
-  )
+  const scan = await scanEstate(borrowerScanRoots, entries, options.scanBounds ?? BATCH_ESTATE_BOUNDS, Date.now, record)
   const scanSummary = {
     status: scan.status,
     detail: scan.detail,
@@ -982,7 +979,7 @@ export async function retireRetainedBatch(options: RetentionBatchOptions): Promi
     const roundScope = new CustodyRunScope(join(options.artifactDir, "common", "custody-fragments", `vanish-${round}`))
     vanishRounds.push([...new Set(hit.flatMap((entry) => preliminary.get(entry)?.vanishedAtRead ?? []))].sort())
     passScan = await scanEstate(
-      options.namespaceRoots,
+      borrowerScanRoots,
       entries,
       options.scanBounds ?? BATCH_ESTATE_BOUNDS,
       Date.now,
