@@ -24,6 +24,7 @@
  */
 import { measureRetainedBytes } from "./retention-bytes.ts"
 import { CustodyIndexScope } from "./retention-custody.ts"
+import { hash } from "node:crypto"
 import {
   existsSync,
   lstatSync,
@@ -424,7 +425,7 @@ function provenAbsent(path: string): boolean {
   }
 }
 
-type ColdOwner = Readonly<{ source: string; bytes: string; absent: string }>
+type ColdOwner = Readonly<{ source: string; digest: string; absent: string }>
 type ColdOwnerRead = ColdOwner | Readonly<{ failure: string }>
 
 /** Cold is an observed absent worktree, never a directory-class assumption (@cto 76cc52e6). */
@@ -451,17 +452,20 @@ function coldOwner(
   cache.set(source, undefined)
   try {
     if (lstatSync(source, { throwIfNoEntry: false })?.isFile() !== true) return undefined
-    const bytes = readFileSync(source, "utf8")
+    const bytes = readFileSync(source)
     let absent: unknown
     if (retained) {
-      const manifest: unknown = JSON.parse(bytes)
+      const manifest: unknown = JSON.parse(bytes.toString("utf8"))
       if (typeof manifest === "object" && manifest !== null && "path" in manifest) absent = manifest.path
     } else {
-      const gitdir = bytes.trim()
+      const gitdir = bytes.toString("utf8").trim()
       if (isAbsolute(gitdir) && basename(gitdir) === ".git") absent = dirname(gitdir)
     }
+    // A batch may read thousands of manifests. Keep their fingerprints for the held recheck.
     const proof =
-      typeof absent === "string" && isAbsolute(absent) && provenAbsent(absent) ? { source, bytes, absent } : undefined
+      typeof absent === "string" && isAbsolute(absent) && provenAbsent(absent)
+        ? { source, digest: hash("sha256", bytes, "hex"), absent }
+        : undefined
     cache.set(source, proof)
     return proof
   } catch (error) {
@@ -477,7 +481,7 @@ function coldOwnerChanged(proofs: ReadonlyMap<string, ColdOwner>): string | unde
   for (const [owner, proof] of proofs) {
     if (checked.has(proof.source)) continue
     checked.add(proof.source)
-    if (readFileSync(proof.source, "utf8") !== proof.bytes || !provenAbsent(proof.absent)) {
+    if (hash("sha256", readFileSync(proof.source), "hex") !== proof.digest || !provenAbsent(proof.absent)) {
       return `cold owner ${owner} changed: ${proof.source} or absent worktree ${proof.absent}`
     }
   }

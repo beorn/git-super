@@ -1638,36 +1638,41 @@ describe("retention retirement batch (#33010)", async () => {
 
   // Accepted requirement: a linked-worktree owner is cold only while its recorded worktree is absent; the
   // ordinary estate delta cannot see a re-created empty worktree (no objects), so this needs its own regression.
-  it.each([false, true])("rechecks an absent linked worktree before deletion (revived=%s)", async (revived) => {
-    const owner = join(common, "worktrees", "cold-owner")
-    mkdirSync(owner, { recursive: true })
-    git(owner, ["init", "--bare", "-q"])
-    git(owner, ["fetch", "-q", join(fixtureRoot, "dependency"), "main:refs/heads/main"])
-    git(owner, ["symbolic-ref", "HEAD", "refs/heads/main"])
-    const worktree = join(fixtureRoot, "revived-owner")
-    writeFileSync(join(owner, "gitdir"), `${join(worktree, ".git")}\n`)
-    const result = await retireRetainedBatch(
-      options({
-        apply: true,
-        afterScan: () => {
-          if (revived) mkdirSync(worktree)
-        },
-      }),
-    )
-    expect(result.owners?.cold).toBeGreaterThan(0)
-    expect(result.owners?.liveUnleased).toBe(0)
-    if (revived) {
-      expect(result.stopped, JSON.stringify(result.rows)).toContain("cold owner")
-      expect(result.rows.every((row) => row.outcome === "kept")).toBe(true)
-      expect(readdirSync(root)).toHaveLength(3)
-    } else {
-      expect(result.stopped).toBeUndefined()
-      expect(
-        result.rows.map((row) => row.outcome),
-        JSON.stringify(result.rows),
-      ).toEqual(["retired", "retired", "retired"])
-    }
-  })
+  it.each(["absent", "revived", "gitdir-changed"])(
+    "rechecks cold linked-worktree evidence before deletion (%s)",
+    async (mode) => {
+      const owner = join(common, "worktrees", "cold-owner")
+      mkdirSync(owner, { recursive: true })
+      git(owner, ["init", "--bare", "-q"])
+      git(owner, ["fetch", "-q", join(fixtureRoot, "dependency"), "main:refs/heads/main"])
+      git(owner, ["symbolic-ref", "HEAD", "refs/heads/main"])
+      const worktree = join(fixtureRoot, "revived-owner")
+      const gitdir = join(owner, "gitdir")
+      writeFileSync(gitdir, `${join(worktree, ".git")}\n`)
+      const result = await retireRetainedBatch(
+        options({
+          apply: true,
+          afterScan: () => {
+            if (mode === "revived") mkdirSync(worktree)
+            if (mode === "gitdir-changed") writeFileSync(gitdir, `${join(worktree, ".git")} `)
+          },
+        }),
+      )
+      expect(result.owners?.cold).toBeGreaterThan(0)
+      expect(result.owners?.liveUnleased).toBe(0)
+      if (mode !== "absent") {
+        expect(result.stopped, JSON.stringify(result.rows)).toContain("cold owner")
+        expect(result.rows.every((row) => row.outcome === "kept")).toBe(true)
+        expect(readdirSync(root)).toHaveLength(3)
+      } else {
+        expect(result.stopped).toBeUndefined()
+        expect(
+          result.rows.map((row) => row.outcome),
+          JSON.stringify(result.rows),
+        ).toEqual(["retired", "retired", "retired"])
+      }
+    },
+  )
 
   it("keeps a member that a kept member still borrows from, naming the borrower", async () => {
     const [first, second] = readdirSync(root)
