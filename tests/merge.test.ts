@@ -5091,7 +5091,9 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
 
     expect(result).toMatchObject({ state: "failed", partial: false, detail: { code: "gitlink-compose-unavailable" } })
     const message = (result as { detail?: { message?: string } }).detail?.message ?? ""
-    expect(message).toMatch(/git push --quiet --force-with-lease=refs\/git-super\/pins\/[0-9a-f]{40}:0{40} origin .* did not finish within 120000 ms in /u)
+    expect(message).toMatch(
+      /git push --quiet --force-with-lease=refs\/git-super\/pins\/[0-9a-f]{40}:0{40} origin .* did not finish within 120000 ms in /u,
+    )
     expect(message).toContain("git-super stopped it")
     expect(retainedPins(fixture.alpha)).toEqual([])
   })
