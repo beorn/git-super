@@ -205,7 +205,11 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
       } else if (canApply && remaining() > 0) {
         // A later chunk may have acquired borrowers outside the held delta's bounded discovery. Open the apply
         // pass with a full scan of the live estate and use only that pass's result to decide retirement.
-        chunk = await retireRetainedBatch({ ...batch, scanBounds: remainingScanBounds() }, proofBudgetAfterScan)
+        const applied = await retireRetainedBatch({ ...batch, scanBounds: remainingScanBounds() }, proofBudgetAfterScan)
+        chunk =
+          report.bytesEvidence === undefined
+            ? applied
+            : { ...applied, bytesEvidence: report.bytesEvidence + (applied.bytesEvidence ?? 0) }
       } else {
         const stopped = canApply ? "proof-deadline: no time remains for a fresh apply scan" : report.stopped
         if (stopped === undefined) throw new Error("retained report rejected apply without a reason")
