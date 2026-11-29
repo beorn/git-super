@@ -178,24 +178,60 @@ describe("chunked retained retirement (#34127)", () => {
     expect(result.nextCursor).toBe(cursor.lastExamined)
   }, 120_000)
 
-  it("charges slow discovery to the run while leaving a proof slice for the first entry", async () => {
+  it("charges slow discovery once so later report chunks still have a proof slice", async () => {
     const clock = { now: 0 }
     const estate = await vi.importActual<typeof import("../src/retention-estate.ts")>("../src/retention-estate.ts")
-    vi.mocked(scanEstate).mockImplementationOnce(async (...args) => {
+    vi.mocked(scanEstate).mockImplementation(async (...args) => {
       const snapshot = await estate.scanEstate(...args)
-      clock.now = 40_000
+      clock.now += 40_000
       return snapshot
     })
-    const result = await retireRetainedBatchInChunks(
-      options({
-        apply: false,
-        deadlineMs: 55_000,
-        monotonic: () => clock.now,
-      }),
-    )
-    expect(result.chunks[0]?.rows[0]?.outcome, result.chunks[0]?.stopped).toBe("would-retire")
-    expect(result.chunks[0]?.preliminaryEntryTimings?.[result.chunks[0]?.rows[0]?.entry ?? ""]?.sliceMs).toBe(15_000)
+    try {
+      const result = await retireRetainedBatchInChunks(
+        options({ apply: false, deadlineMs: 55_000, monotonic: () => clock.now }),
+      )
+      expect(result.rows.map((row) => row.outcome)).toEqual(["would-retire", "would-retire", "would-retire"])
+      expect(result.chunks[0]?.preliminaryEntryTimings?.[result.rows[0]?.entry ?? ""]?.sliceMs).toBe(15_000)
+    } finally {
+      vi.mocked(scanEstate).mockImplementation(estate.scanEstate)
+    }
   })
+
+  it("rescans candidate chunks and keeps a lender whose borrower appeared after the shared scan", async () => {
+    const config = options()
+    const [first, lateLender, knownLender] = config.entries as [string, string, string]
+    const outside = join(fixtureRoot, "between-chunk-borrowers")
+    const known = join(outside, "known", "objects")
+    const late = join(outside, "one", "two", "three", "four", "five", "objects")
+    const borrow = (objects: string, lender: string): void => {
+      mkdirSync(join(objects, "info"), { recursive: true })
+      writeFileSync(join(objects, "info", "alternates"), join(lender, "modules", "vendor", "dep", "objects") + "\n")
+    }
+    borrow(known, knownLender)
+    vi.mocked(scanEstate).mockClear()
+    try {
+      const result = await retireRetainedBatchInChunks({
+        ...config,
+        afterChunk: (chunk) => {
+          if (chunk.rows.some((row) => row.entry === first && row.outcome === "retired")) borrow(late, lateLender)
+        },
+      })
+      expect(result.rows.map(({ entry, outcome }) => [entry, outcome])).toEqual([
+        [first, "retired"],
+        [lateLender, "kept"],
+        [knownLender, "kept"],
+      ])
+      expect(result.rows[1]?.reason).toContain(late)
+      expect(existsSync(join(lateLender, "manifest.json"))).toBe(true)
+      expect(vi.mocked(scanEstate).mock.calls.map(([, entries]) => entries)).toEqual([
+        config.entries,
+        [first],
+        [lateLender],
+      ])
+    } finally {
+      rmSync(outside, { recursive: true, force: true })
+    }
+  }, 120_000)
 
   it("the next run begins after the cursor and wraps, so a kept head cannot starve the tail", async () => {
     const cursorFile = join(fixtureRoot, "cursor.json")

@@ -16,7 +16,8 @@
  *    the entry it stopped at in the cursor file, and the next run begins after it and wraps, so every entry is examined
  *    within as many nights as the estate has chunks.
  *
- * The caller still decides `apply`; a dry run proves chunk by chunk and deletes nothing, reporting the same rows.
+ * Report proofs share their discovery scan. Apply runs the normal batch proof against a fresh scan when the report
+ * finds a retirement candidate. The shared scan does not authorize deletion.
  */
 import { randomUUID } from "node:crypto"
 import { readFileSync, renameSync, writeFileSync, mkdirSync } from "node:fs"
@@ -27,7 +28,7 @@ import {
   type RetentionBatchOptions,
   type RetentionBatchResult,
 } from "./retention-batch.ts"
-import { BATCH_ESTATE_BOUNDS } from "./retention-estate.ts"
+import { BATCH_ESTATE_BOUNDS, projectEstateRemoval, scanEstate, type EstateScan } from "./retention-estate.ts"
 
 export type RetentionChunkOptions = RetentionBatchOptions &
   Readonly<{
@@ -132,6 +133,13 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
   const chunkSize = Math.max(1, Math.floor(options.chunkSize ?? DEFAULT_CHUNK_SIZE))
   const cursorFile = options.cursorFile ?? join(options.artifactDir, "cursor.json")
   const ordered = rotate(options.entries, readCursor(cursorFile))
+  let reportScan: EstateScan | undefined
+  const readReportEstate: typeof scanEstate = async (roots, entries, bounds, clock, record) => {
+    reportScan ??= await scanEstate(roots, ordered, bounds, clock, record)
+    const view = projectEstateRemoval(reportScan, entries)
+    const census = view.detail === reportScan.detail ? "" : `; run census: ${reportScan.detail}`
+    return { ...view, detail: `shared report scan: ${view.detail}${census}` }
+  }
 
   const chunks: RetentionBatchResult[] = []
   const rows: BatchRow[] = []
@@ -164,19 +172,60 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
     // #34127: only the first chunk ages `.retired`, so one run ages once and reports one row per directory.
     const { retiredMaxAgeMs, ...perChunk } = options
     const scanBounds = options.scanBounds ?? BATCH_ESTATE_BOUNDS
-    const chunk = await retireRetainedBatch(
-      {
-        ...perChunk,
-        ...(chunks.length === 0 && retiredMaxAgeMs !== undefined ? { retiredMaxAgeMs } : {}),
-        entries: slice,
-        scanBounds: { ...scanBounds, scanMs: Math.min(left, scanBounds.scanMs) },
-      },
-      (scanFinishedAt) => {
-        // Discovery uses the run's time. Divide the remaining proof time only after it finishes.
-        const proofTimeLeft = deadline === undefined ? Number.POSITIVE_INFINITY : Math.max(0, deadline - scanFinishedAt)
-        return Math.min(proofTimeLeft, Math.max(MIN_CHUNK_MS, Math.floor(proofTimeLeft / chunksLeft)))
-      },
-    )
+    const batch = {
+      ...perChunk,
+      ...(chunks.length === 0 && retiredMaxAgeMs !== undefined ? { retiredMaxAgeMs } : {}),
+      entries: slice,
+    }
+    const remainingScanBounds = () => ({ ...scanBounds, scanMs: Math.min(remaining(), scanBounds.scanMs) })
+    const proofBudgetAfterScan = (scanFinishedAt: number): number => {
+      const proofTimeLeft = deadline === undefined ? Number.POSITIVE_INFINITY : Math.max(0, deadline - scanFinishedAt)
+      return Math.min(proofTimeLeft, Math.max(MIN_CHUNK_MS, Math.floor(proofTimeLeft / chunksLeft)))
+    }
+    let chunk: RetentionBatchResult
+    if (isReproof) {
+      chunk = await retireRetainedBatch({ ...batch, scanBounds: remainingScanBounds() }, proofBudgetAfterScan)
+    } else {
+      const report = await retireRetainedBatch(
+        {
+          ...batch,
+          apply: false,
+          artifactDir: options.apply === true ? join(options.artifactDir, "report") : options.artifactDir,
+          scanBounds: remainingScanBounds(),
+        },
+        proofBudgetAfterScan,
+        readReportEstate,
+      )
+      const hasCandidates =
+        (report.candidates?.length ?? 0) > 0 ||
+        report.retiredAged?.some((row) => row.outcome === "would-retire") === true
+      const canApply = report.stoppedKind === undefined || report.stoppedKind === "deadline"
+      if (options.apply !== true || !hasCandidates) {
+        chunk = report
+      } else if (canApply && remaining() > 0) {
+        // A later chunk may have acquired borrowers outside the held delta's bounded discovery. Open the apply
+        // pass with a full scan of the live estate and use only that pass's result to decide retirement.
+        chunk = await retireRetainedBatch({ ...batch, scanBounds: remainingScanBounds() }, proofBudgetAfterScan)
+      } else {
+        const stopped = canApply ? "proof-deadline: no time remains for a fresh apply scan" : report.stopped
+        if (stopped === undefined) throw new Error("retained report rejected apply without a reason")
+        chunk = {
+          ...report,
+          stopped,
+          stoppedKind: canApply ? "deadline" : (report.stoppedKind ?? "stop"),
+          rows: report.rows.map((row) =>
+            row.outcome === "would-retire" ? { ...row, outcome: "kept", reason: stopped } : row,
+          ),
+          ...(report.retiredAged === undefined
+            ? {}
+            : {
+                retiredAged: report.retiredAged.map((row) =>
+                  row.outcome === "would-retire" ? { ...row, outcome: "skipped", reason: stopped } : row,
+                ),
+              }),
+        }
+      }
+    }
     chunks.push(chunk)
     rows.push(...chunk.rows)
     examined += chunk.rows.length

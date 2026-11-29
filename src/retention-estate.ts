@@ -542,31 +542,53 @@ export async function scanEstate(
     if (left.alternatesFile !== right.alternatesFile) return left.alternatesFile < right.alternatesFile ? -1 : 1
     return left.line < right.line ? -1 : left.line > right.line ? 1 : 0
   })
-  const survivorIntoRemoval = borrowers.filter(
-    (edge) =>
-      removalRoots.some((root) => within(root, edge.target)) &&
-      !removalRoots.some((root) => within(root, edge.borrower)),
-  )
-  // The example must not make otherwise identical complete censuses depend on filesystem walk order.
-  const firstSurvivor = survivorIntoRemoval.reduce<EstateBorrower | undefined>(
-    (first, edge) => (first === undefined || compareEstateEdges(edge, first) < 0 ? edge : first),
-    undefined,
+  const scan = projectEstateRemoval(
+    {
+      status: "pass",
+      detail: `${objectDirs.size} object dir(s), ${alternatesFiles} alternates file(s), ${borrowers.length} reverse link(s)`,
+      roots,
+      objectDirs: [...objectDirs].sort(),
+      alternatesFiles,
+      borrowers,
+      registries: [...registryDirs].sort(),
+      survivorIntoRemoval: [],
+      danglingAlternates,
+    },
+    removalRoots,
   )
   return {
-    status: survivorIntoRemoval.length === 0 ? "pass" : "blocked",
+    ...scan,
     detail:
-      (firstSurvivor === undefined
-        ? `${objectDirs.size} object dir(s), ${alternatesFiles} alternates file(s), ${borrowers.length} reverse link(s)`
-        : `${survivorIntoRemoval.length} survivor borrower(s) into the removal set, e.g. ${firstSurvivor.borrower} -> ${firstSurvivor.target}`) +
+      scan.detail +
       (danglingAlternates.length === 0 ? "" : `; ${danglingAlternates.length} dangling alternates line(s) excluded`) +
       (vanishedDuringWalk === 0 ? "" : `; ${vanishedDuringWalk} director(ies) vanished during the walk`),
-    roots,
-    objectDirs: [...objectDirs].sort(),
-    alternatesFiles,
-    borrowers,
-    registries: [...registryDirs].sort(),
+  }
+}
+
+/** Apply a chunk's removal set to the borrower edges of a recorded report scan. Paths are absolute. */
+export function projectEstateRemoval(scan: EstateScan, removalRoots: readonly string[]): EstateScan {
+  if (scan.status === "unknown") return scan
+  // Match the case-insensitive comparison of Windows relative paths.
+  const key = sep === "\\" ? (path: string) => path.toLowerCase() : (path: string) => path
+  const selected = new Set(removalRoots.map(key))
+  const inSelection = (path: string): boolean => {
+    for (;;) {
+      if (selected.has(key(path))) return true
+      const parent = dirname(path)
+      if (parent === path) return false
+      path = parent
+    }
+  }
+  const survivorIntoRemoval = scan.borrowers.filter((edge) => inSelection(edge.target) && !inSelection(edge.borrower))
+  const firstSurvivor = survivorIntoRemoval[0]
+  return {
+    ...scan,
+    status: firstSurvivor === undefined ? "pass" : "blocked",
+    detail:
+      firstSurvivor === undefined
+        ? `${scan.objectDirs.length} object dir(s), ${scan.alternatesFiles} alternates file(s), ${scan.borrowers.length} reverse link(s)`
+        : `${survivorIntoRemoval.length} survivor borrower(s) into the removal set, e.g. ${firstSurvivor.borrower} -> ${firstSurvivor.target}`,
     survivorIntoRemoval,
-    danglingAlternates,
   }
 }
 

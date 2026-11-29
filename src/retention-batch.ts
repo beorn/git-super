@@ -571,6 +571,7 @@ function borrowerOrder(
 export async function retireRetainedBatch(
   options: RetentionBatchOptions,
   proofBudgetAfterScan?: (scanFinishedAt: number) => number,
+  reportEstate?: typeof scanEstate,
 ): Promise<RetentionBatchResult> {
   const apply = options.apply === true
   const borrowerScanRoots = [...new Set([...options.namespaceRoots, ...(options.borrowerNamespaceRoots ?? [])])]
@@ -742,7 +743,8 @@ export async function retireRetainedBatch(
   // ---- One shared scan, recorded for the delta ------------------------------------------------
   const record = newEstateWalkRecord()
   const scanStarted = monotonic()
-  const scan = await scanEstate(borrowerScanRoots, entries, options.scanBounds ?? BATCH_ESTATE_BOUNDS, Date.now, record)
+  const readEstate = apply ? scanEstate : (reportEstate ?? scanEstate)
+  const scan = await readEstate(borrowerScanRoots, entries, options.scanBounds ?? BATCH_ESTATE_BOUNDS, Date.now, record)
   const scanFinished = monotonic()
   if (proofBudgetAfterScan !== undefined) {
     proofBudgetMs = proofBudgetAfterScan(scanFinished)
@@ -982,7 +984,8 @@ export async function retireRetainedBatch(
   // unknown with every round's paths named.
   const vanishRounds: string[][] = []
   let passScan = scan
-  for (let round = 1; round <= 3; round += 1) {
+  // A shared report keeps a vanished input unknown. The fresh apply pass can re-inventory, as can a standalone batch.
+  for (let round = 1; (apply || reportEstate === undefined) && round <= 3; round += 1) {
     const hit = entries.filter((entry) => {
       const proof = preliminary.get(entry)
       return proof !== undefined && proof.verdict === "unknown" && (proof.vanishedAtRead?.length ?? 0) > 0
