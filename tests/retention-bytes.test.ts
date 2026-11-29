@@ -6,7 +6,7 @@
  * @consumer `yrd env retained --retire-expired` dry-run; #34270
  * @testonly none
  */
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, test } from "vitest"
@@ -170,9 +170,13 @@ describe("retained entry ranking (#34920)", async () => {
         const measured = await measureRetainedBytes(roots)
         if (roots[0] === paths.vanishing) rmSync(paths.vanishing!, { recursive: true })
         if (roots[0] === paths.swapped) {
-          rmSync(paths.swapped!, { recursive: true })
-          mkdirSync(join(root, "elsewhere"))
-          mkdirSync(paths.swapped!)
+          // Replace by rename with both directories alive at once. Deleting and recreating the entry lets the filesystem
+          // reuse the inode, and a same-millisecond ctime makes the new directory look identical to the measured one, so
+          // the walk ranks it instead of calling it replaced (2/25 reruns of this case failed that way, 2026-11-29).
+          const incoming = join(root, "swapped-incoming")
+          mkdirSync(incoming)
+          renameSync(paths.swapped!, join(root, "swapped-displaced"))
+          renameSync(incoming, paths.swapped!)
         }
         return measured
       },
