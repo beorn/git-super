@@ -2905,6 +2905,7 @@ async function composeGitlinks(
         ],
         stageEvidence,
         target,
+        theirs: targeted !== undefined && targeted.kind === "compose" ? targeted.incomingSha : undefined,
       }),
     }
   }
@@ -3145,9 +3146,10 @@ function composeRefused(
     rootConflict: boolean
     stageEvidence: string
     target: string
+    theirs: string | undefined
   }>,
 ): GitResultDetail {
-  const { entries, evidence, head, ours, paths, reasons, rootConflict, stageEvidence, target } = refusal
+  const { entries, evidence, head, ours, paths, reasons, rootConflict, stageEvidence, target, theirs } = refusal
   const located = paths.map((path) => JSON.stringify(path)).join(", ")
   const claim = rootConflict
     ? `conflicts with current HEAD ${head} at ${located}`
@@ -3162,7 +3164,7 @@ function composeRefused(
     ? `Submodule main was rewound away from the recorded base, so this pin cannot be merged onto it; re-cut onto ${onto} and submit again.`
     : // 28360: a conflicted pin still needs ITS OWN re-cut, and the remedy names
       // the merge that produces it rather than only the pin it must land on.
-      `Merge the submodule's own main into the submodule commit, re-cut onto ${onto}, and submit again.`
+      `Re-cut onto ${onto}: start a new branch from ${onto} in the ${located} submodule, merge ${theirs ?? "the change's pinned commit"} into it so ${onto} stays the first parent (git -C <submodule> switch -c <branch> ${onto} && git -C <submodule> merge --no-ff ${theirs ?? "<pin>"}), re-record the gitlink, and submit again.`
   return obviousDetail(
     "gitlink-compose-refused",
     `Merge ${target} ${claim}, and the diverged submodule could not be merged: ${reasons.join("; ")}; no commit was written.${stageEvidence ? ` ${stageEvidence}` : ""}`,

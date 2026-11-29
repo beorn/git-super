@@ -1325,8 +1325,10 @@ describe("git super merge", () => {
         evidence: expect.stringContaining(`merge-tree --write-tree ${refusedMain} ${unpublished}`),
         // 38894: the cure names the pin to re-cut onto and the merge that produces it,
         // and claims no merge the code will not perform. 28360: a conflicted pin is
-        // still the author's own re-cut.
-        next: `Merge the submodule's own main into the submodule commit, re-cut onto ${refusedMain}, and submit again.`,
+        // still the author's own re-cut. 31558: the direction is the publishing
+        // guard's -- main stays the first parent, the pin is merged into it -- with
+        // the commands that produce it.
+        next: `Re-cut onto ${refusedMain}: start a new branch from ${refusedMain} in the "packages/alpha" submodule, merge ${unpublished} into it so ${refusedMain} stays the first parent (git -C <submodule> switch -c <branch> ${refusedMain} && git -C <submodule> merge --no-ff ${unpublished}), re-record the gitlink, and submit again.`,
         owner: "the caller",
       },
     })
@@ -3365,7 +3367,8 @@ describe("git super merge", () => {
     const message = result.detail?.message ?? ""
     // The conflict is named, and the cure names the pin to re-cut onto.
     expect(message).toContain("content conflict in: alpha.ts")
-    expect(message).toContain(`re-cut onto ${current}`)
+    // 31558: the cure opens with the direction -- re-cut onto current main -- so match it case-insensitively.
+    expect(message.toLowerCase()).toContain(`re-cut onto ${current}`)
     // A merged-anyway claim would be the old lie (38894).
     expect(message).not.toContain("a diverged submodule is merged here")
     expect(git(fixture.product, "rev-parse", "HEAD")).toBe(headBefore)
