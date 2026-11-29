@@ -2769,8 +2769,13 @@ describe("createGitWorktreeStore", () => {
    * @level l1
    * @consumer git-super status and worktree removal
    * @testonly none
+   * @timeout Why 30 s and not vitest's 5 s default: this case creates three real repositories with submodules, runs the
+   *          CLI six times and performs four retained removals through the filesystem. Measured 2026-11-29 on the dev
+   *          host (warm: 2.1 s; three cold runs: 3.4 s, 4.0 s, 4.2 s of test body, 5.7 s wall), so a loaded 2-vCPU CI
+   *          runner crosses 5 s and the run fails as "Test timed out" (beorn/git-super CI run 46309892396). 30 s is the
+   *          same bound the sibling worktree-add fixture uses.
    */
-  it("reports never-checked-out submodules and removes only clean worktrees", async () => {
+  it("reports never-checked-out submodules and removes only clean worktrees", { timeout: 30_000 }, async () => {
     const root = await mkdtemp(join(canonicalTmpdir(), "git-super-uninitialized-"))
     try {
       const fixture = createProductFixture(root)
