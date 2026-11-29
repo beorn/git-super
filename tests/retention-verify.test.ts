@@ -47,6 +47,7 @@ import {
   type RetentionAuditRecord,
 } from "../src/retention-audit-record.ts"
 import { readLines, SidecarWriter } from "../src/retention-stream.ts"
+import * as worktreeRemoval from "../src/worktree-removal.ts"
 import {
   DEFAULT_NON_OBJECT_METADATA_BOUNDS,
   GATE_ORDER,
@@ -1459,9 +1460,7 @@ describe("retention verify gates 1-6", async () => {
     expect([...reread.heads].sort()).toEqual([moved])
   })
 
-  // #35047 + @cto turn44: a batch caller bounds every proof by one deadline. That deadline now reaches the contents scan
-  // too, so an already-spent grant refuses THERE instead of paying a full contents read and leaving only the head census
-  // to notice. No contents-only or census-only Git child may start once the grant is spent.
+  // #39402: an already-spent grant stops before walking the copy. No contents or census Git child may start.
   it("keeps an entry whose proof starts past the caller's deadline, starting no contents or census Git", async () => {
     const started: string[] = []
     const run: typeof defaultGitRun = (args, options) => {
@@ -1479,7 +1478,7 @@ describe("retention verify gates 1-6", async () => {
       gitRun: run,
     })
     expect(result.verdict).toBe("unknown")
-    expect(result.gates.find((gate) => gate.gate === "candidate-contents")).toMatchObject({
+    expect(result.gates.find((gate) => gate.gate === "copy-manifest")).toMatchObject({
       status: "unknown",
       message: expect.stringContaining("shared proof deadline is exhausted"),
     })
@@ -1491,6 +1490,39 @@ describe("retention verify gates 1-6", async () => {
     expect(started.filter((call) => call.includes("--batch-all-objects"))).toEqual([])
     expect(started.filter((call) => call.startsWith("config"))).toEqual([])
     expect(retentionRemovalBoundary(result).authorized).toBe(false)
+  })
+
+  it("keeps the entry when its copy walk spends the proof deadline before writing metadata", async () => {
+    let now = 0
+    const deadline = 1_000
+    const manifest = worktreeRemoval.manifest
+    const walk = vi.spyOn(worktreeRemoval, "manifest").mockImplementationOnce((...args) => {
+      now = deadline
+      return manifest(...args)
+    })
+    const artifactDir = join(base.artifactDir, "copy-deadline")
+    try {
+      const result = await verifyRetainedEntry({
+        entry: base.entry,
+        root: base.root,
+        namespaceRoots: [fixtureRoot as string],
+        artifactDir,
+        allowTemporaryArtifactDir: true,
+        clock: eligible(),
+        deadline,
+        monotonic: () => now,
+      })
+      expect(walk).toHaveBeenCalledTimes(1)
+      expect(result.verdict).toBe("unknown")
+      expect(result.gates.find((gate) => gate.gate === "copy-manifest")).toMatchObject({
+        status: "unknown",
+        message: expect.stringContaining("shared proof deadline is exhausted"),
+      })
+      expect(existsSync(artifactDir)).toBe(false)
+      expect(retentionRemovalBoundary(result).authorized).toBe(false)
+    } finally {
+      walk.mockRestore()
+    }
   })
 
   // @cto turn44: the head census is bounded from its FIRST command, on the pass's own injected clock. The grant here is

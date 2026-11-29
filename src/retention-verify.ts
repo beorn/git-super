@@ -46,6 +46,7 @@ import { RETENTION_STREAM_RSS_BOUND_BYTES, type SidecarRef } from "./retention-s
 import { readRetentionAudits, matchRetentionAudit, type RetentionAuditBinding } from "./retention-audit-record.ts"
 import {
   canonicalProspectivePath,
+  checkRemovalExecution,
   manifest,
   metadataFileDigest,
   rebuildRetainedCopyProof,
@@ -246,8 +247,8 @@ export type RetentionVerifyOptions = Readonly<{
   gitStream?: GitStreamFactory
   monotonic?: () => number
   /**
-   * #35047: absolute proof deadline in the `monotonic` clock domain (Date.now by default). Gate 5 custody stops at it
-   * and reports `unknown`, so a proof cut off by its caller's deadline keeps the entry instead of running on.
+   * #35047: absolute proof deadline in the `monotonic` clock domain (Date.now by default). Copy verification and the
+   * contents and custody scans report `unknown` when a proof runs out of time.
    */
   deadline?: number
   /**
@@ -365,6 +366,8 @@ function isStringArray(value: unknown): value is readonly string[] {
  * earlier GitSuper predates the field. A field that is PRESENT but malformed is a violated
  * condition (`blocked`). The distinction is reader-facing only; both preserve the entry.
  */
+class RetainedCopyDeadlineError extends Error {}
+
 class ManifestShapeError extends Error {
   readonly kind: "absent" | "invalid"
   constructor(message: string, kind: "absent" | "invalid") {
@@ -926,7 +929,23 @@ async function evaluateRetainedEntry(
   // ---- Gate 2: full copy-to-manifest comparison + non-object metadata sidecar -----------
   let metadataBundleDigest: string | undefined
   let sidecarDir: string | undefined
+  const copyDeadline = options.deadline
+  const copyExecution =
+    copyDeadline === undefined || copyDeadline === Number.POSITIVE_INFINITY
+      ? undefined
+      : {
+          remainingMs: () => {
+            const remaining = copyDeadline - monotonic()
+            if (remaining <= 0) {
+              throw new RetainedCopyDeadlineError(
+                "shared proof deadline is exhausted while verifying the retained copy",
+              )
+            }
+            return remaining
+          },
+        }
   try {
+    checkRemovalExecution(copyExecution)
     const wrongTopLevel = wrapperTopLevelRefusal(entryReal, proof, audits)
     if (wrongTopLevel !== undefined) {
       push(wrongTopLevel)
@@ -948,7 +967,8 @@ async function evaluateRetainedEntry(
         gitDir: dirname(proof.modules),
         modules: expectedCopyRoot,
       }
-      const actual = await manifest(expectedCopyRoot, custody, true, false)
+      const actual = await manifest(expectedCopyRoot, custody, true, false, copyExecution)
+      checkRemovalExecution(copyExecution)
       const expectedEntries = expectedCopy(proof.entries)
       const differingEntry = firstDifference(expectedEntries, actual.entries)
       if (differingEntry !== undefined) {
@@ -960,6 +980,7 @@ async function evaluateRetainedEntry(
         )
         return finish()
       }
+      checkRemovalExecution(copyExecution)
       const differingFile = firstDifference(proof.files, actual.files)
       if (differingFile !== undefined) {
         push(
@@ -971,6 +992,7 @@ async function evaluateRetainedEntry(
         return finish()
       }
       for (const store of proof.externalObjectStores) {
+        checkRemovalExecution(copyExecution)
         const link = join(expectedCopyRoot, store.path)
         const stats = lstatSync(link)
         if (!stats.isSymbolicLink()) {
@@ -1074,7 +1096,7 @@ async function evaluateRetainedEntry(
       })
       if (legacy && result.audit !== undefined) {
         const audit = result.audit
-        const originalDigest = await metadataFileDigest(manifestPath)
+        const originalDigest = await metadataFileDigest(manifestPath, copyExecution)
         if (originalDigest !== result.manifestSha256) {
           throw new Error(`original manifest ${manifestPath} changed before its external preservation`)
         }
@@ -1135,6 +1157,7 @@ async function evaluateRetainedEntry(
           return finish()
         }
       }
+      checkRemovalExecution(copyExecution)
       try {
         mkdirSync(artifactDir, { recursive: true })
         mkdirSync(bundle, { recursive: true })
@@ -1180,8 +1203,10 @@ async function evaluateRetainedEntry(
         return finish()
       }
       for (const { source, target, sha256 } of metadataFiles) {
+        checkRemovalExecution(copyExecution)
         mkdirSync(dirname(target), { recursive: true })
         copyFileSync(source, target)
+        checkRemovalExecution(copyExecution)
         if (createHash("sha256").update(readFileSync(target)).digest("hex") !== sha256) {
           push(
             refusal("copy-manifest", `metadata bundle ${target} read-back does not match manifest ${sha256}`, {
@@ -1192,7 +1217,9 @@ async function evaluateRetainedEntry(
           return finish()
         }
       }
+      checkRemovalExecution(copyExecution)
       metadataBundleDigest = digestDirectory(bundle)
+      checkRemovalExecution(copyExecution)
       push({
         gate: "copy-manifest",
         status: "pass",
@@ -1201,11 +1228,14 @@ async function evaluateRetainedEntry(
       })
     }
   } catch (error) {
+    const path = proof.retained ?? entryReal
     push(
-      refusal("copy-manifest", error instanceof Error ? error.message : String(error), {
-        path: proof.retained ?? entryReal,
-        remedy: "An unreadable or changed copy cannot be proven; preserve the entry and investigate.",
-      }),
+      error instanceof RetainedCopyDeadlineError
+        ? incomplete("copy-manifest", error.message, { path })
+        : refusal("copy-manifest", error instanceof Error ? error.message : String(error), {
+            path,
+            remedy: "An unreadable or changed copy cannot be proven; preserve the entry and investigate.",
+          }),
     )
     return finish()
   }
