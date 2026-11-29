@@ -565,13 +565,11 @@ export async function scanEstate(
   }
 }
 
-/** Apply a chunk's removal set to the borrower edges of a recorded report scan. Paths are absolute. */
-export function projectEstateRemoval(scan: EstateScan, removalRoots: readonly string[]): EstateScan {
-  if (scan.status === "unknown") return scan
+function estateSelection(roots: readonly string[]): (path: string) => boolean {
   // Match the case-insensitive comparison of Windows relative paths.
   const key = sep === "\\" ? (path: string) => path.toLowerCase() : (path: string) => path
-  const selected = new Set(removalRoots.map(key))
-  const inSelection = (path: string): boolean => {
+  const selected = new Set(roots.map(key))
+  return (path: string): boolean => {
     for (;;) {
       if (selected.has(key(path))) return true
       const parent = dirname(path)
@@ -579,6 +577,12 @@ export function projectEstateRemoval(scan: EstateScan, removalRoots: readonly st
       path = parent
     }
   }
+}
+
+/** Apply a chunk's removal set to the borrower edges of a recorded report scan. Paths are absolute. */
+export function projectEstateRemoval(scan: EstateScan, removalRoots: readonly string[]): EstateScan {
+  if (scan.status === "unknown") return scan
+  const inSelection = estateSelection(removalRoots)
   const survivorIntoRemoval = scan.borrowers.filter((edge) => inSelection(edge.target) && !inSelection(edge.borrower))
   const firstSurvivor = survivorIntoRemoval[0]
   return {
@@ -589,6 +593,19 @@ export function projectEstateRemoval(scan: EstateScan, removalRoots: readonly st
         ? `${scan.objectDirs.length} object dir(s), ${scan.alternatesFiles} alternates file(s), ${scan.borrowers.length} reverse link(s)`
         : `${survivorIntoRemoval.length} survivor borrower(s) into the removal set, e.g. ${firstSurvivor.borrower} -> ${firstSurvivor.target}`,
     survivorIntoRemoval,
+  }
+}
+
+/** Drop paths beneath stores this run verified it removed. Later reports still treat other census facts as hints. */
+export function forgetRetiredEstatePaths(scan: EstateScan, retired: readonly string[]): EstateScan {
+  const removed = estateSelection(retired)
+  return {
+    ...scan,
+    objectDirs: scan.objectDirs.filter((path) => !removed(path)),
+    registries: scan.registries.filter((path) => !removed(path)),
+    borrowers: scan.borrowers.filter((edge) => !removed(edge.borrower)),
+    survivorIntoRemoval: scan.survivorIntoRemoval.filter((edge) => !removed(edge.borrower)),
+    danglingAlternates: scan.danglingAlternates.filter((row) => !removed(row.store)),
   }
 }
 

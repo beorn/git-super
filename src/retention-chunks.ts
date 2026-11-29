@@ -28,7 +28,13 @@ import {
   type RetentionBatchOptions,
   type RetentionBatchResult,
 } from "./retention-batch.ts"
-import { BATCH_ESTATE_BOUNDS, projectEstateRemoval, scanEstate, type EstateScan } from "./retention-estate.ts"
+import {
+  BATCH_ESTATE_BOUNDS,
+  forgetRetiredEstatePaths,
+  projectEstateRemoval,
+  scanEstate,
+  type EstateScan,
+} from "./retention-estate.ts"
 
 export type RetentionChunkOptions = RetentionBatchOptions &
   Readonly<{
@@ -124,6 +130,41 @@ function rotate(entries: readonly string[], cursor: Cursor | undefined): readonl
   return [...entries.slice(at + 1), ...entries.slice(0, at + 1)]
 }
 
+async function applyReportedChunk(
+  report: RetentionBatchResult,
+  remaining: () => number,
+  apply: () => Promise<RetentionBatchResult>,
+): Promise<RetentionBatchResult> {
+  const hasCandidates =
+    (report.candidates?.length ?? 0) > 0 || report.retiredAged?.some((row) => row.outcome === "would-retire") === true
+  if (!hasCandidates) return report
+  const canApply = report.stoppedKind === undefined || report.stoppedKind === "deadline"
+  if (canApply && remaining() > 0) {
+    // Fresh discovery can find borrowers outside the held delta's search. Use only the fresh proof for retirement.
+    const applied = await apply()
+    return report.bytesEvidence === undefined
+      ? applied
+      : { ...applied, bytesEvidence: report.bytesEvidence + (applied.bytesEvidence ?? 0) }
+  }
+  const stopped = canApply ? "proof-deadline: no time remains for a fresh apply scan" : report.stopped
+  if (stopped === undefined) throw new Error("retained report rejected apply without a reason")
+  return {
+    ...report,
+    stopped,
+    stoppedKind: canApply ? "deadline" : (report.stoppedKind ?? "stop"),
+    rows: report.rows.map((row) =>
+      row.outcome === "would-retire" ? { ...row, outcome: "kept", reason: stopped } : row,
+    ),
+    ...(report.retiredAged === undefined
+      ? {}
+      : {
+          retiredAged: report.retiredAged.map((row) =>
+            row.outcome === "would-retire" ? { ...row, outcome: "skipped", reason: stopped } : row,
+          ),
+        }),
+  }
+}
+
 export async function retireRetainedBatchInChunks(options: RetentionChunkOptions): Promise<RetentionChunkResult> {
   const monotonic = options.monotonic ?? (() => performance.now())
   const started = monotonic()
@@ -182,9 +223,10 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
       const proofTimeLeft = deadline === undefined ? Number.POSITIVE_INFINITY : Math.max(0, deadline - scanFinishedAt)
       return Math.min(proofTimeLeft, Math.max(MIN_CHUNK_MS, Math.floor(proofTimeLeft / chunksLeft)))
     }
+    const apply = () => retireRetainedBatch({ ...batch, scanBounds: remainingScanBounds() }, proofBudgetAfterScan)
     let chunk: RetentionBatchResult
     if (isReproof) {
-      chunk = await retireRetainedBatch({ ...batch, scanBounds: remainingScanBounds() }, proofBudgetAfterScan)
+      chunk = await apply()
     } else {
       const report = await retireRetainedBatch(
         {
@@ -196,39 +238,14 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
         proofBudgetAfterScan,
         readReportEstate,
       )
-      const hasCandidates =
-        (report.candidates?.length ?? 0) > 0 ||
-        report.retiredAged?.some((row) => row.outcome === "would-retire") === true
-      const canApply = report.stoppedKind === undefined || report.stoppedKind === "deadline"
-      if (options.apply !== true || !hasCandidates) {
-        chunk = report
-      } else if (canApply && remaining() > 0) {
-        // A later chunk may have acquired borrowers outside the held delta's bounded discovery. Open the apply
-        // pass with a full scan of the live estate and use only that pass's result to decide retirement.
-        const applied = await retireRetainedBatch({ ...batch, scanBounds: remainingScanBounds() }, proofBudgetAfterScan)
-        chunk =
-          report.bytesEvidence === undefined
-            ? applied
-            : { ...applied, bytesEvidence: report.bytesEvidence + (applied.bytesEvidence ?? 0) }
-      } else {
-        const stopped = canApply ? "proof-deadline: no time remains for a fresh apply scan" : report.stopped
-        if (stopped === undefined) throw new Error("retained report rejected apply without a reason")
-        chunk = {
-          ...report,
-          stopped,
-          stoppedKind: canApply ? "deadline" : (report.stoppedKind ?? "stop"),
-          rows: report.rows.map((row) =>
-            row.outcome === "would-retire" ? { ...row, outcome: "kept", reason: stopped } : row,
-          ),
-          ...(report.retiredAged === undefined
-            ? {}
-            : {
-                retiredAged: report.retiredAged.map((row) =>
-                  row.outcome === "would-retire" ? { ...row, outcome: "skipped", reason: stopped } : row,
-                ),
-              }),
-        }
-      }
+      chunk = options.apply === true ? await applyReportedChunk(report, remaining, apply) : report
+    }
+    const retiredPaths = chunk.rows.filter((row) => row.outcome === "retired").map((row) => row.entry)
+    for (const aged of chunk.retiredAged ?? []) {
+      if (aged.outcome === "retired") retiredPaths.push(aged.path)
+    }
+    if (reportScan !== undefined && retiredPaths.length > 0) {
+      reportScan = forgetRetiredEstatePaths(reportScan, retiredPaths)
     }
     chunks.push(chunk)
     rows.push(...chunk.rows)
