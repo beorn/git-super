@@ -137,7 +137,7 @@ beforeEach(() => {
   rmSync(join(fixtureRoot, "graph-witness"), { recursive: true, force: true })
   // raw-delete-allow: the .retired fixtures this file creates under its own mkdtemp fixture root.
   rmSync(join(fixtureRoot, ".retired"), { recursive: true, force: true })
-  for (const name of ["owner-list-a", "owner-list-b", "store-a", "store-b", "store-x"]) {
+  for (const name of ["owner-list-a", "owner-list-b", "store-a", "store-b", "store-x", "unreadable-registries"]) {
     rmSync(join(fixtureRoot, name), { recursive: true, force: true })
   }
 })
@@ -224,6 +224,29 @@ describe("retention retirement batch (#33010)", async () => {
     expect(new Set(refs).size).toBe(1)
     expect(new Set(refs.map((ref) => dirname(ref)))).toEqual(new Set([join(options().artifactDir, "common")]))
     expect(result.warnings).toEqual([])
+  })
+
+  // #39425: the estate scan finishes past an unreadable borrower registry and names every one, but the scan stays
+  // unknown, so an apply batch keeps every entry and deletes nothing.
+  it("keeps every entry when the estate names unreadable borrower registries", async () => {
+    const stray = join(fixtureRoot, "unreadable-registries")
+    for (const [holder, bytes] of [
+      ["a", "{ not json"],
+      ["b", JSON.stringify({ retained: "" })],
+    ] as const) {
+      mkdirSync(join(stray, holder, "git-super-retained-borrowers"), { recursive: true })
+      writeFileSync(join(stray, holder, "git-super-retained-borrowers", "record.json"), bytes)
+    }
+    const entries = readdirSync(root)
+      .sort()
+      .slice(0, 2)
+      .map((name) => join(root, name))
+    const result = await retireRetainedBatch(options({ entries, apply: true }))
+    expect(result.rows.map((row) => row.outcome)).toEqual(["kept", "kept"])
+    for (const row of result.rows) {
+      expect(row.reason).toMatch(/^incomplete: the batch estate scan is unknown: 2 borrower registry /u)
+    }
+    for (const entry of entries) expect(existsSync(entry)).toBe(true)
   })
 
   // 34127 (@cto 2026-11-26): every row names what each gate cost, so the slow gate is named by the run's own JSON

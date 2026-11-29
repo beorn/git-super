@@ -1923,6 +1923,43 @@ describe("retention verify fix-forward #27443(b) gaps", async () => {
     }
   })
 
+  // #39425: one run names every unreadable registry instead of stopping at the first, and finishes the walk.
+  it("finishes the walk and names every unreadable borrower registry, staying unknown", async () => {
+    const scene = mkdtempSync(join(tmpdir(), "estate-registries-"))
+    try {
+      const roots = join(scene, "R")
+      const write = (holder: string, name: string, bytes: string) => {
+        mkdirSync(join(roots, holder, "git-super-retained-borrowers"), { recursive: true })
+        writeFileSync(join(roots, holder, "git-super-retained-borrowers", name), bytes)
+      }
+      write("a", "broken.json", "{ not json")
+      write("b", "array.json", "[]")
+      write("c", "unnamed.json", JSON.stringify({ retained: "x" }))
+      write("d", "stale.json", JSON.stringify({ retained: "x", manifest: join(scene, "gone.json") }))
+      // A store the walk reaches only after those registries: it is counted, so the walk did not stop.
+      mkdirSync(join(roots, "z", "objects", "info"), { recursive: true })
+      const result = await scanEstate([roots], [join(scene, "E")])
+      expect(result.status).toBe("unknown")
+      const real = realpathSync(roots)
+      expect(result.unreadableRegistries.map(({ path }) => path)).toEqual([
+        join(real, "a", "git-super-retained-borrowers", "broken.json"),
+        join(real, "b", "git-super-retained-borrowers", "array.json"),
+        join(real, "c", "git-super-retained-borrowers", "unnamed.json"),
+        join(real, "d", "git-super-retained-borrowers", "stale.json"),
+      ])
+      expect(result.unreadableRegistries.map(({ reason }) => reason)).toEqual([
+        expect.stringContaining("is not valid JSON"),
+        expect.stringContaining("is not a JSON object"),
+        expect.stringContaining("lacks a retained path and a manifest path"),
+        expect.stringContaining("names an unreadable manifest"),
+      ])
+      expect(result.detail).toMatch(/^4 borrower registry director\(ies\) or record\(s\) unreadable/u)
+      expect(result.objectDirs).toContain(join(real, "z", "objects"))
+    } finally {
+      rmSync(scene, { recursive: true, force: true })
+    }
+  })
+
   it("reads a valid borrower registry record and reconciles it with the manifest it names", async () => {
     const scene = mkdtempSync(join(tmpdir(), "estate-registry-good-"))
     try {
