@@ -163,8 +163,9 @@ export function decodePushIntent(encoded: string): FrozenPushIntent {
     if (
       predecessor !== undefined &&
       (typeof predecessor !== "string" || !OID.test(predecessor) || expectedDestination.state !== "oid")
-    )
+    ) {
       invalid(`invalid train predecessor for ${row.path}`)
+    }
     return {
       path: row.path,
       remote: row.remote,
