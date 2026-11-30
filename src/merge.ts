@@ -752,7 +752,7 @@ async function mergeObserved(
             (await readFrozenPushIntent(git, root, head))?.children.map((child) => [child.path, child]),
           ),
         }
-  const knownMains: MergeMains = { known: new Map(), predecessor }
+  const knownMains: MergeMains = { known: new Map(), ...(predecessor === undefined ? {} : { predecessor }) }
   if (options.continue) {
     if (continuationTree === undefined) {
       return failed(
