@@ -1081,6 +1081,20 @@ export type ObservedMains = ReadonlyMap<
   Readonly<{ remote: string; sourceUrl?: string; destination: string; oid: string; predecessor?: string }>
 >
 
+function predecessorLeaseRefusal(predecessor: string, path: string, reason: string): Error {
+  const resultDetail = detail(
+    "merge-train-predecessor-mismatch",
+    "train-component-base",
+    `@gate/merge-train-predecessor-mismatch: checked predecessor ${predecessor}, ${path}: ${reason}`,
+    {
+      paths: [path],
+      objectIds: [predecessor],
+      remedy: "Compose this change in a new round on published main.",
+    },
+  )
+  return Object.assign(new Error(resultDetail.message), { resultDetail })
+}
+
 /** Freeze the existing recursive planner's inputs before the merge is committed or checked. */
 export async function capturePushIntent(
   git: GitProcess,
@@ -1146,9 +1160,7 @@ export async function capturePushIntent(
     const observed = observedMains?.get(requirement.path)
     if (predecessor !== undefined && observed?.predecessor !== predecessor) {
       if (changed.has(requirement.path)) {
-        throw new Error(
-          `@gate/merge-train-predecessor-mismatch: checked predecessor ${predecessor} has no frozen lease for ${requirement.path}.`,
-        )
+        throw predecessorLeaseRefusal(predecessor, requirement.path, "no matching frozen child publication.")
       }
       children.push(pin)
       continue
@@ -2129,8 +2141,10 @@ async function childUpdate(
   const reused =
     known?.sourceUrl !== undefined && sameHostedRepository(known.sourceUrl, destinationUrl) ? known : undefined
   if (known?.predecessor !== undefined && reused === undefined) {
-    throw new Error(
-      `@gate/merge-train-predecessor-mismatch: ${requirement.path} push remote ${destinationUrl} does not match predecessor ${known.predecessor}.`,
+    throw predecessorLeaseRefusal(
+      known.predecessor,
+      requirement.path,
+      `push remote ${destinationUrl} does not match the frozen destination.`,
     )
   }
   const destination =
