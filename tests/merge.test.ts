@@ -31,6 +31,53 @@ import {
 
 const roots: string[] = []
 
+/** @failure #39636: a train merge might accept a predecessor from another root base.
+ * @level l1
+ * @consumer the Yrd merge train
+ */
+it("refuses a train predecessor that differs from the exact compose HEAD", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-super-train-head-"))
+  roots.push(root)
+  const fixture = createProductFixture(root)
+  const target = candidateWithRootChange(fixture, "train-head-mismatch")
+  const head = git(fixture.product, "rev-parse", "HEAD")
+
+  const result = await superMerge({ repo: fixture.product, commit: target, predecessor: target })
+
+  expect(result).toMatchObject({
+    state: "failed",
+    partial: false,
+    detail: { code: "merge-train-predecessor-mismatch", objectIds: [target, head] },
+  })
+  expect(result.detail?.message).toContain("@gate/merge-train-predecessor-mismatch:")
+  expect(git(fixture.product, "rev-parse", "HEAD")).toBe(head)
+})
+
+/** @failure #39636: a train compose might substitute live child main for missing frozen authority.
+ * @level l1
+ * @consumer the Yrd merge train
+ */
+it("refuses a changed child when the checked predecessor has no frozen intent", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-super-train-child-"))
+  roots.push(root)
+  const fixture = createProductFixture(root)
+  const head = git(fixture.product, "rev-parse", "HEAD")
+  const pin = advanceRepository(fixture.alpha, "train-child.ts", "export const child = true\n")
+  git(fixture.product, "update-index", "--cacheinfo", `160000,${pin},packages/alpha`)
+  git(fixture.product, "commit", "-q", "-m", "Advance the fixture child")
+  const target = git(fixture.product, "rev-parse", "HEAD")
+  git(fixture.product, "switch", "-q", "--detach", head)
+
+  const result = await superMerge({ repo: fixture.product, commit: target, predecessor: head })
+
+  expect(result, JSON.stringify(result.detail)).toMatchObject({
+    state: "failed",
+    partial: false,
+    detail: { code: "merge-train-predecessor-mismatch", phase: "train-component-base", paths: ["packages/alpha"] },
+  })
+  expect(git(fixture.product, "rev-parse", "HEAD")).toBe(head)
+})
+
 describe("git super merge — excluded admission (27058)", () => {
   /**
    * @failure Merge probes an excluded child's populated retained store instead of preserving its unchanged pin.

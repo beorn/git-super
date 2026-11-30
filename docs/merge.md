@@ -39,6 +39,8 @@ Each submodule commit is compared with its fetched branch:
 
 `--unbounded-local-main` (with `--no-fetch`) reads unchanged Equal branches locally with no age limit. `--no-retain-pins` is for previews: it writes no `refs/git-super/pins` refs and pushes nothing.
 
+`--predecessor <oid>` is for a queue composing on an earlier checked merge. Give the full commit ID at the compose HEAD. Each child publication uses the predecessor's frozen source as its expected destination. A changed component without matching frozen authority ends this train slot, so the queue can compose it in a new round on published main.
+
 ## How a merge runs
 
 **A new merge:**

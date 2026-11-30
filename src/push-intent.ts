@@ -17,6 +17,8 @@ export type FrozenPushIntent = Readonly<{
       destination: string
       source: string
       expectedDestination: ExpectedDestination
+      /** The checked root predecessor that supplied this child's expected destination. */
+      predecessor?: string
     }>
   }>[]
   /**
@@ -157,11 +159,22 @@ export function decodePushIntent(encoded: string): FrozenPushIntent {
     ) {
       expectedDestination = { state: "oid", oid: old.oid }
     } else invalid(`invalid expected destination for ${row.path}`)
+    const predecessor = publication.predecessor
+    if (
+      predecessor !== undefined &&
+      (typeof predecessor !== "string" || !OID.test(predecessor) || expectedDestination.state !== "oid")
+    )
+      invalid(`invalid train predecessor for ${row.path}`)
     return {
       path: row.path,
       remote: row.remote,
       pin: row.pin,
-      publication: { destination: publication.destination, source: publication.source, expectedDestination },
+      publication: {
+        destination: publication.destination,
+        source: publication.source,
+        expectedDestination,
+        ...(typeof predecessor === "string" ? { predecessor } : {}),
+      },
     }
   })
   let excluded: { path: string; pin: string }[] | undefined
@@ -248,8 +261,17 @@ function decodeIntentFromCommit(source: string, trailers: string, parents: strin
   const value = values[0]
   if (value === undefined) throw new Error(`Merge ${source} lost its frozen push trailer`)
   const intent = decodePushIntent(value.slice(PUSH_INTENT_TRAILER.length + 1).trim())
-  if (parents.trim().split(/\s+/u).length !== 2) {
+  const ancestry = parents.trim().split(/\s+/u)
+  if (ancestry.length !== 2) {
     throw new Error(`Frozen push intent must belong to an actual two-parent merge: ${source}`)
+  }
+  for (const child of intent.children) {
+    const predecessor = child.publication?.predecessor
+    if (predecessor !== undefined && predecessor !== ancestry[0]) {
+      invalid(
+        `child ${child.path} names predecessor ${predecessor} but merge ${source} has first parent ${ancestry[0]}`,
+      )
+    }
   }
   return intent
 }

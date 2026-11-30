@@ -535,6 +535,7 @@ async function runInvocation(
     .option("--continue", "finish a resolved pending merge using the required caller expectations")
     .option("--expected-head <oid>", "original HEAD required by --continue")
     .option("--expected-branch <full-ref>", "original symbolic branch required by --continue")
+    .option("--predecessor <oid>", "exact checked merge-train predecessor at HEAD")
     .option(
       "--exclude-submodule <path>",
       "exclude an empty root-direct submodule whose HEAD, target and sole merge-base pin are unchanged",
@@ -566,6 +567,7 @@ async function runInvocation(
           ...(options.continue === true ? { continue: true } : {}),
           ...(typeof options.expectedHead === "string" ? { expectedHead: options.expectedHead } : {}),
           ...(typeof options.expectedBranch === "string" ? { expectedBranch: options.expectedBranch } : {}),
+          ...(typeof options.predecessor === "string" ? { predecessor: options.predecessor } : {}),
           ...(options.excludeSubmodule === undefined || options.excludeSubmodule.length === 0
             ? {}
             : { excludedSubmodules: options.excludeSubmodule }),

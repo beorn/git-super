@@ -1078,7 +1078,7 @@ async function logicalPushUrl(git: GitProcess, repository: string, remote: strin
  */
 export type ObservedMains = ReadonlyMap<
   string,
-  Readonly<{ remote: string; sourceUrl?: string; destination: string; oid: string }>
+  Readonly<{ remote: string; sourceUrl?: string; destination: string; oid: string; predecessor?: string }>
 >
 
 /** Freeze the existing recursive planner's inputs before the merge is committed or checked. */
@@ -1092,6 +1092,7 @@ export async function capturePushIntent(
   rootStores?: ReadonlyMap<string, string>,
   observedMains?: ObservedMains,
   excludedSubmodules: readonly string[] = [],
+  predecessor?: string,
 ): Promise<string | undefined> {
   const requirements = await collectCommitRequirements(
     git,
@@ -1139,6 +1140,16 @@ export async function capturePushIntent(
     const pin = { path: requirement.path, remote: declared, pin: requirement.target }
     // An external declaration can never be converted into write authority by local config.
     if (!sameHostedOwner(rootRemote, declared)) {
+      children.push(pin)
+      continue
+    }
+    const observed = observedMains?.get(requirement.path)
+    if (predecessor !== undefined && observed?.predecessor !== predecessor) {
+      if (changed.has(requirement.path)) {
+        throw new Error(
+          `@gate/merge-train-predecessor-mismatch: checked predecessor ${predecessor} has no frozen lease for ${requirement.path}.`,
+        )
+      }
       children.push(pin)
       continue
     }
@@ -1193,6 +1204,7 @@ export async function capturePushIntent(
         destination: update.destination,
         source: update.source,
         expectedDestination: update.expectedDestination,
+        ...(predecessor === undefined ? {} : { predecessor }),
       },
     })
   }
@@ -2116,6 +2128,11 @@ async function childUpdate(
   const destinationUrl = await logicalPushUrl(git, requirement.repository, remote)
   const reused =
     known?.sourceUrl !== undefined && sameHostedRepository(known.sourceUrl, destinationUrl) ? known : undefined
+  if (known?.predecessor !== undefined && reused === undefined) {
+    throw new Error(
+      `@gate/merge-train-predecessor-mismatch: ${requirement.path} push remote ${destinationUrl} does not match predecessor ${known.predecessor}.`,
+    )
+  }
   const destination =
     reused?.destination ??
     `refs/heads/${await resolveSubmoduleBranch(git, requirement.superproject, requirement.repository, requirement.entry, remote)}`

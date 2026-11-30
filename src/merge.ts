@@ -22,7 +22,13 @@ import {
 import { prepareSubmoduleTreeUnderLock } from "./submodule-prepare.ts"
 import { mapInOrder } from "./map-in-order.ts"
 import { capturePushIntent, discoverRepository, type ObservedMains, rootPushIdentity } from "./push.ts"
-import { PUSH_INTENT_TRAILER, sameHostedOwner, sameHostedRepository } from "./push-intent.ts"
+import {
+  PUSH_INTENT_TRAILER,
+  readFrozenPushIntent,
+  sameHostedOwner,
+  sameHostedRepository,
+  type FrozenPushIntent,
+} from "./push-intent.ts"
 import { createExclusive, DEFAULT_MUTATION_LOCK_WAIT_MS, type Exclusive } from "./exclusive.ts"
 import { parseIndexEntries, type IndexEntry } from "./index-entries.ts"
 import { createLocalGitProcess, type GitProcess, type GitProcessRequest, type GitProcessResult } from "./process.ts"
@@ -232,6 +238,8 @@ export type SuperMergeOptions = Readonly<{
   continue?: boolean
   expectedHead?: string
   expectedBranch?: string
+  /** Exact checked train candidate at the compose HEAD. Its frozen intents own child bases. */
+  predecessor?: string
   /**
    * Whether this merge keeps what it fetches and composes under permanent `refs/git-super/pins/<sha>`, here and at a
    * composed child's origin. Defaults to TRUE: a merge whose result lands must never name an object no store retains.
@@ -547,6 +555,20 @@ async function mergeObserved(
     )
   }
   const head = await required(git, root, ["rev-parse", "HEAD^{commit}"], "resolve-head", timeoutMs)
+  if (options.predecessor !== undefined && (!OBJECT_ID.test(options.predecessor) || options.predecessor !== head)) {
+    return failed(
+      root,
+      [],
+      obviousDetail(
+        "merge-train-predecessor-mismatch",
+        `@gate/merge-train-predecessor-mismatch: asserted predecessor ${options.predecessor}; compose HEAD ${head}.`,
+        `git -C ${shellQuote(root)} rev-parse HEAD`,
+        "Compose on the exact checked predecessor, or compose this change without the train input.",
+        "the caller",
+        { phase: "preflight-predecessor", objectIds: [options.predecessor, head] },
+      ),
+    )
+  }
   const excludedSubmodules = [...new Set(requestedExclusions)].sort()
   let target: string
   try {
@@ -721,7 +743,16 @@ async function mergeObserved(
   let tree: string
   let composed: ReadonlyMap<string, ComposedGitlink> = new Map()
   let forkComposed: ReadonlyMap<string, ComposedGitlink> = new Map()
-  const knownMains = new Map<string, SubmoduleMain>()
+  const predecessor =
+    options.predecessor === undefined
+      ? undefined
+      : {
+          head,
+          children: new Map(
+            (await readFrozenPushIntent(git, root, head))?.children.map((child) => [child.path, child]),
+          ),
+        }
+  const knownMains: MergeMains = { known: new Map(), predecessor }
   if (options.continue) {
     if (continuationTree === undefined) {
       return failed(
@@ -1006,6 +1037,7 @@ async function mergeObserved(
       planned.stores,
       planned.mains,
       excludedSubmodules,
+      options.predecessor,
     )
     if (frozen !== undefined) trailers.push(`${PUSH_INTENT_TRAILER}: ${frozen}`)
   } catch (error) {
@@ -2225,7 +2257,7 @@ async function composeDivergedGitlinks(
   message: string | undefined,
   timeoutMs: number,
   retainPins: boolean,
-  knownMains: Map<string, SubmoduleMain>,
+  knownMains: MergeMains,
   report: ((line: string) => void) | undefined,
 ): Promise<ComposedGitlinks | Readonly<{ failure: GitResultDetail }> | undefined> {
   const { entries, paths, stageEvidence } = conflict
@@ -2385,7 +2417,7 @@ async function composeWrongStoreGitlinks(
   message: string | undefined,
   timeoutMs: number,
   retainPins: boolean,
-  knownMains: Map<string, SubmoduleMain>,
+  knownMains: MergeMains,
   report: ((line: string) => void) | undefined,
 ): Promise<ComposedGitlinks | Readonly<{ failure: GitResultDetail }> | undefined> {
   if (failure.code !== "submodule-history-unreadable") return undefined
@@ -2661,7 +2693,7 @@ async function orientCompositionResolution(
   store: string,
   resolution: SubmoduleCommitResolution,
   timeoutMs: number,
-  knownMains: Map<string, SubmoduleMain>,
+  knownMains: MergeMains,
   report: ((line: string) => void) | undefined,
 ): Promise<Readonly<{ resolution: SubmoduleCommitResolution }> | Readonly<{ failure: GitResultDetail }>> {
   const operation = `orient ${resolution.path} (${resolution.currentSha} and ${resolution.incomingSha}) from base ${resolution.baseSha}`
@@ -2680,7 +2712,7 @@ async function orientCompositionResolution(
     return { resolution }
   }
   const reader = { run: (request: GitProcessRequest) => git.run({ timeoutMs, ...request }) }
-  let main = knownMains.get(resolution.path)
+  let main = knownMains.known.get(resolution.path)
   let currentSpine: string
   let incomingSpine: string
   try {
@@ -2694,17 +2726,14 @@ async function orientCompositionResolution(
           target: resolution.currentSha,
           url: resolution.origin,
         }
-      main = await fetchSubmoduleMain(
-        git,
-        root,
-        store,
-        { ...entry, target: resolution.currentSha, url: resolution.origin },
-        timeoutMs,
-        false,
-        undefined,
-        report,
-      )
-      knownMains.set(resolution.path, main)
+      const selected = { ...entry, target: resolution.currentSha, url: resolution.origin }
+      if (knownMains.predecessor === undefined) {
+        main = await fetchSubmoduleMain(git, root, store, selected, timeoutMs, false, undefined, report)
+      } else {
+        main = await frozenPredecessorMain(git, root, store, selected, resolution.path, knownMains.predecessor)
+        if (main === undefined) throw missingPredecessorMain(knownMains.predecessor.head, resolution.path)
+      }
+      knownMains.known.set(resolution.path, main)
     }
     currentSpine = await required(
       git,
@@ -2721,6 +2750,8 @@ async function orientCompositionResolution(
       timeoutMs,
     )
   } catch (error) {
+    const detail = (error as { resultDetail?: GitResultDetail }).resultDetail
+    if (detail?.code === "merge-train-predecessor-mismatch") return { failure: detail }
     return { failure: composeUnavailable(root, [resolution.path], operation, messageOf(error)) }
   }
   const currentHasMain = currentSpine.split(/\r?\n/u).includes(main.oid)
@@ -2754,7 +2785,7 @@ async function composeGitlinks(
   message: string | undefined,
   timeoutMs: number,
   retainPins: boolean,
-  knownMains?: Map<string, SubmoduleMain>,
+  knownMains?: MergeMains,
   report?: (line: string) => void,
 ): Promise<ComposedGitlinks | Readonly<{ failure: GitResultDetail }> | undefined> {
   const { entries, head, rootConflict, stageEvidence, target } = evidence
@@ -3261,14 +3292,14 @@ async function planGitlinks(
   report: ((line: string) => void) | undefined,
   excludedSubmodules: readonly string[],
   retainPins: boolean,
-  knownMains?: Map<string, SubmoduleMain>,
+  knownMains?: MergeMains,
 ): Promise<GitlinkPlans> {
   const plans: GitlinkPlan[] = []
   const descents: SuperMergeDescentResult[] = []
   const unboundedLocalMains: SuperMergeUnboundedLocalMain[] = []
   const checkouts = new Map<string, GitlinkCheckoutPlan>()
   const stores = new Map<string, string>()
-  const mains = new Map<string, { remote: string; sourceUrl: string; destination: string; oid: string }>()
+  const mains = new Map<string, SubmoduleMain>()
   const visiting = new Set<string>()
   const completed = new Set<string>()
 
@@ -3432,7 +3463,8 @@ async function planGitlinks(
     // entry order, so a failed fetch throws at the same child it always did.
     // Nested rungs are rare (one Ahead parent) and keep the sequential fetch.
     const prefetched = new Map<string, { ok: true; main: SubmoduleMain } | { ok: false; error: unknown }>()
-    if (!nested) {
+    const predecessor = knownMains?.predecessor
+    if (!nested && predecessor === undefined) {
       const owned = entries.filter(
         (entry) =>
           !isSubmoduleExcluded(entry.path, excludedSubmodules) &&
@@ -3440,7 +3472,7 @@ async function planGitlinks(
           sameHostedOwner(rootRemote, entry.url),
       )
       const outcomes = await mapInOrder(owned, MAIN_FETCH_CONCURRENCY, (entry) => {
-        const cached = knownMains?.get(entry.path)
+        const cached = knownMains?.known.get(entry.path)
         if (cached !== undefined) return Promise.resolve({ ok: true as const, main: cached })
         return fetchSubmoduleMain(
           git,
@@ -3453,7 +3485,7 @@ async function planGitlinks(
           report,
         ).then(
           (main) => {
-            knownMains?.set(entry.path, main)
+            knownMains?.known.set(entry.path, main)
             return { ok: true as const, main }
           },
           (error: unknown) => ({ ok: false as const, error }),
@@ -3496,6 +3528,7 @@ async function planGitlinks(
         )
       }
       if (!sameHostedOwner(rootRemote, entry.url)) {
+        if (predecessor !== undefined && changedByMerge) throw missingPredecessorMain(predecessor.head, path)
         if (changedByMerge) settleCheckout(entry.target)
         recordDescent("as-written")
         plans.push({ path, recordedPin: entry.target, mainPin: entry.target, state: "as-written", changedByMerge })
@@ -3506,17 +3539,25 @@ async function planGitlinks(
       const fetched = prefetched.get(entry.path)
       if (fetched?.ok === false) throw fetched.error
       const read =
-        fetched?.main ??
-        (await fetchSubmoduleMain(
-          git,
-          repository,
-          submodule,
-          entry,
-          timeoutMs,
-          noFetch && !changedByMerge,
-          unboundedLocalMain,
-          report,
-        ))
+        predecessor === undefined
+          ? (fetched?.main ??
+            (await fetchSubmoduleMain(
+              git,
+              repository,
+              submodule,
+              entry,
+              timeoutMs,
+              noFetch && !changedByMerge,
+              unboundedLocalMain,
+              report,
+            )))
+          : await frozenPredecessorMain(git, repository, submodule, entry, path, predecessor)
+      if (read === undefined) {
+        if (predecessor !== undefined && changedByMerge) throw missingPredecessorMain(predecessor.head, path)
+        recordDescent("as-written")
+        plans.push({ path, recordedPin: entry.target, mainPin: entry.target, state: "as-written", changedByMerge })
+        continue
+      }
       mains.set(path, read)
       const main = read.oid
       if (entry.target === main) {
@@ -3814,9 +3855,60 @@ type SubmoduleMain = Readonly<{
   sourceUrl: string
   destination: string
   oid: string
+  predecessor?: string
   store?: string
   unboundedLocalMain?: boolean
 }>
+
+type CheckedPredecessor = Readonly<{
+  head: string
+  children: ReadonlyMap<string, FrozenPushIntent["children"][number]>
+}>
+
+type MergeMains = Readonly<{ known: Map<string, SubmoduleMain>; predecessor?: CheckedPredecessor }>
+
+function missingPredecessorMain(head: string, path: string): Error {
+  const resultDetail = obviousDetail(
+    "merge-train-predecessor-mismatch",
+    `@gate/merge-train-predecessor-mismatch: checked predecessor ${head} has no matching frozen child publication for ${path}.`,
+    `Read the frozen push intent of ${head} for ${path}.`,
+    "Compose this change in a new round on published main.",
+    "the caller",
+    { phase: "train-component-base", paths: [path], objectIds: [head] },
+  )
+  return Object.assign(new Error(resultDetail.message), { resultDetail })
+}
+
+async function frozenPredecessorMain(
+  git: GitProcess,
+  superproject: string,
+  component: string,
+  entry: CommitSubmodule,
+  path: string,
+  predecessor: CheckedPredecessor,
+): Promise<SubmoduleMain | undefined> {
+  const child = predecessor.children.get(path)
+  if (child?.publication === undefined || entry.url === undefined || !sameHostedRepository(child.remote, entry.url)) {
+    return undefined
+  }
+  const publication = child.publication
+  let destination = publication.destination
+  try {
+    destination = `refs/heads/${await resolveSubmoduleBranch(git, superproject, component, entry, child.remote, { localOnly: true })}`
+  } catch (error) {
+    // No local branch selection means the frozen destination is the only answer.
+    const detail = (error as { resultDetail?: GitResultDetail }).resultDetail
+    if (detail?.code !== "submodule-branch-not-local") throw error
+  }
+  if (destination !== publication.destination) return undefined
+  return {
+    remote: "origin",
+    sourceUrl: child.remote,
+    destination,
+    oid: publication.source,
+    predecessor: predecessor.head,
+  }
+}
 
 type AlternateResolution = Readonly<{ oid: string; store: string }>
 
