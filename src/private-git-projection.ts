@@ -82,6 +82,8 @@ export type PrivateGitProjectionOptions = Readonly<{
   commit: string
   branch: string
   destination: string
+  /** False borrows only inputs already protected by a named lender ref; it never pins or fetches them. */
+  pinInputs?: boolean
   git?: GitProcess
   report?: (result: PrivateGitProjectionResult) => void
 }>
@@ -356,10 +358,37 @@ export async function projectPrivateGitWorktree(
       await writeFile(join(gitDirectory, "objects", "info", "alternates"), `${[...lineage, objects].join("\n")}\n`, {
         flag: "wx",
       })
-      await run(checkout, ["cat-file", "-e", `${head}^{commit}`])
+      if (options.pinInputs !== false) await run(checkout, ["cat-file", "-e", `${head}^{commit}`])
       // A ref in the borrower cannot protect objects from a lender's own GC.
       // Every validated lender must hold the selected commit under the existing exact-object pin.
       for (const directory of new Set([common, ...lineage.map((lender) => dirname(lender))])) {
+        if (options.pinInputs === false) {
+          const located = relative(destination, checkout).split(sep).join("/") || "."
+          const refused = () =>
+            new Error(`@gate/git-super-unpinned-input: unpinned-input ${located} ${head} in ${directory}`)
+          const present = await git.run({
+            repo: checkout,
+            args: ["--git-dir", directory, "cat-file", "-e", `${head}^{commit}`],
+          })
+          if (present.code !== 0 || present.failure !== undefined || present.timedOut) throw refused()
+          const holder = await run(checkout, [
+            "--git-dir",
+            directory,
+            "for-each-ref",
+            "--contains",
+            head,
+            "--count=1",
+            "--format=%(refname)",
+          ])
+          if (holder === "") throw refused()
+          const protectedInput = await git.run({
+            repo: checkout,
+            args: ["--git-dir", directory, "merge-base", "--is-ancestor", head, holder],
+          })
+          if (protectedInput.code !== 0 || protectedInput.failure !== undefined || protectedInput.timedOut)
+            throw refused()
+          continue
+        }
         await createExclusive(join(directory, "yrd-worktree-mutations")).run(
           async () => {
             // A linked source may own a newer commit than its public lenders.
