@@ -84,6 +84,8 @@ export type PrivateGitProjectionOptions = Readonly<{
   destination: string
   /** False borrows only inputs already protected by a named lender ref; it never pins or fetches them. */
   pinInputs?: boolean
+  /** Other selected commits, merged with the checkout pins into the same custody proof. Root uses path "". */
+  inputs?: readonly Readonly<{ path: string; oid: string }>[]
   git?: GitProcess
   report?: (result: PrivateGitProjectionResult) => void
 }>
@@ -279,6 +281,12 @@ export async function projectPrivateGitWorktree(
   const repositories: Array<{ path: string; checkout: string; gitDirectory: string; head: string }> = []
   const stores = new Set<string>()
   const publicDirectories = new Map<string, string>()
+  const inputs = new Map<string, Set<string>>()
+  for (const { path, oid } of options.inputs ?? []) {
+    const selected = inputs.get(path) ?? new Set<string>()
+    selected.add(oid)
+    inputs.set(path, selected)
+  }
   const destination = resolve(options.destination)
   const environment = {
     ...cleanGitEnvironment(),
@@ -358,63 +366,71 @@ export async function projectPrivateGitWorktree(
       await writeFile(join(gitDirectory, "objects", "info", "alternates"), `${[...lineage, objects].join("\n")}\n`, {
         flag: "wx",
       })
-      if (options.pinInputs !== false) await run(checkout, ["cat-file", "-e", `${head}^{commit}`])
+      const path = relative(destination, checkout).split(sep).join("/")
+      const selected = inputs.get(path) ?? new Set<string>()
+      selected.add(head)
+      inputs.set(path, selected)
       // A ref in the borrower cannot protect objects from a lender's own GC.
-      // Every validated lender must hold the selected commit under the existing exact-object pin.
-      for (const directory of new Set([common, ...lineage.map((lender) => dirname(lender))])) {
-        if (options.pinInputs === false) {
-          const located = relative(destination, checkout).split(sep).join("/") || "."
-          const refused = () =>
-            new Error(`@gate/git-super-unpinned-input: unpinned-input ${located} ${head} in ${directory}`)
-          const present = await git.run({
-            repo: checkout,
-            args: ["--git-dir", directory, "cat-file", "-e", `${head}^{commit}`],
-          })
-          if (present.code !== 0 || present.failure !== undefined || present.timedOut) throw refused()
-          const holder = await run(checkout, [
-            "--git-dir",
-            directory,
-            "for-each-ref",
-            "--contains",
-            head,
-            "--count=1",
-            "--format=%(refname)",
-          ])
-          if (holder === "") throw refused()
-          const protectedInput = await git.run({
-            repo: checkout,
-            args: ["--git-dir", directory, "merge-base", "--is-ancestor", head, holder],
-          })
-          if (protectedInput.code !== 0 || protectedInput.failure !== undefined || protectedInput.timedOut) {
-            throw refused()
-          }
-          continue
+      // Checkout pins and caller inputs share one proof in every validated lender.
+      for (const oid of selected) {
+        if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(oid)) {
+          throw new Error(`@gate/git-super-unpinned-input: unpinned-input ${path || "."} ${oid}: invalid commit OID`)
         }
-        await createExclusive(join(directory, "yrd-worktree-mutations")).run(
-          async () => {
-            // A linked source may own a newer commit than its public lenders.
-            // Reuse exact-object transfer before anchoring it in every GC owner.
-            await ensureCommitObject({
-              repository: checkout,
-              remote: common,
-              commit: head,
-              git: {
-                run: (request) =>
-                  git.run({
-                    ...request,
-                    args: [
-                      "--git-dir",
-                      directory,
-                      ...(request.args[0] === "fetch" ? ["-c", "protocol.file.allow=always"] : []),
-                      ...request.args,
-                    ],
-                  }),
-              },
+        if (options.pinInputs !== false) await run(checkout, ["cat-file", "-e", `${oid}^{commit}`])
+        for (const directory of new Set([common, ...lineage.map((lender) => dirname(lender))])) {
+          if (options.pinInputs === false) {
+            const refused = () =>
+              new Error(`@gate/git-super-unpinned-input: unpinned-input ${path || "."} ${oid} in ${directory}`)
+            const present = await git.run({
+              repo: checkout,
+              args: ["--git-dir", directory, "cat-file", "-e", `${oid}^{commit}`],
             })
-            await run(checkout, ["--git-dir", directory, "update-ref", pinRef(head), head])
-          },
-          { holder: `private projection ${destination}` },
-        )
+            if (present.code !== 0 || present.failure !== undefined || present.timedOut) throw refused()
+            const holder = await run(checkout, [
+              "--git-dir",
+              directory,
+              "for-each-ref",
+              "--contains",
+              oid,
+              "--count=1",
+              "--format=%(refname)",
+            ])
+            if (holder === "") throw refused()
+            const protectedInput = await git.run({
+              repo: checkout,
+              args: ["--git-dir", directory, "merge-base", "--is-ancestor", oid, holder],
+            })
+            if (protectedInput.code !== 0 || protectedInput.failure !== undefined || protectedInput.timedOut) {
+              throw refused()
+            }
+            continue
+          }
+          await createExclusive(join(directory, "yrd-worktree-mutations")).run(
+            async () => {
+              // A linked source may own a newer commit than its public lenders.
+              // Reuse exact-object transfer before anchoring it in every GC owner.
+              await ensureCommitObject({
+                repository: checkout,
+                remote: common,
+                commit: oid,
+                git: {
+                  run: (request) =>
+                    git.run({
+                      ...request,
+                      args: [
+                        "--git-dir",
+                        directory,
+                        ...(request.args[0] === "fetch" ? ["-c", "protocol.file.allow=always"] : []),
+                        ...request.args,
+                      ],
+                    }),
+                },
+              })
+              await run(checkout, ["--git-dir", directory, "update-ref", pinRef(oid), oid])
+            },
+            { holder: `private projection ${destination}` },
+          )
+        }
       }
       stores.add(objects)
       for (const lender of lineage) stores.add(lender)
@@ -448,6 +464,13 @@ export async function projectPrivateGitWorktree(
       },
     )
     if (materialized.code !== 0) throw new Error(materialized.stderr)
+    for (const [path, selected] of inputs) {
+      if (!repositories.some((repository) => repository.path === path)) {
+        throw new Error(
+          `@gate/git-super-unpinned-input: unpinned-input ${path || "."} ${[...selected].join(",")}: unknown component path`,
+        )
+      }
+    }
     const projection: PrivateGitProjection = {
       checkout: destination,
       base: options.commit,

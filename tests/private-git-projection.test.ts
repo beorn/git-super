@@ -119,6 +119,37 @@ it("projects protected replay inputs without pinning lenders and refuses an unhe
   expect(refused.state).toBe("failed")
   expect(refused.detail?.message).toContain(`@gate/git-super-unpinned-input: unpinned-input . ${unheld}`)
   expect(refs()).toEqual(before)
+  // The initial checkout alone cannot protect the replay's second parent, frozen child, or incoming nested pin.
+  for (const [kind, path] of [
+    ["second-parent", ""],
+    ["frozen-child", "packages/alpha"],
+    ["incoming-pin", "packages/alpha/apps/maddoc"],
+  ] as const) {
+    const repo = join(fixture.product, path)
+    const oid = git(repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", kind)
+    const held = await GitSuper.projectPrivateGitWorktree({
+      sourceCheckout: fixture.product,
+      commit: base,
+      branch: "replay",
+      destination: join(root, kind),
+      pinInputs: false,
+      inputs: [{ path, oid }],
+    })
+    expect(held.state, kind).toBe("failed")
+    expect(held.detail?.message).toContain(`@gate/git-super-unpinned-input: unpinned-input ${path || "."} ${oid}`)
+    expect(refs()).toEqual(before)
+  }
+  const unknown = await GitSuper.projectPrivateGitWorktree({
+    sourceCheckout: fixture.product,
+    commit: base,
+    branch: "replay",
+    destination: join(root, "unknown-path"),
+    pinInputs: false,
+    inputs: [{ path: "unknown/component", oid: base }],
+  })
+  expect(unknown.state).toBe("failed")
+  expect(unknown.detail?.message).toContain(`@gate/git-super-unpinned-input: unpinned-input unknown/component ${base}`)
+  expect(refs()).toEqual(before)
 })
 
 // CTO63d0a344: retirement needs the sandbox lifetime proof; existing lifecycle tests lacked this gate.
