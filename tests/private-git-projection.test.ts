@@ -83,6 +83,44 @@ it("inspects owned checkout Git metadata through the shared root export", async 
   await expect(GitSuper.inspectCheckoutGitMetadata(invalid)).rejects.toThrow(/missing/u)
 })
 
+// 39943: replay scratch must borrow only protected inputs without creating lender refs.
+// The seat-lifecycle cases below require new pins, so cannot detect proof-time source writes.
+it("projects protected replay inputs without pinning lenders and refuses an unheld object", async () => {
+  const root = await mkdtemp(join(canonicalTmpdir(), "git-super-replay-projection-"))
+  roots.push(root)
+  const fixture = createProductFixture(root)
+  addNestedAlphaSubmodule(fixture)
+  const base = git(fixture.product, "rev-parse", "HEAD")
+  const lenders = [
+    fixture.product,
+    join(fixture.product, "packages/alpha"),
+    join(fixture.product, "vendor/beta"),
+    join(fixture.product, "packages/alpha/apps/maddoc"),
+  ]
+  const refs = () => lenders.map((repo) => git(repo, "for-each-ref", "--format=%(refname) %(objectname)"))
+  const before = refs()
+  const projected = await GitSuper.projectPrivateGitWorktree({
+    sourceCheckout: fixture.product,
+    commit: base,
+    branch: "replay",
+    destination: join(root, "scratch"),
+    pinInputs: false,
+  })
+  expect(projected.state, JSON.stringify(projected.detail)).toBe("updated")
+  expect(refs()).toEqual(before)
+  const unheld = git(fixture.product, "commit-tree", `${base}^{tree}`, "-p", base, "-m", "only an object")
+  const refused = await GitSuper.projectPrivateGitWorktree({
+    sourceCheckout: fixture.product,
+    commit: unheld,
+    branch: "replay",
+    destination: join(root, "unheld"),
+    pinInputs: false,
+  })
+  expect(refused.state).toBe("failed")
+  expect(refused.detail?.message).toContain(`@gate/git-super-unpinned-input: unpinned-input . ${unheld}`)
+  expect(refs()).toEqual(before)
+})
+
 // CTO63d0a344: retirement needs the sandbox lifetime proof; existing lifecycle tests lacked this gate.
 it("refuses retirement without a unit stop certificate", async () => {
   const root = await mkdtemp(join(canonicalTmpdir(), "git-super-stop-certificate-"))

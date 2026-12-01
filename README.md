@@ -64,6 +64,8 @@ Lower-level commands, each run as `git super <command>`:
 
 `git super <command> --help` lists every flag.
 
+Reconstruction proofs can run `merge --replay-of <merge-oid>` in a disposable checkout. Replay uses frozen inputs, reads no remotes, and changes no refs or checkouts. Missing inputs refuse replay.
+
 ## Documentation
 
 - [docs/commands.md](docs/commands.md): global options and every command in detail, with JSON fields and failure cases

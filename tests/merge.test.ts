@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { runCli } from "../src/cli.ts"
 import { acquireExclusive } from "../src/exclusive.ts"
 import { superPush } from "../src/push.ts"
-import { decodePushIntent, PUSH_INTENT_TRAILER } from "../src/push-intent.ts"
+import { decodePushIntent, encodePushIntent, PUSH_INTENT_TRAILER } from "../src/push-intent.ts"
 import { SUPER_MERGE_STEPS, superMerge } from "../src/merge.ts"
 import { superWorktreeAdd } from "../src/worktree-add.ts"
 import { createLocalGitProcess, type GitProcess, type GitProcessRequest } from "../src/process.ts"
@@ -4837,6 +4837,133 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
   function retainedPins(repository: string): string[] {
     return git(repository, "for-each-ref", "--format=%(refname)", "refs/git-super/pins").split("\n").filter(Boolean)
   }
+
+  /**
+   * @failure Cleanup replays a recorded composition against today's component main, or moves refs while proving it.
+   * @level l1
+   * @consumer Yrd environment reconstruction through merge --replay-of (39943)
+   * @testonly none; the existing GitProcess observes and refuses forbidden effects.
+   */
+  it("replays frozen component inputs without remote reads or ref writes", async () => {
+    const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-replay-"))
+    roots.push(fixtureRoot)
+    const fixture = createProductFixture(fixtureRoot)
+    const pins = divergedAlphaPins(
+      fixture,
+      [["main-side.ts", "export const main = 1\n"]],
+      [["change-side.ts", "export const change = 1\n"]],
+    )
+    const first = git(fixture.product, "rev-parse", "HEAD")
+    const original = await superMerge({ repo: fixture.product, commit: pins.candidate, retainPins: false })
+    expect(original, JSON.stringify(original.detail)).toMatchObject({ state: "updated", partial: false })
+    const source = git(fixture.product, "rev-parse", "HEAD")
+    const recordedPin = git(fixture.product, "rev-parse", `${source}:packages/alpha`)
+    const component = join(fixture.product, "packages/alpha")
+    const recordedTree = git(component, "rev-parse", `${recordedPin}^{tree}`)
+    advanceRepository(fixture.alpha, "later.ts", "export const later = true\n")
+    git(fixture.product, "checkout", "-q", "--detach", first)
+    git(component, "checkout", "-q", pins.ours)
+    const refs = git(fixture.product, "for-each-ref", "--format=%(refname) %(objectname)")
+    const childRefs = git(component, "for-each-ref", "--format=%(refname) %(objectname)")
+    const local = createLocalGitProcess()
+    const forbidden: string[] = []
+    const result = await superMerge({
+      repo: fixture.product,
+      commit: pins.candidate,
+      replayOf: source,
+      git: {
+        run(request) {
+          let at = 0
+          while (request.args[at] === "-c") at += 2
+          const verb = request.args[at] ?? ""
+          if (
+            ["fetch", "ls-remote", "push", "update-ref", "commit", "merge", "checkout", "switch", "reset"].includes(
+              verb,
+            )
+          ) {
+            forbidden.push(verb)
+            throw new Error(`fixture forbids replay effect: ${verb}`)
+          }
+          return local.run(request)
+        },
+      },
+    })
+    expect(result, JSON.stringify(result.detail)).toMatchObject({ state: "unchanged", replay: { source } })
+    expect(forbidden).toEqual([])
+    const replayedTree = result.replay?.tree
+    if (replayedTree === undefined) throw new Error("replay did not return its computed tree")
+    const replayedPin = git(fixture.product, "rev-parse", `${replayedTree}:packages/alpha`)
+    expect(git(component, "rev-parse", `${replayedPin}^{tree}`)).toBe(recordedTree)
+    expect(
+      git(fixture.product, "diff", "--name-only", source, replayedTree, "--", ".", ":(exclude)packages/alpha"),
+    ).toBe("")
+    expect(git(fixture.product, "rev-parse", "HEAD")).toBe(first)
+    expect(git(component, "rev-parse", "HEAD")).toBe(pins.ours)
+    expect(git(fixture.product, "status", "--porcelain=v1")).toBe("")
+    expect(git(fixture.product, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(refs)
+    expect(git(component, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(childRefs)
+
+    const encoded = git(fixture.product, "show", "-s", "--format=%B", source)
+      .split("\n")
+      .find((line) => line.startsWith(`${PUSH_INTENT_TRAILER}: `))
+      ?.slice(PUSH_INTENT_TRAILER.length + 2)
+    const intent = decodePushIntent(encoded ?? "")
+    const stripped = encodePushIntent({
+      ...intent,
+      children: intent.children.map(({ publication: _publication, ...child }) => child),
+    })
+    const strippedSource = git(
+      fixture.product,
+      "commit-tree",
+      `${source}^{tree}`,
+      "-p",
+      first,
+      "-p",
+      pins.candidate,
+      "-m",
+      `stripped replay input\n\n${PUSH_INTENT_TRAILER}: ${stripped}`,
+    )
+    const absentObject = encodePushIntent({
+      ...intent,
+      children: intent.children.map((child) =>
+        child.publication === undefined
+          ? child
+          : {
+              ...child,
+              publication: { ...child.publication, expectedDestination: { state: "oid", oid: "f".repeat(40) } },
+            },
+      ),
+    })
+    const absentSource = git(
+      fixture.product,
+      "commit-tree",
+      `${source}^{tree}`,
+      "-p",
+      first,
+      "-p",
+      pins.candidate,
+      "-m",
+      `absent replay object\n\n${PUSH_INTENT_TRAILER}: ${absentObject}`,
+    )
+    for (const [replayOf, missing] of [
+      [strippedSource, "matching frozen child publication"],
+      [absentSource, "expectedDestination.oid"],
+      [first, "two parents"],
+      ["main", "exact two-parent merge OID"],
+    ] as const) {
+      const refused = await superMerge({ repo: fixture.product, commit: pins.candidate, replayOf })
+      expect(refused).toMatchObject({ state: "failed", partial: false, detail: { code: "replay-input-missing" } })
+      expect(refused.detail?.message).toContain(missing)
+    }
+
+    git(component, "config", "merge.replay-probe.driver", "false")
+    const customDriver = await superMerge({ repo: fixture.product, commit: pins.candidate, replayOf: source })
+    expect(customDriver).toMatchObject({ state: "failed", partial: false })
+    expect(customDriver.detail?.message).toContain("@gate/git-super-replay-offline")
+    expect(customDriver.detail?.message).toContain("merge.replay-probe.driver")
+    expect(git(fixture.product, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(refs)
+    expect(git(component, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(childRefs)
+  })
 
   it("merges the component itself when the two sides changed disjoint files", async () => {
     const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-compose-disjoint-"))

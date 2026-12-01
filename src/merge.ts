@@ -191,6 +191,8 @@ export type SuperMergeUnboundedLocalMain = Readonly<{ path: string; pin: string;
 
 export type SuperMergeResult = GitSuperResult &
   Readonly<{
+    /** Recomputed objects only; no checkout or ref adopted this tree. */
+    replay?: Readonly<{ source: string; tree: string }>
     commit?: string
     /** Native pending state observed by this invocation; this does not witness its creator. */
     pending?: Readonly<{ branch: string; head: string; target: string; unmergedPaths: readonly string[] }>
@@ -240,6 +242,8 @@ export type SuperMergeOptions = Readonly<{
   expectedBranch?: string
   /** Exact checked train candidate at the compose HEAD. Its frozen intents own child bases. */
   predecessor?: string
+  /** Recompute this exact merge from its recorded inputs without remote reads or ref writes. */
+  replayOf?: string
   /**
    * Whether this merge keeps what it fetches and composes under permanent `refs/git-super/pins/<sha>`, here and at a
    * composed child's origin. Defaults to TRUE: a merge whose result lands must never name an object no store retains.
@@ -314,10 +318,11 @@ async function mergeWithSteps(
   steps: StepClock,
   initializations: SuperMergeInitializationResult[],
 ): Promise<SuperMergeResult> {
-  const git = options.git ?? createLocalGitProcess()
+  const process = options.git ?? createLocalGitProcess()
+  const git = options.replayOf === undefined ? process : replayGit(process)
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS
   // The one default (27510): every inner step takes the policy as a required argument, so a forward cannot be dropped.
-  const retainPins = options.retainPins ?? true
+  const retainPins = options.replayOf === undefined && (options.retainPins ?? true)
   const fallbackRoot = resolve(options.repo)
   let root: string
   try {
@@ -538,7 +543,36 @@ async function mergeObserved(
   steps: StepClock,
   initializations: SuperMergeInitializationResult[],
 ): Promise<SuperMergeResult> {
-  const requestedExclusions = options.excludedSubmodules ?? []
+  let replayIntent: FrozenPushIntent | undefined
+  let replayParents: readonly string[] | undefined
+  if (options.replayOf !== undefined) {
+    if (
+      !OBJECT_ID.test(options.replayOf) ||
+      options.predecessor !== undefined ||
+      options.continue ||
+      options.preserveConflicts
+    ) {
+      throw replayInputMissing(".", "exact two-parent merge OID in standalone replay mode")
+    }
+    const parents = await required(
+      git,
+      root,
+      ["show", "-s", "--format=%P", options.replayOf],
+      "replay-input",
+      timeoutMs,
+    )
+    replayParents = parents.trim().split(/\s+/u)
+    if (replayParents.length !== 2) throw replayInputMissing(".", "two parents")
+    replayIntent = await readFrozenPushIntent(git, root, options.replayOf)
+    if (replayIntent === undefined) throw replayInputMissing(".", "frozen push intent")
+    if (!sameHostedRepository(replayIntent.rootRemote, await rootPushIdentity(git, root))) {
+      throw replayInputMissing(".", "matching root remote identity")
+    }
+  }
+  const requestedExclusions =
+    replayIntent === undefined
+      ? (options.excludedSubmodules ?? [])
+      : (replayIntent.excluded ?? []).map((entry) => entry.path)
   try {
     validateExcludedSubmodules(requestedExclusions)
   } catch (error) {
@@ -575,6 +609,9 @@ async function mergeObserved(
     target = await required(git, root, ["rev-parse", `${options.commit}^{commit}`], "resolve-merge-target", timeoutMs)
   } catch (error) {
     return failed(root, [], resultError(error, "resolve-merge-target"))
+  }
+  if (replayParents !== undefined && (head !== replayParents[0] || target !== replayParents[1])) {
+    throw replayInputMissing(".", "scratch HEAD and target matching the original parents")
   }
   const continuationTree = options.continue
     ? await required(git, root, ["write-tree"], "read-resolved-index", timeoutMs)
@@ -651,7 +688,8 @@ async function mergeObserved(
           repository: join(root, path),
           allowAbsent: false,
         }))
-      proveExcludedCheckouts(root, checkouts, "merge")
+      // Replay never applies a checkout, so an initialized excluded component cannot lose private content.
+      if (replayIntent === undefined) proveExcludedCheckouts(root, checkouts, "merge")
     } catch (error) {
       const detail = (error as Error & { resultDetail?: GitResultDetail }).resultDetail
       return failed(root, [], detail ?? resultError(error, "preflight-excluded-checkouts"))
@@ -743,15 +781,21 @@ async function mergeObserved(
   let tree: string
   let composed: ReadonlyMap<string, ComposedGitlink> = new Map()
   let forkComposed: ReadonlyMap<string, ComposedGitlink> = new Map()
-  const predecessor =
-    options.predecessor === undefined
-      ? undefined
-      : {
-          head,
-          children: new Map(
-            (await readFrozenPushIntent(git, root, head))?.children.map((child) => [child.path, child]),
-          ),
+  const predecessor: CheckedPredecessor | undefined =
+    replayIntent !== undefined && options.replayOf !== undefined
+      ? {
+          head: options.replayOf,
+          children: new Map(replayIntent.children.map((child) => [child.path, child])),
+          replay: true,
         }
+      : options.predecessor === undefined
+        ? undefined
+        : {
+            head,
+            children: new Map(
+              (await readFrozenPushIntent(git, root, head))?.children.map((child) => [child.path, child]),
+            ),
+          }
   const knownMains: MergeMains = { known: new Map(), ...(predecessor === undefined ? {} : { predecessor }) }
   if (options.continue) {
     if (continuationTree === undefined) {
@@ -966,6 +1010,26 @@ async function mergeObserved(
       ...(plan.store === undefined ? {} : { store: plan.store }),
     }
   })
+
+  if (options.replayOf !== undefined) {
+    const rootPaths = new Set((await readCommitSubmodules(git, root, tree)).map((entry) => entry.path))
+    const resolved = await resolveComposedTree(
+      git,
+      root,
+      tree,
+      new Map(visiblePlans.filter((plan) => rootPaths.has(plan.path)).map((plan) => [plan.path, plan.landingPin])),
+      timeoutMs,
+    )
+    if ("failure" in resolved) return failed(root, [], resolved.failure)
+    if (resolved.tree === undefined) throw replayInputMissing(".", "fully resolved replay tree")
+    return {
+      state: "unchanged",
+      partial: false,
+      repositories: [{ repository: root, state: "unchanged", refs: [] }],
+      gitlinks: visiblePlans,
+      replay: { source: options.replayOf, tree: resolved.tree },
+    }
+  }
 
   // Existing parents can acquire children even when their selected pin is a raise to main.
   // Refuse this unsupported initialization before touching the root or existing checkouts.
@@ -2751,7 +2815,9 @@ async function orientCompositionResolution(
     )
   } catch (error) {
     const detail = (error as { resultDetail?: GitResultDetail }).resultDetail
-    if (detail?.code === "merge-train-predecessor-mismatch") return { failure: detail }
+    if (detail?.code === "merge-train-predecessor-mismatch" || detail?.code === "replay-input-missing") {
+      return { failure: detail }
+    }
     return { failure: composeUnavailable(root, [resolution.path], operation, messageOf(error)) }
   }
   const currentHasMain = currentSpine.split(/\r?\n/u).includes(main.oid)
@@ -3863,6 +3929,7 @@ type SubmoduleMain = Readonly<{
 type CheckedPredecessor = Readonly<{
   head: string
   children: ReadonlyMap<string, FrozenPushIntent["children"][number]>
+  replay?: true
 }>
 
 type MergeMains = Readonly<{ known: Map<string, SubmoduleMain>; predecessor?: CheckedPredecessor }>
@@ -3889,6 +3956,7 @@ async function frozenPredecessorMain(
 ): Promise<SubmoduleMain | undefined> {
   const child = predecessor.children.get(path)
   if (child?.publication === undefined || entry.url === undefined || !sameHostedRepository(child.remote, entry.url)) {
+    if (predecessor.replay) throw replayInputMissing(path, "matching frozen child publication")
     return undefined
   }
   const publication = child.publication
@@ -3900,13 +3968,102 @@ async function frozenPredecessorMain(
     const detail = (error as { resultDetail?: GitResultDetail }).resultDetail
     if (detail?.code !== "submodule-branch-not-local") throw error
   }
-  if (destination !== publication.destination) return undefined
+  if (destination !== publication.destination) {
+    if (predecessor.replay) throw replayInputMissing(path, "matching frozen destination")
+    return undefined
+  }
+  const expected = publication.expectedDestination
+  if (predecessor.replay && expected.state !== "oid") throw replayInputMissing(path, "expectedDestination.oid")
+  if (predecessor.replay && expected.state === "oid") {
+    const input = await git.run({ repo: component, args: ["cat-file", "-e", `${expected.oid}^{commit}`] })
+    if (input.code !== 0) {
+      throw replayInputMissing(
+        path,
+        `expectedDestination.oid ${expected.oid}: ${input.stderr.trim() || input.failure || input.code}`,
+      )
+    }
+  }
   return {
     remote: "origin",
     sourceUrl: child.remote,
     destination,
-    oid: publication.source,
+    oid: predecessor.replay && expected.state === "oid" ? expected.oid : publication.source,
     predecessor: predecessor.head,
+  }
+}
+
+function replayInputMissing(path: string, field: string): Error {
+  const detail = obviousDetail(
+    "replay-input-missing",
+    `@gate/git-super-replay-input: replay-input-missing ${path} ${field}`,
+    "Read the original merge's frozen inputs and retained local objects.",
+    "Keep the original merge held until its exact input is available.",
+    "the replay caller",
+    { phase: "replay-input", paths: [path] },
+  )
+  return Object.assign(new Error(detail.message), { resultDetail: detail })
+}
+
+/** The proof may create objects and a private index; it cannot contact a remote or move a ref. */
+function replayGit(process: GitProcess): GitProcess {
+  const reads = new Set([
+    "rev-parse",
+    "show",
+    "status",
+    "diff",
+    "diff-tree",
+    "ls-tree",
+    "ls-files",
+    "merge-base",
+    "merge-tree",
+    "rev-list",
+    "log",
+    "cat-file",
+    "for-each-ref",
+    "check-ref-format",
+    "check-attr",
+    "hash-object",
+    "commit-tree",
+    "interpret-trailers",
+    "var",
+  ])
+  return {
+    async run(request) {
+      let at = 0
+      while (true) {
+        if (request.args[at] === "-c") at += 2
+        else if (["--literal-pathspecs", "--no-optional-locks", "--no-pager"].includes(request.args[at] ?? "")) at++
+        else break
+      }
+      const verb = request.args[at]
+      const args = request.args.slice(at + 1)
+      const permitted =
+        verb !== undefined &&
+        (reads.has(verb) ||
+          (verb === "config" && args.some((arg) => ["--get", "--get-all", "--get-regexp", "--list"].includes(arg))) ||
+          (verb === "remote" && args[0] === "get-url") ||
+          (verb === "symbolic-ref" &&
+            !args.some((arg) => arg === "--delete" || arg === "-d") &&
+            args.filter((arg) => !arg.startsWith("-")).length === 1) ||
+          (["read-tree", "update-index", "write-tree"].includes(verb) && request.env?.GIT_INDEX_FILE !== undefined))
+      if (!permitted) {
+        throw new Error(`@gate/git-super-replay-offline: replay cannot execute git ${request.args.join(" ")}`)
+      }
+      if (verb === "merge-tree") {
+        const drivers = await process.run({
+          ...request,
+          args: [...request.args.slice(0, at), "config", "--get-regexp", "^merge\\..*\\.driver$"],
+        })
+        if (drivers.code !== 1 || drivers.stdout.trim() !== "") {
+          const reason =
+            drivers.code === 0
+              ? `configured merge driver ${drivers.stdout.trim().split(/\s/u)[0]}`
+              : `merge driver read failed: ${drivers.stderr.trim() || drivers.failure || drivers.code}`
+          throw new Error(`@gate/git-super-replay-offline: ${reason} in ${request.repo}`)
+        }
+      }
+      return process.run({ ...request, env: { ...request.env, GIT_OPTIONAL_LOCKS: "0" } })
+    },
   }
 }
 
