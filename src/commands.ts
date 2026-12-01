@@ -218,7 +218,7 @@ const merge = commandNode<CommandContext, MergeParams, SuperMergeResult>({
       if (input.message !== undefined && typeof input.message !== "string") {
         throw new Error("message must be a string")
       }
-      for (const name of ["expectedHead", "expectedBranch", "predecessor"] as const) {
+      for (const name of ["expectedHead", "expectedBranch", "predecessor", "replayOf"] as const) {
         if (input[name] !== undefined && typeof input[name] !== "string") throw new Error(`${name} must be a string`)
       }
       return {
@@ -230,6 +230,7 @@ const merge = commandNode<CommandContext, MergeParams, SuperMergeResult>({
         ...(typeof input.expectedHead === "string" ? { expectedHead: input.expectedHead } : {}),
         ...(typeof input.expectedBranch === "string" ? { expectedBranch: input.expectedBranch } : {}),
         ...(typeof input.predecessor === "string" ? { predecessor: input.predecessor } : {}),
+        ...(typeof input.replayOf === "string" ? { replayOf: input.replayOf } : {}),
         ...(input.excludedSubmodules === undefined
           ? {}
           : { excludedSubmodules: stringArray(input.excludedSubmodules, "excludedSubmodules") }),
@@ -264,6 +265,7 @@ const merge = commandNode<CommandContext, MergeParams, SuperMergeResult>({
       ...(input.expectedHead === undefined ? [] : ["--expected-head", input.expectedHead]),
       ...(input.expectedBranch === undefined ? [] : ["--expected-branch", input.expectedBranch]),
       ...(input.predecessor === undefined ? [] : ["--predecessor", input.predecessor]),
+      ...(input.replayOf === undefined ? [] : ["--replay-of", input.replayOf]),
       ...(input.excludedSubmodules ?? []).flatMap((path) => ["--exclude-submodule", path]),
       ...(input.noFetch === true ? ["--no-fetch"] : []),
       ...(input.unboundedLocalMain === true ? ["--unbounded-local-main"] : []),
