@@ -781,9 +781,9 @@ async function mergeObserved(
   let composed: ReadonlyMap<string, ComposedGitlink> = new Map()
   let forkComposed: ReadonlyMap<string, ComposedGitlink> = new Map()
   const predecessor: CheckedPredecessor | undefined =
-    replayIntent !== undefined
+    replayIntent !== undefined && options.replayOf !== undefined
       ? {
-          head: options.replayOf!,
+          head: options.replayOf,
           children: new Map(replayIntent.children.map((child) => [child.path, child])),
           replay: true,
         }
@@ -2814,7 +2814,9 @@ async function orientCompositionResolution(
     )
   } catch (error) {
     const detail = (error as { resultDetail?: GitResultDetail }).resultDetail
-    if (detail?.code === "merge-train-predecessor-mismatch") return { failure: detail }
+    if (detail?.code === "merge-train-predecessor-mismatch" || detail?.code === "replay-input-missing") {
+      return { failure: detail }
+    }
     return { failure: composeUnavailable(root, [resolution.path], operation, messageOf(error)) }
   }
   const currentHasMain = currentSpine.split(/\r?\n/u).includes(main.oid)
@@ -3971,6 +3973,15 @@ async function frozenPredecessorMain(
   }
   const expected = publication.expectedDestination
   if (predecessor.replay && expected.state !== "oid") throw replayInputMissing(path, "expectedDestination.oid")
+  if (predecessor.replay && expected.state === "oid") {
+    const input = await git.run({ repo: component, args: ["cat-file", "-e", `${expected.oid}^{commit}`] })
+    if (input.code !== 0) {
+      throw replayInputMissing(
+        path,
+        `expectedDestination.oid ${expected.oid}: ${input.stderr.trim() || input.failure || input.code}`,
+      )
+    }
+  }
   return {
     remote: "origin",
     sourceUrl: child.remote,
@@ -4016,7 +4027,7 @@ function replayGit(process: GitProcess): GitProcess {
     "var",
   ])
   return {
-    run(request) {
+    async run(request) {
       let at = 0
       while (true) {
         if (request.args[at] === "-c") at += 2
@@ -4030,10 +4041,25 @@ function replayGit(process: GitProcess): GitProcess {
         (reads.has(verb) ||
           (verb === "config" && args.some((arg) => ["--get", "--get-all", "--get-regexp", "--list"].includes(arg))) ||
           (verb === "remote" && args[0] === "get-url") ||
-          (verb === "symbolic-ref" && args.filter((arg) => !arg.startsWith("-")).length === 1) ||
+          (verb === "symbolic-ref" &&
+            !args.some((arg) => arg === "--delete" || arg === "-d") &&
+            args.filter((arg) => !arg.startsWith("-")).length === 1) ||
           (["read-tree", "update-index", "write-tree"].includes(verb) && request.env?.GIT_INDEX_FILE !== undefined))
       if (!permitted) {
         throw new Error(`@gate/git-super-replay-offline: replay cannot execute git ${request.args.join(" ")}`)
+      }
+      if (verb === "merge-tree") {
+        const drivers = await process.run({
+          ...request,
+          args: [...request.args.slice(0, at), "config", "--get-regexp", "^merge\\..*\\.driver$"],
+        })
+        if (drivers.code !== 1 || drivers.stdout.trim() !== "") {
+          const reason =
+            drivers.code === 0
+              ? `configured merge driver ${drivers.stdout.trim().split(/\s/u)[0]}`
+              : `merge driver read failed: ${drivers.stderr.trim() || drivers.failure || drivers.code}`
+          throw new Error(`@gate/git-super-replay-offline: ${reason} in ${request.repo}`)
+        }
       }
       return process.run({ ...request, env: { ...request.env, GIT_OPTIONAL_LOCKS: "0" } })
     },

@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { runCli } from "../src/cli.ts"
 import { acquireExclusive } from "../src/exclusive.ts"
 import { superPush } from "../src/push.ts"
-import { decodePushIntent, PUSH_INTENT_TRAILER } from "../src/push-intent.ts"
+import { decodePushIntent, encodePushIntent, PUSH_INTENT_TRAILER } from "../src/push-intent.ts"
 import { SUPER_MERGE_STEPS, superMerge } from "../src/merge.ts"
 import { superWorktreeAdd } from "../src/worktree-add.ts"
 import { createLocalGitProcess, type GitProcess, type GitProcessRequest } from "../src/process.ts"
@@ -4890,7 +4890,8 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
     })
     expect(result, JSON.stringify(result.detail)).toMatchObject({ state: "unchanged", replay: { source } })
     expect(forbidden).toEqual([])
-    const replayedTree = result.replay!.tree
+    const replayedTree = result.replay?.tree
+    if (replayedTree === undefined) throw new Error("replay did not return its computed tree")
     const replayedPin = git(fixture.product, "rev-parse", `${replayedTree}:packages/alpha`)
     expect(git(component, "rev-parse", `${replayedPin}^{tree}`)).toBe(recordedTree)
     expect(
@@ -4899,6 +4900,67 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
     expect(git(fixture.product, "rev-parse", "HEAD")).toBe(first)
     expect(git(component, "rev-parse", "HEAD")).toBe(pins.ours)
     expect(git(fixture.product, "status", "--porcelain=v1")).toBe("")
+    expect(git(fixture.product, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(refs)
+    expect(git(component, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(childRefs)
+
+    const encoded = git(fixture.product, "show", "-s", "--format=%B", source)
+      .split("\n")
+      .find((line) => line.startsWith(`${PUSH_INTENT_TRAILER}: `))
+      ?.slice(PUSH_INTENT_TRAILER.length + 2)
+    const intent = decodePushIntent(encoded ?? "")
+    const stripped = encodePushIntent({
+      ...intent,
+      children: intent.children.map(({ publication: _publication, ...child }) => child),
+    })
+    const strippedSource = git(
+      fixture.product,
+      "commit-tree",
+      `${source}^{tree}`,
+      "-p",
+      first,
+      "-p",
+      pins.candidate,
+      "-m",
+      `stripped replay input\n\n${PUSH_INTENT_TRAILER}: ${stripped}`,
+    )
+    const absentObject = encodePushIntent({
+      ...intent,
+      children: intent.children.map((child) =>
+        child.publication === undefined
+          ? child
+          : {
+              ...child,
+              publication: { ...child.publication, expectedDestination: { state: "oid", oid: "f".repeat(40) } },
+            },
+      ),
+    })
+    const absentSource = git(
+      fixture.product,
+      "commit-tree",
+      `${source}^{tree}`,
+      "-p",
+      first,
+      "-p",
+      pins.candidate,
+      "-m",
+      `absent replay object\n\n${PUSH_INTENT_TRAILER}: ${absentObject}`,
+    )
+    for (const [replayOf, missing] of [
+      [strippedSource, "matching frozen child publication"],
+      [absentSource, "expectedDestination.oid"],
+      [first, "two parents"],
+      ["main", "exact two-parent merge OID"],
+    ] as const) {
+      const refused = await superMerge({ repo: fixture.product, commit: pins.candidate, replayOf })
+      expect(refused).toMatchObject({ state: "failed", partial: false, detail: { code: "replay-input-missing" } })
+      expect(refused.detail?.message).toContain(missing)
+    }
+
+    git(component, "config", "merge.replay-probe.driver", "false")
+    const customDriver = await superMerge({ repo: fixture.product, commit: pins.candidate, replayOf: source })
+    expect(customDriver).toMatchObject({ state: "failed", partial: false })
+    expect(customDriver.detail?.message).toContain("@gate/git-super-replay-offline")
+    expect(customDriver.detail?.message).toContain("merge.replay-probe.driver")
     expect(git(fixture.product, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(refs)
     expect(git(component, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(childRefs)
   })
