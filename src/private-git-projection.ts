@@ -1,7 +1,7 @@
-import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises"
+import { lstat, mkdir, readFile, readdir, realpath, rmdir, symlink, writeFile } from "node:fs/promises"
 import { rmSync } from "node:fs"
 import { dirname, join, relative, resolve, sep } from "node:path"
-import { alternatesLineage } from "./alternates.ts"
+import { alternatesLineage, alternatesLineageSync } from "./alternates.ts"
 import { cleanGitEnvironment, validateExcludedSubmodules, withGitEnvironment } from "./git.ts"
 import { createLocalGitProcess, type GitProcess } from "./process.ts"
 import { materializeSubmodules } from "./submodules.ts"
@@ -82,7 +82,7 @@ export type PrivateGitProjectionOptions = Readonly<{
   commit: string
   branch: string
   destination: string
-  /** False borrows only inputs already protected by a named lender ref; it never pins or fetches them. */
+  /** False requires an independently complete lender protected by a ref or registered HEAD; never pins or fetches. */
   pinInputs?: boolean
   /** Other selected commits, merged with the checkout pins into the same custody proof. Root uses path "". */
   inputs?: readonly Readonly<{ path: string; oid: string }>[]
@@ -93,7 +93,7 @@ export type PrivateGitProjectionResult = GitSuperResult &
   Readonly<{
     projection?: PrivateGitProjection
     retainedPaths: readonly string[]
-    /** Only for pinInputs:false. Recheck protecting worktree roots after consuming the inputs. Not serialized. */
+    /** Only for pinInputs:false. Recheck roots, local closure and lookup chains after consuming inputs. Not serialized. */
     verifyInputs?: () => Promise<void>
   }>
 
@@ -322,14 +322,51 @@ export async function projectPrivateGitWorktree(
     }
     return result.stdout.trim()
   }
-  const protectingWorktrees: {
+  const protectingRoots: {
     directory: string
     checkout: string
     component: string
     oid: string
-    path: string
+    root: { kind: "ref" | "worktree"; name: string }
     head: string
+    view: string
   }[] = []
+  const lookupChains: { component: string; before: string; read: () => string }[] = []
+  const localViews = new Map<string, string>()
+  const localView = async (directory: string, oid: string): Promise<string> => {
+    const existing = localViews.get(directory)
+    if (existing !== undefined) return existing
+    const view = join(destination, ".git", "replay-inputs", String(localViews.size))
+    await mkdir(dirname(view), { recursive: true })
+    await run(destination, [
+      "init",
+      "--bare",
+      "--template=",
+      `--object-format=${oid.length === 64 ? "sha256" : "sha1"}`,
+      view,
+    ])
+    // Native Git sees this store's physical pack/loose directories, never its info/alternates.
+    // The view borrows directory entries, copies no objects, and lives entirely in replay scratch.
+    for (const entry of await readdir(join(directory, "objects"), { withFileTypes: true })) {
+      if (entry.name !== "pack" && !/^[0-9a-f]{2}$/u.test(entry.name)) continue
+      if (!entry.isDirectory()) throw new Error(`redirected object directory: ${directory}/objects/${entry.name}`)
+      const target = join(view, "objects", entry.name)
+      if (entry.name === "pack") await rmdir(target)
+      await symlink(join(directory, "objects", entry.name), target)
+    }
+    localViews.set(directory, view)
+    return view
+  }
+  const localClosure = async (view: string, oid: string, head: string) => {
+    const result = await git.run({
+      repo: destination,
+      args: ["--git-dir", view, "rev-list", "--objects", "--quiet", head, oid],
+    })
+    if (result.failure !== undefined || result.timedOut) {
+      throw new Error(`local input closure unreadable: ${result.failure ?? result.stderr}`)
+    }
+    return result
+  }
   const protectedBy = async (
     directory: string,
     checkout: string,
@@ -348,15 +385,39 @@ export async function projectPrivateGitWorktree(
   }
   const registeredRoots = (directory: string) => createGitWorktreeStore({ repo: directory, gitProcess: git }).list()
   const verifyInputs = async (): Promise<void> => {
-    for (const root of protectingWorktrees) {
-      const current = (await registeredRoots(root.directory)).find((entry) => entry.path === root.path)
+    for (const chain of lookupChains) {
+      try {
+        if (chain.read() !== chain.before) throw new Error("lookup declarations changed")
+      } catch (error) {
+        throw new Error(`@gate/git-super-unpinned-input: alternates-chain-changed ${chain.component || "."}`, {
+          cause: error,
+        })
+      }
+    }
+    for (const root of protectingRoots) {
+      let currentHead: string | undefined
+      if (root.root.kind === "ref") {
+        const read = await git.run({
+          repo: root.checkout,
+          args: ["--git-dir", root.directory, "rev-parse", "--verify", root.root.name],
+        })
+        if (read.code === 0 && !read.timedOut && read.failure === undefined) currentHead = read.stdout.trim()
+      } else {
+        const current = (await registeredRoots(root.directory)).find((entry) => entry.path === root.root.name)
+        if (current?.prunable === undefined) currentHead = current?.head
+      }
       if (
-        current?.prunable !== undefined ||
-        current?.head !== root.head ||
+        currentHead !== root.head ||
         !(await protectedBy(root.directory, root.checkout, root.component, root.oid, root.head))
       ) {
         throw new Error(
-          `@gate/git-super-unpinned-input: unpinned-input ${root.component || "."} ${root.oid}: worktree-root-changed ${root.path}`,
+          `@gate/git-super-unpinned-input: unpinned-input ${root.component || "."} ${root.oid}: ${root.root.kind}-root-changed ${root.root.name}`,
+        )
+      }
+      const closure = await localClosure(root.view, root.oid, root.head)
+      if (closure.code !== 0 || closure.stderr.trim() !== "") {
+        throw new Error(
+          `@gate/git-super-unpinned-input: unpinned-input ${root.component || "."} ${root.oid}: local closure changed in ${root.directory}: ${closure.stderr}`,
         )
       }
     }
@@ -388,9 +449,26 @@ export async function projectPrivateGitWorktree(
       const publicDirectory = publicGitDirectory ?? common
       publicDirectories.set(checkout, publicDirectory)
       const publicObjects = join(publicDirectory, "objects")
-      const lineage = await alternatesLineage([objects], join(checkout, ".git", "objects"), {
-        allowedObjects: new Set([...stores, objects, publicObjects]),
-      })
+      const policy = { allowedObjects: new Set([...stores, objects, publicObjects]) }
+      const privateObjects = join(checkout, ".git", "objects")
+      const readChain = () => {
+        const declarations: string[][] = []
+        const lineage = alternatesLineageSync([objects], privateObjects, policy, {
+          strictReads: true,
+          onDeclaration: (...entry) => declarations.push(entry),
+          onEdge: () => {},
+          onDangling: (store, target) => {
+            throw new Error(`missing alternate ${target} in ${store}`)
+          },
+        })
+        return { lineage, signature: JSON.stringify({ lineage, declarations }) }
+      }
+      const path = relative(destination, checkout).split(sep).join("/")
+      const chain = options.pinInputs === false ? readChain() : undefined
+      const lineage = chain?.lineage ?? (await alternatesLineage([objects], privateObjects, policy))
+      if (chain !== undefined) {
+        lookupChains.push({ component: path, before: chain.signature, read: () => readChain().signature })
+      }
       if (root) await mkdir(checkout)
       else await mkdir(checkout, { recursive: true })
       retainedPaths.push(checkout)
@@ -407,26 +485,32 @@ export async function projectPrivateGitWorktree(
       await writeFile(join(gitDirectory, "objects", "info", "alternates"), `${[...lineage, objects].join("\n")}\n`, {
         flag: "wx",
       })
-      const path = relative(destination, checkout).split(sep).join("/")
       const selected = inputs.get(path) ?? new Set<string>()
       selected.add(head)
       inputs.set(path, selected)
       // A ref in the borrower cannot protect objects from a lender's own GC.
-      // Checkout pins and caller inputs share one proof in every validated lender.
+      // Replay needs one complete protecting store; ordinary projections pin every validated lender.
       for (const oid of selected) {
         if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(oid)) {
           throw new Error(`@gate/git-super-unpinned-input: unpinned-input ${path || "."} ${oid}: invalid commit OID`)
         }
         if (options.pinInputs !== false) await run(checkout, ["cat-file", "-e", `${oid}^{commit}`])
-        for (const directory of new Set([common, ...lineage.map((lender) => dirname(lender))])) {
-          if (options.pinInputs === false) {
-            const refused = () =>
-              new Error(`@gate/git-super-unpinned-input: unpinned-input ${path || "."} ${oid} in ${directory}`)
+        const directories = new Set([common, ...lineage.map((lender) => dirname(lender))])
+        if (options.pinInputs === false) {
+          let proved = false
+          const failures: string[] = []
+          for (const directory of directories) {
             const present = await git.run({
               repo: checkout,
               args: ["--git-dir", directory, "cat-file", "-e", `${oid}^{commit}`],
             })
-            if (present.code !== 0 || present.failure !== undefined || present.timedOut) throw refused()
+            if (present.failure !== undefined || present.timedOut) {
+              throw new Error(`input store unreadable: ${directory}: ${present.failure ?? present.stderr}`)
+            }
+            if (present.code !== 0) {
+              failures.push(`${directory}: ${present.stderr.trim()}`)
+              continue
+            }
             const holder = await run(checkout, [
               "--git-dir",
               directory,
@@ -434,30 +518,45 @@ export async function projectPrivateGitWorktree(
               "--contains",
               oid,
               "--count=1",
-              "--format=%(refname)",
+              "--format=%(refname) %(objectname)",
             ])
+            let protection: { root: { kind: "ref" | "worktree"; name: string }; head: string } | undefined
             if (holder !== "") {
-              if (!(await protectedBy(directory, checkout, path, oid, holder))) throw refused()
+              const [name, head] = holder.split(" ")
+              if (name === undefined || head === undefined || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
+                throw new Error(`invalid protecting ref in ${directory}: ${holder}`)
+              }
+              protection = { root: { kind: "ref", name }, head }
             } else {
-              let protectedInput = false
               for (const root of await registeredRoots(directory)) {
                 if (root.head === undefined || root.prunable !== undefined) continue
                 if (!(await protectedBy(directory, checkout, path, oid, root.head))) continue
-                protectingWorktrees.push({
-                  directory,
-                  checkout,
-                  component: path,
-                  oid,
-                  path: root.path,
-                  head: root.head,
-                })
-                protectedInput = true
+                protection = { root: { kind: "worktree", name: root.path }, head: root.head }
                 break
               }
-              if (!protectedInput) throw refused()
             }
-            continue
+            if (protection === undefined) {
+              failures.push(`${directory}: no protecting ref or registered HEAD`)
+              continue
+            }
+            const view = await localView(directory, oid)
+            const closure = await localClosure(view, oid, protection.head)
+            if (closure.code !== 0 || closure.stderr.trim() !== "") {
+              failures.push(`${directory}: incomplete local closure: ${closure.stderr.trim()}`)
+              continue
+            }
+            protectingRoots.push({ directory, checkout, component: path, oid, ...protection, view })
+            proved = true
+            break
           }
+          if (!proved) {
+            throw new Error(
+              `@gate/git-super-unpinned-input: unpinned-input ${path || "."} ${oid}: ${failures.join("; ")}`,
+            )
+          }
+          continue
+        }
+        for (const directory of directories) {
           await createExclusive(join(directory, "yrd-worktree-mutations")).run(
             async () => {
               // A linked source may own a newer commit than its public lenders.
