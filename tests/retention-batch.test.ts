@@ -142,6 +142,13 @@ beforeEach(() => {
   }
 })
 
+/** Advances 1 s on every read, so a 1 ms proof deadline is spent before any entry starts. A real clock let a fast run
+ * start an entry inside the millisecond, which made the spent-deadline cases depend on host speed. */
+function spentClock(): () => number {
+  let reads = 0
+  return () => reads++ * 1_000
+}
+
 function options(extra: Partial<RetentionBatchOptions> = {}): RetentionBatchOptions {
   return {
     entries: readdirSync(root)
@@ -612,7 +619,8 @@ describe("retention retirement batch (#33010)", async () => {
         "--artifact-dir",
         join(fixtureRoot, "artifacts"),
         "--proof-deadline-seconds",
-        "0.001",
+        // 1 ns: the CLI takes no clock, and 1 ms let a fast run start an entry before the cutoff.
+        "0.000000001",
         "--apply",
         ...entries,
       ],
@@ -629,7 +637,7 @@ describe("retention retirement batch (#33010)", async () => {
     )
     expect(code, errors).toBe(0)
     const report = JSON.parse(output) as RetentionBatchResult
-    expect(report.stopped).toMatch(/^proof-deadline: the batch proof deadline \(1 ms\) passed/u)
+    expect(report.stopped).toMatch(/^proof-deadline: the batch proof deadline \([0-9.]+ ms\) passed/u)
     expect(report.stoppedKind).toBe("deadline")
     expect(report.rows.map((row) => [row.entry, row.outcome])).toEqual(entries.map((entry) => [entry, "kept"]))
     for (const row of report.rows) expect(row.reason).toContain("proof deadline")
@@ -641,7 +649,7 @@ describe("retention retirement batch (#33010)", async () => {
     const unspent = await retireRetainedBatch(options({ proofDeadlineMs: 600_000 }))
     expect(unspent.stopped).toBeUndefined()
     expect(unspent.rows.every((row) => row.outcome === "would-retire")).toBe(true)
-    const spent = await retireRetainedBatch(options({ proofDeadlineMs: 1 }))
+    const spent = await retireRetainedBatch(options({ proofDeadlineMs: 1, monotonic: spentClock() }))
     expect(spent.stopped).toContain("3 entr(ies) were not started")
     expect(spent.rows.map((row) => row.outcome)).toEqual(["kept", "kept", "kept"])
     expect(spent.rows[0]?.reason).toContain("passed before this entry's proof began")
@@ -755,7 +763,7 @@ describe("retention retirement batch (#33010)", async () => {
   // 37854 (@cto 7debe1c0): `0`/`0` is published, never omitted, so a reader cannot mistake "no eligible walk observed"
   // for "not measured" - and a pass that never reached the walk reports no pass total at all.
   it("gives every not-started entry a 0/0 counter instead of dropping the field", async () => {
-    const spent = await retireRetainedBatch(options({ proofDeadlineMs: 1 }))
+    const spent = await retireRetainedBatch(options({ proofDeadlineMs: 1, monotonic: spentClock() }))
     expect(spent.rows.every((row) => row.outcome === "kept")).toBe(true)
     for (const row of spent.rows) {
       expect(spent.preliminaryEntryTimings?.[row.entry]?.fragments, row.entry).toEqual({ walked: 0, reused: 0 })
@@ -2109,6 +2117,7 @@ describe("retired-namespace ageing (#34127)", () => {
       apply: true,
       retiredMaxAgeMs: AGE,
       proofDeadlineMs: 1,
+      monotonic: spentClock(),
     })
     expect(result.stopped).toBeDefined()
     expect(row(result, aged.dir)).toMatchObject({ outcome: "skipped" })
