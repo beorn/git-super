@@ -688,7 +688,8 @@ async function mergeObserved(
           repository: join(root, path),
           allowAbsent: false,
         }))
-      proveExcludedCheckouts(root, checkouts, "merge")
+      // Replay never applies a checkout, so an initialized excluded component cannot lose private content.
+      if (replayIntent === undefined) proveExcludedCheckouts(root, checkouts, "merge")
     } catch (error) {
       const detail = (error as Error & { resultDetail?: GitResultDetail }).resultDetail
       return failed(root, [], detail ?? resultError(error, "preflight-excluded-checkouts"))

@@ -385,8 +385,9 @@ export async function projectPrivateGitWorktree(
             repo: checkout,
             args: ["--git-dir", directory, "merge-base", "--is-ancestor", head, holder],
           })
-          if (protectedInput.code !== 0 || protectedInput.failure !== undefined || protectedInput.timedOut)
+          if (protectedInput.code !== 0 || protectedInput.failure !== undefined || protectedInput.timedOut) {
             throw refused()
+          }
           continue
         }
         await createExclusive(join(directory, "yrd-worktree-mutations")).run(
