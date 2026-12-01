@@ -150,6 +150,54 @@ it("projects protected replay inputs without pinning lenders and refuses an unhe
   expect(unknown.state).toBe("failed")
   expect(unknown.detail?.message).toContain(`@gate/git-super-unpinned-input: unpinned-input unknown/component ${base}`)
   expect(refs()).toEqual(before)
+  if (projected.verifyInputs === undefined) throw new Error("replay projection has no input recheck")
+  const holder = git(fixture.product, "for-each-ref", "--contains", base, "--count=1", "--format=%(refname)")
+  git(fixture.product, "update-ref", holder, unheld)
+  await expect(projected.verifyInputs()).rejects.toThrow(`ref-root-changed ${holder}`)
+})
+
+// 39943: an alternate may contain an unprotected duplicate; only a protecting store's own closure counts.
+// Existing single-store fixtures cannot catch accepting a borrower's ref as protection in its lender.
+it("proves one independent replay store and holds borrowed closure or a changed alternate chain", async () => {
+  const root = await mkdtemp(join(canonicalTmpdir(), "git-super-replay-independent-store-"))
+  roots.push(root)
+  const fixture = createProductFixture(root)
+  const base = git(fixture.product, "rev-parse", "HEAD")
+  const alpha = join(fixture.product, "packages/alpha")
+  const oid = git(alpha, "rev-parse", "HEAD")
+  const alphaObjects = join((await GitSuper.inspectCheckoutGitMetadata(alpha)).commonDirectory, "objects")
+  const rootObjects = join((await GitSuper.inspectCheckoutGitMetadata(fixture.product)).commonDirectory, "objects")
+  git(fixture.product, "-c", "protocol.file.allow=always", "fetch", "--no-tags", alpha, oid)
+  expect(git(fixture.product, "for-each-ref", "--contains", oid, "--format=%(refname)")).toBe("")
+  const alternates = join(alphaObjects, "info/alternates")
+  writeFileSync(alternates, `${rootObjects}\n`)
+  const project = (name: string) =>
+    GitSuper.projectPrivateGitWorktree({
+      sourceCheckout: fixture.product,
+      commit: base,
+      branch: "replay",
+      destination: join(root, name),
+      pinInputs: false,
+    })
+  const projected = await project("scratch")
+  expect(projected.state, JSON.stringify(projected.detail)).toBe("updated")
+  if (projected.verifyInputs === undefined) throw new Error("replay projection has no input recheck")
+  await projected.verifyInputs()
+  writeFileSync(alternates, "")
+  await expect(projected.verifyInputs()).rejects.toThrow("alternates-chain-changed packages/alpha")
+  writeFileSync(alternates, `${rootObjects}\n`)
+  git(fixture.product, "reflog", "expire", "--expire=now", "--all")
+  git(fixture.product, "gc", "--prune=now")
+  expect(spawnSync("git", ["cat-file", "-e", oid], { cwd: fixture.product }).status).not.toBe(0)
+  expect(git(alpha, "rev-parse", `${oid}^{commit}`)).toBe(oid)
+  await projected.verifyInputs()
+  git(fixture.product, "-c", "protocol.file.allow=always", "fetch", "--no-tags", alpha, oid)
+  rmSync(alphaObjects, { recursive: true })
+  mkdirSync(join(alphaObjects, "info"), { recursive: true })
+  writeFileSync(alternates, `${rootObjects}\n`)
+  const borrowed = await project("borrowed")
+  expect(borrowed.state).toBe("failed")
+  expect(borrowed.detail?.message).toContain(`unpinned-input packages/alpha ${oid}`)
 })
 
 // 39943: a detached registered HEAD is a real GC root; named-ref tests cannot prove its changing lifetime.
