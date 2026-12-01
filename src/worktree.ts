@@ -1082,6 +1082,7 @@ export type RegisteredWorktree = Readonly<{
   branch?: string
   detached: boolean
   locked?: string
+  prunable?: string
 }>
 
 /** A rebase or bisect owns a branch even when Git's worktree porcelain says detached.
@@ -3182,12 +3183,16 @@ function parseRegisteredWorktrees(output: string): RegisteredWorktree[] {
     const head = fields.find((field) => field.startsWith("HEAD "))?.slice("HEAD ".length)
     const branch = fields.find((field) => field.startsWith("branch "))?.slice("branch ".length)
     const locked = fields.find((field) => field === "locked" || field.startsWith("locked "))
+    const prunable = fields.find((field) => field === "prunable" || field.startsWith("prunable "))
     rows.push({
       path: resolve(worktree.slice("worktree ".length)),
       ...(head === undefined ? {} : { head }),
       ...(branch === undefined ? {} : { branch }),
       detached: fields.includes("detached"),
       ...(locked === undefined ? {} : { locked: locked === "locked" ? "" : locked.slice("locked ".length) }),
+      ...(prunable === undefined
+        ? {}
+        : { prunable: prunable === "prunable" ? "" : prunable.slice("prunable ".length) }),
     })
   }
   return rows

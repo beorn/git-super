@@ -93,6 +93,8 @@ export type PrivateGitProjectionResult = GitSuperResult &
   Readonly<{
     projection?: PrivateGitProjection
     retainedPaths: readonly string[]
+    /** Only for pinInputs:false. Recheck protecting worktree roots after consuming the inputs. Not serialized. */
+    verifyInputs?: () => Promise<void>
   }>
 
 export type PrivateGitRetentionResult = GitSuperResult &
@@ -320,6 +322,45 @@ export async function projectPrivateGitWorktree(
     }
     return result.stdout.trim()
   }
+  const protectingWorktrees: {
+    directory: string
+    checkout: string
+    component: string
+    oid: string
+    path: string
+    head: string
+  }[] = []
+  const protectedBy = async (
+    directory: string,
+    checkout: string,
+    component: string,
+    oid: string,
+    protectingRoot: string,
+  ): Promise<boolean> => {
+    const result = await git.run({
+      repo: checkout,
+      args: ["--git-dir", directory, "merge-base", "--is-ancestor", oid, protectingRoot],
+    })
+    if (result.failure !== undefined || result.timedOut || (result.code !== 0 && result.code !== 1)) {
+      throw new Error(`@gate/git-super-unpinned-input: unpinned-input ${component || "."} ${oid} in ${directory}`)
+    }
+    return result.code === 0
+  }
+  const registeredRoots = (directory: string) => createGitWorktreeStore({ repo: directory, gitProcess: git }).list()
+  const verifyInputs = async (): Promise<void> => {
+    for (const root of protectingWorktrees) {
+      const current = (await registeredRoots(root.directory)).find((entry) => entry.path === root.path)
+      if (
+        current?.prunable !== undefined ||
+        current?.head !== root.head ||
+        !(await protectedBy(root.directory, root.checkout, root.component, root.oid, root.head))
+      ) {
+        throw new Error(
+          `@gate/git-super-unpinned-input: unpinned-input ${root.component || "."} ${root.oid}: worktree-root-changed ${root.path}`,
+        )
+      }
+    }
+  }
   try {
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(options.commit)) {
       throw new Error("projection requires a full commit object ID")
@@ -395,13 +436,25 @@ export async function projectPrivateGitWorktree(
               "--count=1",
               "--format=%(refname)",
             ])
-            if (holder === "") throw refused()
-            const protectedInput = await git.run({
-              repo: checkout,
-              args: ["--git-dir", directory, "merge-base", "--is-ancestor", oid, holder],
-            })
-            if (protectedInput.code !== 0 || protectedInput.failure !== undefined || protectedInput.timedOut) {
-              throw refused()
+            if (holder !== "") {
+              if (!(await protectedBy(directory, checkout, path, oid, holder))) throw refused()
+            } else {
+              let protectedInput = false
+              for (const root of await registeredRoots(directory)) {
+                if (root.head === undefined || root.prunable !== undefined) continue
+                if (!(await protectedBy(directory, checkout, path, oid, root.head))) continue
+                protectingWorktrees.push({
+                  directory,
+                  checkout,
+                  component: path,
+                  oid,
+                  path: root.path,
+                  head: root.head,
+                })
+                protectedInput = true
+                break
+              }
+              if (!protectedInput) throw refused()
             }
             continue
           }
@@ -494,6 +547,7 @@ export async function projectPrivateGitWorktree(
       repositories: [],
       projection,
       retainedPaths,
+      ...(options.pinInputs === false ? { verifyInputs } : {}),
     }
     options.report?.(result)
     return result

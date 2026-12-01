@@ -152,6 +152,47 @@ it("projects protected replay inputs without pinning lenders and refuses an unhe
   expect(refs()).toEqual(before)
 })
 
+// 39943: a detached registered HEAD is a real GC root; named-ref tests cannot prove its changing lifetime.
+it("borrows a worktree-only GC root and invalidates replay when that root changes", async () => {
+  const root = await mkdtemp(join(canonicalTmpdir(), "git-super-replay-worktree-root-"))
+  roots.push(root)
+  const fixture = createProductFixture(root)
+  const base = git(fixture.product, "rev-parse", "HEAD")
+  const oid = git(fixture.product, "commit-tree", `${base}^{tree}`, "-p", base, "-m", "held only by worktree")
+  const linked = join(root, "linked")
+  git(fixture.product, "worktree", "add", "--detach", linked, oid)
+  expect(git(fixture.product, "for-each-ref", "--contains", oid, "--format=%(refname)")).toBe("")
+  git(fixture.product, "gc", "--prune=now")
+  expect(git(fixture.product, "rev-parse", `${oid}^{commit}`)).toBe(oid)
+  const before = git(fixture.product, "for-each-ref", "--format=%(refname) %(objectname)")
+  const projected = await GitSuper.projectPrivateGitWorktree({
+    sourceCheckout: fixture.product,
+    commit: base,
+    branch: "replay",
+    destination: join(root, "scratch"),
+    pinInputs: false,
+    inputs: [{ path: "", oid }],
+  })
+  expect(projected.state, JSON.stringify(projected.detail)).toBe("updated")
+  if (projected.verifyInputs === undefined) throw new Error("replay projection has no input recheck")
+  await projected.verifyInputs()
+  git(linked, "checkout", "--detach", base)
+  await expect(projected.verifyInputs()).rejects.toThrow(`worktree-root-changed ${linked}`)
+  git(fixture.product, "worktree", "remove", linked)
+  await expect(projected.verifyInputs()).rejects.toThrow(`worktree-root-changed ${linked}`)
+  const refused = await GitSuper.projectPrivateGitWorktree({
+    sourceCheckout: fixture.product,
+    commit: base,
+    branch: "replay",
+    destination: join(root, "unheld"),
+    pinInputs: false,
+    inputs: [{ path: "", oid }],
+  })
+  expect(refused.state).toBe("failed")
+  expect(refused.detail?.message).toContain(`unpinned-input . ${oid}`)
+  expect(git(fixture.product, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(before)
+})
+
 // CTO63d0a344: retirement needs the sandbox lifetime proof; existing lifecycle tests lacked this gate.
 it("refuses retirement without a unit stop certificate", async () => {
   const root = await mkdtemp(join(canonicalTmpdir(), "git-super-stop-certificate-"))

@@ -1014,6 +1014,12 @@ describe("createGitWorktreeStore", () => {
       for (const { path, branch: _branch, ...fields } of rows) {
         expect(await store.inspect(path)).toEqual({ registered: true, ...fields })
       }
+      const stale = join(root, "stale")
+      await store.add({ kind: "detached", path: stale, ref: "HEAD" })
+      await rename(stale, `${stale}-moved`)
+      expect((await store.list()).find((entry) => entry.path === stale)).toMatchObject({
+        prunable: "gitdir file points to non-existent location",
+      })
     } finally {
       await rm(root, { recursive: true, force: true })
     }
