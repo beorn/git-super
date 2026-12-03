@@ -3520,7 +3520,7 @@ describe("createGitWorktreeStore", () => {
     { mode: "unstageable", reason: "EXDEV" },
     { mode: "clear", reason: "" },
   ])("checks staged worktree custody before native removal ($mode)", async ({ mode, reason }) => {
-    const root = await mkdtemp(join(canonicalTmpdir(), "git-super-staged-custody-"))
+    const root = await createOwnedTmpRoot("git-super-staged-custody-")
     const repo = join(root, "repo")
     const target = join(root, "target")
     const fs = await import("node:fs")
@@ -3595,7 +3595,7 @@ describe("createGitWorktreeStore", () => {
         holder.kill()
         await exited
       }
-      await rm(root, { recursive: true, force: true })
+      await releaseOwnedTmpRoot(root)
     }
   })
 
