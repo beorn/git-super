@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { runGit } from "./git.ts"
 import { gitSuperResult, type GitSuperResult } from "./result.ts"
-import { createLocalGitWorktreeStore, type ComponentCustodyRefusal } from "./worktree.ts"
+import { createLocalGitWorktreeStore, type ComponentCustodyRefusal, type StagedWorktreeCheck } from "./worktree.ts"
 import type { CompactionResult } from "./retention-compact.ts"
 import { checkRetentionAttribution, type RetentionAttribution, type WorktreeRemovalProof } from "./worktree-removal.ts"
 import type { NotCompared } from "./diff.ts"
@@ -48,6 +48,7 @@ export type SuperWorktreeRemoveOptions = Readonly<{
   attribution?: RetentionAttribution
   /** #37579 (@cto condition 4): report the nested component worktree lists and remove nothing. */
   dryRun?: boolean
+  checkStagedWorktree?: StagedWorktreeCheck
 }>
 
 export type SuperWorktreeRemoveResult = GitSuperResult &
@@ -89,6 +90,7 @@ export async function superWorktreeRemove(options: SuperWorktreeRemoveOptions): 
       ...(options.componentCustody === undefined ? {} : { componentCustody: options.componentCustody }),
       ...(options.preserved === undefined ? {} : { preserved: options.preserved }),
       ...(options.dryRun === true ? { dryRun: true } : {}),
+      ...(options.checkStagedWorktree === undefined ? {} : { checkStagedWorktree: options.checkStagedWorktree }),
       retention: {
         ...(options.attribution === undefined ? {} : { attribution: checkRetentionAttribution(options.attribution) }),
         root: options.retain,

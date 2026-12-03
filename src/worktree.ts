@@ -33,6 +33,7 @@ import {
   retainedCopyOf,
   deleteStagedTree,
   type ComponentCustodyProof,
+  type RemovalExecution,
   type WorktreeRemovalProof,
   type WorktreeRetention,
 } from "./worktree-removal.ts"
@@ -1132,6 +1133,43 @@ const GIT_MATERIALIZE_TIMEOUT_MS = 120_000
 
 export type LocalGitWorktreeStoreOptions = Omit<GitWorktreeStoreOptions, "gitProcess">
 
+/**
+ * Read-only check under the removal writer lease. It must respect cancellation
+ * and must never call back into Git Super while the lease is held.
+ */
+export type StagedWorktreeCheck = (
+  stagedPath: string,
+  signal: AbortSignal,
+) => Promise<Readonly<{ ok: true } | { ok: false; reason: string }>>
+
+async function checkStagedWorktree(
+  check: StagedWorktreeCheck,
+  path: string,
+  execution: RemovalExecution,
+): Promise<void> {
+  checkRemovalExecution(execution)
+  const timeoutMs = Math.min(10_000, execution.remainingMs?.() ?? 10_000)
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(`staged worktree check has no remaining time at '${path}'`)
+  }
+  const controller = new AbortController()
+  const signal =
+    execution.signal === undefined ? controller.signal : AbortSignal.any([execution.signal, controller.signal])
+  const timeout = delay(timeoutMs, undefined, { signal }).then(() => {
+    const reason = new Error(`staged worktree check timed out at '${path}'`)
+    controller.abort(reason)
+    throw reason
+  })
+  try {
+    const result = await Promise.race([Promise.resolve().then(() => check(path, signal)), timeout])
+    signal.throwIfAborted()
+    checkRemovalExecution(execution)
+    if (!result.ok) throw new Error(`staged worktree check refused '${path}': ${result.reason}`)
+  } finally {
+    controller.abort()
+  }
+}
+
 export type LocalGitWorktreeMutation =
   | Readonly<{ kind: "add-detached"; repo: string; path: string; ref: string; operation?: string }>
   | Readonly<{ kind: "remove"; repo: string; path: string; operation?: string; unlock?: boolean }>
@@ -1789,6 +1827,8 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         dryRun?: boolean
         /** Caller policy, under removal leases before custody changes and again immediately before staging. */
         beforeRemove?: (target: RegisteredWorktree) => Promise<void>
+        /** Bounded caller check between staging and native removal; a refusal restores the stage. */
+        checkStagedWorktree?: StagedWorktreeCheck
       }> = {},
     ): Promise<
       | void
@@ -2515,7 +2555,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           // Rename the worktree directory to <parent>/.trash/<uuid> on the same filesystem.
           // Leave a stub at the original path holding only its .git gitlink file.
           // Run existing `git worktree remove --force <path>` + verification.
-          // On EXDEV, fall back to today's in-lock removal with a warning.
+          // An unguarded removal can fall back to in-lock removal on EXDEV.
           const parentDir = dirname(resolvedPath)
           const trashDir = join(parentDir, ".trash")
           const targetStaging = join(trashDir, randomUUID())
@@ -2531,6 +2571,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
               copyFileSync(join(targetStaging, ".git"), gitlinkPath)
             } catch (stageError) {
               if (
+                removeOptions.checkStagedWorktree === undefined &&
                 stagingPath === undefined &&
                 stageError !== null &&
                 typeof stageError === "object" &&
@@ -2541,9 +2582,19 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                   `git-super: worktree removal staging rename across devices failed (EXDEV); falling back to in-lock removal for '${path}'`,
                 )
               } else {
+                if (removeOptions.checkStagedWorktree !== undefined) {
+                  throw new Error(`could not stage worktree '${path}': ${String(stageError)}`, { cause: stageError })
+                }
                 throw stageError
               }
             }
+          }
+
+          if (removeOptions.checkStagedWorktree !== undefined) {
+            if (stagingPath === undefined) {
+              throw new Error(`could not stage worktree '${path}': the .git link is missing`)
+            }
+            await checkStagedWorktree(removeOptions.checkStagedWorktree, stagingPath, execution)
           }
 
           const removeStarted = Date.now()

@@ -18,7 +18,8 @@ import {
 import { createHash } from "node:crypto"
 import * as fsPromises from "node:fs/promises"
 import { mkdir, mkdtemp, readFile, readlink, rename, rm, symlink, utimes, writeFile } from "node:fs/promises"
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
+import { once } from "node:events"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { describe, expect, it, vi } from "vitest"
@@ -3511,6 +3512,93 @@ describe("createGitWorktreeStore", () => {
     }
   })
 
+  it.each([
+    ...(process.platform === "linux" ? [{ mode: "late holder", reason: "holder cwd moved to staging" }] : []),
+    { mode: "unreadable", reason: "process CWD census incomplete" },
+    { mode: "throws", reason: "process CWD check failed" },
+    { mode: "timeout", reason: "staged worktree check timed out" },
+    { mode: "unstageable", reason: "EXDEV" },
+    { mode: "clear", reason: "" },
+  ])("checks staged worktree custody before native removal ($mode)", async ({ mode, reason }) => {
+    const root = await mkdtemp(join(canonicalTmpdir(), "git-super-staged-custody-"))
+    const repo = join(root, "repo")
+    const target = join(root, "target")
+    const fs = await import("node:fs")
+    const originalRename = fs.renameSync
+    const baseProcess = createLocalGitProcess()
+    let holder: ChildProcess | undefined
+    let staged = false
+    let calledNativeRemove = false
+    const store = createGitWorktreeStore({
+      repo,
+      remainingMs: () => (staged && mode === "timeout" ? 25 : 60_000),
+      gitProcess: {
+        run: async (request) => {
+          if (request.args[0] === "worktree" && request.args[1] === "remove") {
+            calledNativeRemove = true
+            if (mode !== "clear") return { code: 1, stdout: "", stderr: "fixture intercepted native removal" }
+          }
+          return baseProcess.run(request)
+        },
+      },
+    })
+    createRepository(repo, "root.txt", "root\n")
+    const renameSpy = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (String(from) === target) {
+        if (mode === "unstageable") throw Object.assign(new Error("EXDEV cross-device rename"), { code: "EXDEV" })
+        staged = true
+      }
+      return originalRename(from, to)
+    })
+    const warn = mode === "unstageable" ? vi.spyOn(console, "warn").mockImplementation(() => {}) : undefined
+    try {
+      await store.add({ kind: "detached", path: target, ref: "HEAD" })
+      const checkStagedWorktree = vi.fn(async (stage: string, signal: AbortSignal) => {
+        expect(await readFile(join(stage, "root.txt"), "utf8")).toBe("root\n")
+        if (mode === "late holder") {
+          expect(holder?.pid).toBeDefined()
+          expect(await readlink(`/proc/${holder!.pid}/cwd`)).toBe(stage)
+        }
+        if (mode === "throws") throw new Error(reason)
+        if (mode === "timeout") {
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }))
+        }
+        return reason === "" || mode === "timeout" ? { ok: true as const } : { ok: false as const, reason }
+      })
+      const removal = store.remove(target, {
+        beforeRemove: async () => {
+          if (mode !== "late holder" || holder !== undefined) return
+          holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 60_000)"], {
+            cwd: target,
+            stdio: "ignore",
+          })
+          await once(holder, "spawn")
+        },
+        checkStagedWorktree,
+      })
+      if (mode === "clear") {
+        await removal
+        expect(calledNativeRemove).toBe(true)
+        expect(existsSync(target)).toBe(false)
+      } else {
+        await expect(removal).rejects.toThrow(reason)
+        expect(calledNativeRemove).toBe(false)
+        expect(await readFile(join(target, "root.txt"), "utf8")).toBe("root\n")
+        expect((await store.inspect(target)).registered).toBe(true)
+      }
+      expect(checkStagedWorktree).toHaveBeenCalledTimes(mode === "unstageable" ? 0 : 1)
+    } finally {
+      renameSpy.mockRestore()
+      warn?.mockRestore()
+      if (holder !== undefined && holder.exitCode === null && holder.signalCode === null) {
+        const exited = once(holder, "exit")
+        holder.kill()
+        await exited
+      }
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   /**
    * @failure Failed removal strands contents without reporting the recovery path and both causes (#27707).
    * @level l1
@@ -3524,6 +3612,7 @@ describe("createGitWorktreeStore", () => {
     { failure: "removal", restoreFails: true, markerFails: false, fallbackFails: false },
     { failure: "removal", restoreFails: true, markerFails: true, fallbackFails: false },
     { failure: "removal", restoreFails: true, markerFails: true, fallbackFails: true },
+    { failure: "staged custody", restoreFails: true, markerFails: false, fallbackFails: false },
   ])("preserves contents after $failure failure", async ({ failure, restoreFails, markerFails, fallbackFails }) => {
     const root = await mkdtemp(join(canonicalTmpdir(), "git-super-removal-recovery-"))
     const fs = await import("node:fs")
@@ -3581,7 +3670,12 @@ describe("createGitWorktreeStore", () => {
       })
       let error: unknown
       try {
-        await store.remove(target)
+        await store.remove(
+          target,
+          failure === "staged custody"
+            ? { checkStagedWorktree: async () => ({ ok: false, reason: "injected staged custody failure" }) }
+            : {},
+        )
       } catch (caught) {
         error = caught
       } finally {

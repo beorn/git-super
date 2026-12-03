@@ -8,6 +8,11 @@ export { readReflogEntries, type ReflogEntry } from "./retention-contents.ts"
 export { verifyRetainedCopy, type RetainedCopyProof } from "./retention-compact.ts"
 export { rebuildRetainedCopyProof } from "./worktree-removal.ts"
 export {
+  superWorktreeRemove,
+  type SuperWorktreeRemoveOptions,
+  type SuperWorktreeRemoveResult,
+} from "./worktree-remove.ts"
+export {
   verifyRetainedEntry,
   retentionRemovalBoundary,
   type RetentionGateId,
