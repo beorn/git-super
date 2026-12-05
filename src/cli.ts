@@ -835,6 +835,10 @@ async function runInvocation(
     )
     .option("--no-rehome", "keep a lender with borrowers instead of changing their object stores")
     .option(
+      "--local-only",
+      "run the retention proof with no network access at all: no fetch of the environment and no ls-remote, so publication is never proved and the retained copy is kept",
+    )
+    .option(
       "--exclude-submodule <path>",
       "exclude a literal root-relative submodule and descendants before content access",
       (value: string, previous: string[]) => [...previous, value],
@@ -865,6 +869,7 @@ async function runInvocation(
         rehome: boolean
         componentCustody?: string
         dryRun?: boolean
+        localOnly?: boolean
       }
       const invocation: Extract<CapturedInvocation, { node: typeof commands.worktree.remove }> = {
         node: commands.worktree.remove,
@@ -872,6 +877,7 @@ async function runInvocation(
           path,
           retain: options.retain,
           ...(options.dryRun === true ? { dryRun: true } : {}),
+          ...(options.localOnly === true ? { localOnly: true } : {}),
           ...(options.rehome === false ? { noRehome: true } : {}),
           ...(options.componentCustody === undefined
             ? {}

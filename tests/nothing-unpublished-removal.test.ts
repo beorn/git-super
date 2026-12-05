@@ -7,7 +7,8 @@
  * @reach fs-walk <fixture-only: mkdtemp Git repositories and one local bare remote the test owns>
  * @testonly none
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
 import { rm } from "node:fs/promises"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
@@ -126,6 +127,94 @@ describe("worktree remove --retain with the nothing-unpublished predicate (#3819
       const { proof } = await removeWithRetention(repo, linked, join(root, "retained"))
       // No remote-tracking refs: unknown, never "nothing to keep".
       expect(proof.retention?.kind).toBe("retained")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+/**
+ * #40856: a PATH shim records every git argv the store runs, so "this route made no network access" is proved from the
+ * commands themselves rather than asserted. The shim execs the real Git, so behaviour is unchanged.
+ */
+function recordingGitEnv(root: string): Readonly<{ env: NodeJS.ProcessEnv; calls: () => string[] }> {
+  const bin = join(root, "bin")
+  mkdirSync(bin, { recursive: true })
+  const log = join(root, "git-calls.log")
+  writeFileSync(log, "")
+  const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim()
+  if (real === "") throw new Error("no git on PATH to record")
+  writeFileSync(join(bin, "git"), `#!/bin/sh\nprintf '%s %s\\n' "$PWD" "$*" >> '${log}'\nexec '${real}' "$@"\n`, {
+    mode: 0o755,
+  })
+  return {
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
+    calls: () => readFileSync(log, "utf8").split("\n").filter((line) => line !== ""),
+  }
+}
+
+const transportCalls = (calls: readonly string[]): string[] =>
+  calls.filter((line) => / (fetch|ls-remote|pull|push|clone) /.test(` ${line} `))
+
+describe("worktree remove --retain makes no network access when the route is local-only (#40856)", () => {
+  it("a local-only removal runs no fetch or ls-remote and keeps the copy", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-40856-local-only-"))
+    try {
+      const { repo } = repoWithRemote(root)
+      const linked = join(root, "env")
+      git(repo, "worktree", "add", "-q", "-b", "dev", linked, "main")
+      const { env, calls } = recordingGitEnv(root)
+      const proofs: WorktreeRemovalProof[] = []
+      const store = createLocalGitWorktreeStore({ repo, env })
+      await store.remove(linked, {
+        localOnly: true,
+        retention: { root: join(root, "retained"), report: (proof) => void proofs.push(proof) },
+      })
+      expect(transportCalls(calls())).toEqual([])
+      const proof = proofs[0] as WorktreeRemovalProof
+      expect(proof.retention?.kind).toBe("retained")
+      if (proof.retention?.kind === "retained") expect(existsSync(proof.retention.manifest)).toBe(true)
+      expect(existsSync(linked)).toBe(false)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("a dry run runs no fetch or ls-remote and removes nothing", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-40856-dry-run-"))
+    try {
+      const { repo } = repoWithRemote(root)
+      const linked = join(root, "env")
+      git(repo, "worktree", "add", "-q", "-b", "dev", linked, "main")
+      const { env, calls } = recordingGitEnv(root)
+      const store = createLocalGitWorktreeStore({ repo, env })
+      await store.remove(linked, {
+        dryRun: true,
+        retention: { root: join(root, "retained"), report: () => undefined },
+      })
+      expect(transportCalls(calls())).toEqual([])
+      expect(existsSync(linked)).toBe(true)
+      expect(git(repo, "worktree", "list", "--porcelain")).toContain(linked)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  // The ordinary route keeps the fresh advertisement #37792 requires; only the local-only route drops it.
+  it("an ordinary removal still refreshes the remote once", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-40856-ordinary-"))
+    try {
+      const { repo } = repoWithRemote(root)
+      const linked = join(root, "env")
+      git(repo, "worktree", "add", "-q", "-b", "dev", linked, "main")
+      const { env, calls } = recordingGitEnv(root)
+      const proofs: WorktreeRemovalProof[] = []
+      const store = createLocalGitWorktreeStore({ repo, env })
+      await store.remove(linked, {
+        retention: { root: join(root, "retained"), report: (proof) => void proofs.push(proof) },
+      })
+      expect(calls().filter((line) => line.includes("fetch --all --prune --quiet"))).toHaveLength(1)
+      expect((proofs[0] as WorktreeRemovalProof).retention?.kind).toBe("not-retained")
     } finally {
       await rm(root, { recursive: true, force: true })
     }

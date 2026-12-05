@@ -17,6 +17,10 @@
  * - published: `rev-list <heads> --not --remotes` prints nothing. Remote-tracking refs are refreshed first, because a
  *   stale `refs/remotes` would answer "unpublished" for work that is already on the remote, and a missing one would
  *   answer "published" for work that is not.
+ * - local-only: a caller that must make no network access at all (a dry run, or a cleanup under a credential hold)
+ *   sets `localOnly`. Then no remote is read, and the predicate answers `unknown` rather than `published`: a
+ *   remote-tracking snapshot it did not refresh cannot prove publication. `unpublished` is still answered from local
+ *   evidence, because that answer only ever keeps the copy.
  * - clean: `status --porcelain --untracked-files=all` prints nothing, so an uncommitted edit, a staged change, or an
  *   untracked file keeps the copy. The clean requirement is what makes "nothing unpublished" also mean "nothing to
  *   keep": with everything committed AND published, the environment holds no work that exists nowhere else.
@@ -95,6 +99,13 @@ export interface NothingUnpublishedInput {
    */
   readonly confirmRemoteRefs?: boolean
   /**
+   * Make no network access: no refresh of `refs/remotes` and no `ls-remote` confirmation. Publication cannot then be
+   * proved from a snapshot this pass did not take, so a locally clean and fully recorded environment answers `unknown`
+   * and the copy is kept; local evidence for `unpublished` still holds. Set by a dry run (a preview must not mutate the
+   * repository or reach a remote) and by a caller whose cleanup route is local-only.
+   */
+  readonly localOnly?: boolean
+  /**
    * The modules root of every Git store the removal deletes, in Git's own layout: `<git-dir>/modules` of a live
    * worktree (Git resolves the per-worktree one, so a slot's own stores are included) and the retained copy's
    * `modules/` for the sweep. Every store under it is read, named or not, because removal deletes it either way.
@@ -169,7 +180,7 @@ export async function nothingUnpublished(input: NothingUnpublishedInput): Promis
     if (path === undefined && input.modulesRoot === undefined) {
       throw new Error("neither an environment to read nor a modules root was given")
     }
-    if (input.refreshRemotes !== undefined) await input.refreshRemotes()
+    if (input.localOnly !== true && input.refreshRemotes !== undefined) await input.refreshRemotes()
     // The worktree and its submodule checkouts answer the publication question; the module stores are read on their
     // own as well, because a store with no checkout (a submodule never initialized) is deleted with the slot too.
     const stores = input.modulesRoot === undefined ? [] : await storesUnder(input.modulesRoot, git)
@@ -235,6 +246,13 @@ export async function nothingUnpublished(input: NothingUnpublishedInput): Promis
         state: "unknown",
         heads,
         reason: `${path ?? input.modulesRoot ?? "the input"} holds no head to prove`,
+      }
+    }
+    if (input.localOnly === true) {
+      return {
+        state: "unknown",
+        heads,
+        reason: "local-only: no remote was read, so publication cannot be proved from a snapshot this pass did not take; the copy is kept",
       }
     }
     const proved = await provedBy(read, readHeads)

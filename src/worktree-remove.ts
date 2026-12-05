@@ -48,6 +48,11 @@ export type SuperWorktreeRemoveOptions = Readonly<{
   attribution?: RetentionAttribution
   /** #37579 (@cto condition 4): report the nested component worktree lists and remove nothing. */
   dryRun?: boolean
+  /**
+   * Make no network access during the retention proof: no `fetch` of this environment and no `ls-remote`. The copy is
+   * then always retained, because publication is never proved. A dry run implies it.
+   */
+  localOnly?: boolean
   checkStagedWorktree?: StagedWorktreeCheck
 }>
 
@@ -90,6 +95,7 @@ export async function superWorktreeRemove(options: SuperWorktreeRemoveOptions): 
       ...(options.componentCustody === undefined ? {} : { componentCustody: options.componentCustody }),
       ...(options.preserved === undefined ? {} : { preserved: options.preserved }),
       ...(options.dryRun === true ? { dryRun: true } : {}),
+      ...(options.localOnly === true ? { localOnly: true } : {}),
       ...(options.checkStagedWorktree === undefined ? {} : { checkStagedWorktree: options.checkStagedWorktree }),
       retention: {
         ...(options.attribution === undefined ? {} : { attribution: checkRetentionAttribution(options.attribution) }),

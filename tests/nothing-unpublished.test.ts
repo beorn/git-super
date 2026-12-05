@@ -102,6 +102,35 @@ describe("nothingUnpublished", () => {
     expect(verdict.state === "unknown" && verdict.reason).toMatch(/unable to access remote/u)
   })
 
+  // #40856: a cleanup route declared local-only must make no network access, so it neither refreshes nor confirms a
+  // remote, and it never reads a snapshot it took itself as proof of publication.
+  test("localOnly reads no remote and answers unknown rather than published", async () => {
+    const git = fakeGit(base)
+    let refreshed = 0
+    const verdict = await nothingUnpublished({
+      git,
+      path: ENV,
+      localOnly: true,
+      confirmRemoteRefs: true,
+      refreshRemotes: async () => {
+        refreshed += 1
+      },
+    })
+    expect(refreshed).toBe(0)
+    expect(verdict.state).toBe("unknown")
+    expect(verdict.state === "unknown" && verdict.reason).toMatch(/local-only/u)
+    expect(git.calls.some((call) => / ls-remote | remote get-url /u.test(call))).toBe(false)
+  })
+
+  test("localOnly still answers unpublished from local evidence", async () => {
+    const verdict = await nothingUnpublished({
+      git: fakeGit({ ...base, [`${ENV} :: rev-list refs/heads/task/x --not --remotes`]: `${"a".repeat(40)}\n` }),
+      path: ENV,
+      localOnly: true,
+    })
+    expect(verdict.state).toBe("unpublished")
+  })
+
   test("absent remote-tracking refs are unknown, because nothing could witness publication", async () => {
     const verdict = await verdictOf({
       [`${ENV} :: for-each-ref --format=%(refname) refs/remotes`]: "",

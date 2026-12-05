@@ -1971,6 +1971,12 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         componentCustody?: ComponentCustodyPolicy
         /** #37579: report the nested component worktree lists and stop before any removal. */
         dryRun?: boolean
+        /**
+         * Make no network access while the retention proof runs (no `fetch`, no `ls-remote`): the environment is then
+         * never proved published, so the retained copy is written. A dry run always sets this, because a preview must
+         * not mutate the repository or reach a remote.
+         */
+        localOnly?: boolean
         /** Caller policy, under removal leases before custody changes and again immediately before staging. */
         beforeRemove?: (target: RegisteredWorktree) => Promise<void>
         /** Bounded caller check between staging and native removal; a refusal restores the stage. */
@@ -2006,7 +2012,9 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           path,
           checkWorktree: true,
           ...(modulesRoot === "" ? {} : { modulesRoot }),
-          refreshRemotes: fetchRemotesIn(git, path),
+          ...(removeOptions.localOnly === true || removeOptions.dryRun === true
+            ? { localOnly: true }
+            : { refreshRemotes: fetchRemotesIn(git, path) }),
         })
       }
       let retentionSkip =

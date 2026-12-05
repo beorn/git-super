@@ -744,6 +744,9 @@ const worktreeRemove = commandNode<CommandContext, WorktreeRemoveParams, GitSupe
     if (input.dryRun !== undefined && typeof input.dryRun !== "boolean") {
       throw new Error("worktree remove dryRun must be a boolean")
     }
+    if (input.localOnly !== undefined && typeof input.localOnly !== "boolean") {
+      throw new Error("worktree remove localOnly must be a boolean")
+    }
     let componentCustody: Readonly<{ primaryRoot: string; targetBranch: string }> | undefined
     if (input.componentCustody !== undefined) {
       const custody = record(input.componentCustody)
@@ -761,6 +764,7 @@ const worktreeRemove = commandNode<CommandContext, WorktreeRemoveParams, GitSupe
       path: input.path,
       retain: input.retain,
       ...(input.dryRun === true ? { dryRun: true } : {}),
+      ...(input.localOnly === true ? { localOnly: true } : {}),
       ...(input.noRehome === true ? { noRehome: true } : {}),
       ...(componentCustody === undefined ? {} : { componentCustody }),
       ...(input.excludedSubmodules === undefined
