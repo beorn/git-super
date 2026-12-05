@@ -1174,8 +1174,9 @@ async function cleanSnapshot(
             DEFAULT_REMOVAL_STATUS_TIMEOUT_MS,
           )
         ).onRemote
-      )
+      ) {
         continue
+      }
       own(parent, line)
     }
   }
