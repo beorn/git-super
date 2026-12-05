@@ -13,6 +13,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -23,6 +24,8 @@ import {
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { createLocalGitProcess } from "../src/process.ts"
+import { defaultGitRun } from "../src/retention-contents.ts"
+import ts from "typescript"
 import { shellQuote } from "../src/shell-command.ts"
 import * as processPort from "git-super/process"
 import type { SupervisedProcess } from "git-super/process"
@@ -35,6 +38,172 @@ afterEach(() => {
 })
 
 describe("GitProcess", () => {
+  // Accepted requirement: an explicit authentication policy judges the actual Git target at each transport,
+  // including a component selected by -C. Existing environment tests cannot detect a later local config change.
+  test.each(["component", "bare"] as const)(
+    "authentication boundary refuses changed %s config before every transport",
+    async (selection) => {
+      const root = mkdtempSync(join(canonicalTmpdir(), "git-super-auth-boundary-"))
+      roots.push(root)
+      const remote = join(root, "remote")
+      const expectedHead = createRepository(remote, "remote.txt", "local remote\n")
+      const product = join(root, "product")
+      createRepository(product, "product.txt", "superproject\n")
+      git(product, "-c", "protocol.file.allow=always", "submodule", "add", "-q", remote, "vendor/component")
+      const component = join(product, "vendor", "component")
+      const bare = join(root, "bare.git")
+      git(root, "clone", "--bare", "-q", remote, bare)
+      const targetArgs = selection === "component" ? ["-C", "vendor/component"] : ["--git-dir", bare]
+      const configArgs = selection === "component" ? ["-C", component] : ["--git-dir", bare]
+      const transport = join(root, "transport")
+      const executable = join(root, "git")
+      writeFileSync(
+        executable,
+        `#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = ls-remote ]; then printf 'transport\\n' >> ${shellQuote(transport)}; fi\ndone\nexec ${shellQuote(processPort.nativeGitExecutable())} "$@"\n`,
+        { mode: 0o755 },
+      )
+      const ordinaryEnvironment: NodeJS.ProcessEnv = {
+        ...process.env,
+        PATH: `${root}${delimiter}${process.env.PATH ?? ""}`,
+      }
+      delete ordinaryEnvironment.GIT_SUPER_AUTH_POLICY
+      const env = {
+        ...ordinaryEnvironment,
+        GIT_SUPER_AUTH_POLICY: JSON.stringify({ version: 1, helper: "!exit 99", mode: "refuse" }),
+      }
+      const runner = createLocalGitProcess(env)
+      const args = [...targetArgs, "ls-remote", remote, "HEAD"]
+      const first = await runner.run({ repo: product, args })
+      expect(first.code, first.stderr).toBe(0)
+      expect(first.stdout).toContain(expectedHead)
+      expect(readFileSync(transport, "utf8")).toBe("transport\n")
+      git(
+        root,
+        ...configArgs,
+        "config",
+        "http.https://github.com/.extraHeader",
+        "Authorization: fixture-secret-do-not-print",
+      )
+      // Without the explicit policy the library preserves ordinary Git behavior, even with this local setting.
+      const ordinary = await createLocalGitProcess(ordinaryEnvironment).run({ repo: product, args })
+      expect(ordinary.code, ordinary.stderr).toBe(0)
+      expect(ordinary.stdout).toContain(expectedHead)
+      for (const mode of ["capture", "stream", "sync", "cli"] as const) {
+        rmSync(transport, { force: true })
+        const invoke = async (): Promise<{ code: number; stdout: string; stderr: string }> => {
+          try {
+            if (mode === "capture") return await runner.run({ repo: product, args })
+            if (mode === "stream") {
+              const stream = runner.stream?.({ repo: product, args, maxLines: 4, timeoutMs: 5_000 })
+              if (stream === undefined) throw new Error("selected Git process has no stream")
+              let stdout = ""
+              for await (const line of stream.lines) stdout += `${line}\n`
+              const outcome = await stream.outcome
+              return { code: outcome.code ?? 1, stdout, stderr: outcome.stderr }
+            }
+            if (mode === "sync") return defaultGitRun(["-C", product, ...args], { env, executable })
+            const child = Bun.spawnSync(
+              [process.execPath, join(import.meta.dirname, "../bin/git-super"), "-C", product, ...args],
+              {
+                cwd: root,
+                env,
+                stdout: "pipe",
+                stderr: "pipe",
+                timeout: 10_000,
+              },
+            )
+            return { code: child.exitCode, stdout: child.stdout.toString(), stderr: child.stderr.toString() }
+          } catch (error) {
+            // Both synchronous refusal and a returned failure are valid process-port contracts.
+            return { code: 2, stdout: "", stderr: error instanceof Error ? error.message : String(error) }
+          }
+        }
+        const refused = await invoke()
+        expect(refused.code, `${mode}: ${refused.stderr}`).not.toBe(0)
+        expect(refused.stderr, mode).toMatch(/extraheader/iu)
+        expect(`${refused.stdout}${refused.stderr}`, mode).not.toContain("fixture-secret-do-not-print")
+        expect(existsSync(transport), `${mode} started ls-remote before authentication admission`).toBe(false)
+      }
+    },
+  )
+
+  // The native boundary must cover future callsites too. Runtime cases exercise existing owners but cannot
+  // detect a newly introduced raw spawn that bypasses authentication on a different command path.
+  test("authentication boundary owns production Git child processes", () => {
+    const sourceRoot = join(import.meta.dirname, "../src")
+    const violations: string[] = []
+    const native = "native-git.ts"
+    expect(existsSync(join(sourceRoot, native))).toBe(true)
+    for (const file of readdirSync(sourceRoot, { recursive: true, encoding: "utf8" }).filter((name) =>
+      /\.tsx?$/u.test(name),
+    )) {
+      if (file === native) continue
+      const source = ts.createSourceFile(
+        file,
+        readFileSync(join(sourceRoot, file), "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+      )
+      const imports = new Map<string, string>()
+      for (const statement of source.statements) {
+        if (
+          !ts.isImportDeclaration(statement) ||
+          !ts.isStringLiteral(statement.moduleSpecifier) ||
+          !["node:child_process", "child_process"].includes(statement.moduleSpecifier.text)
+        )
+          continue
+        const bindings = statement.importClause?.namedBindings
+        if (statement.importClause?.name !== undefined || bindings === undefined || !ts.isNamedImports(bindings)) {
+          violations.push(`${file}: unclassified child_process import`)
+          continue
+        }
+        for (const specifier of bindings.elements)
+          imports.set(specifier.name.text, specifier.propertyName?.text ?? specifier.name.text)
+      }
+      const calls: ts.CallExpression[] = []
+      const visit = (node: ts.Node): void => {
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && imports.has(node.expression.text))
+          calls.push(node)
+        ts.forEachChild(node, visit)
+      }
+      visit(source)
+      for (const call of calls) {
+        const operation = imports.get((call.expression as ts.Identifier).text)
+        if (
+          ["submodules.ts", "worktree.ts"].includes(file) &&
+          operation === "spawnSync" &&
+          call.arguments[0]?.getText(source) === "process.execPath"
+        )
+          continue
+        if (file === "git-authentication.ts" && operation === "spawnSync") {
+          let owner: ts.Node | undefined = call.parent
+          while (owner !== undefined && !ts.isArrowFunction(owner)) owner = owner.parent
+          if (owner !== undefined && ts.isVariableDeclaration(owner.parent) && ts.isIdentifier(owner.parent.name)) {
+            const helper = owner.parent.name.text
+            const localCalls: ts.CallExpression[] = []
+            const localVisit = (node: ts.Node): void => {
+              if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === helper)
+                localCalls.push(node)
+              ts.forEachChild(node, localVisit)
+            }
+            localVisit(source)
+            if (
+              localCalls.length > 0 &&
+              localCalls.every((probe) => {
+                const argv = probe.arguments[0]
+                const verb = argv !== undefined && ts.isArrayLiteralExpression(argv) ? argv.elements[0] : undefined
+                return verb !== undefined && ts.isStringLiteral(verb) && ["config", "rev-parse"].includes(verb.text)
+              })
+            )
+              continue
+          }
+        }
+        violations.push(`${file}:${source.getLineAndCharacterOfPosition(call.getStart()).line + 1}: ${operation}`)
+      }
+    }
+    expect(violations).toEqual([])
+  })
+
   // @failure: interactive clone inherits a different repository or loses the caller's Git auth/config environment.
   // @level l1; @consumer Git URL clone; buffered runner coverage cannot exercise native delegation and output sinks.
   test("native delegation accepts a repository-clean environment and routes both streams to diagnostics", async () => {
