@@ -218,6 +218,22 @@ async function planAdminRecovery(git: Git, repo: string, common: string, path: s
 }
 
 export type ComponentCustodyPolicy = Readonly<{ primaryRoot: string; targetBranch: string }>
+
+/**
+ * #40856: a local-only removal promises no network access, and the component-custody proof reads each component
+ * remote advertisement to compute freshness. Those cannot both be true, so the pair is refused by name before any
+ * Git runs. A dry run never reaches the custody proof, so it keeps its preview.
+ */
+export function assertLocalOnlyExcludesComponentCustody(
+  localOnly: boolean | undefined,
+  componentCustody: ComponentCustodyPolicy | undefined,
+): void {
+  if (localOnly !== true || componentCustody === undefined) return
+  throw new Error(
+    "worktree removal refused: local-only and component custody cannot be combined - custody freshness reads each component remote advertisement, which local-only promises never to contact; run the custody proof without a local-only route, or drop componentCustody. Nothing was read or changed.",
+  )
+}
+
 export type ComponentCustodyRefusal = Readonly<{
   status: "blocked" | "unknown"
   component: string
@@ -1989,6 +2005,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       | Readonly<{ remainder: readonly string[]; compaction?: CompactionResult }>
       | Readonly<{ custodyRefusal: ComponentCustodyRefusal }>
     > {
+      assertLocalOnlyExcludesComponentCustody(removeOptions.localOnly, removeOptions.componentCustody)
       const execution = { signal: options.signal, remainingMs: options.remainingMs }
       checkRemovalExecution(execution)
       await assertRemovalRoot(path)

@@ -47,6 +47,7 @@ import {
 import { rankRetainedEntries, type RetainedRanking } from "./retention-bytes.ts"
 import { existsSync, realpathSync } from "node:fs"
 import { superWorktreeRemove, type SuperWorktreeRemoveOptions } from "./worktree-remove.ts"
+import { assertLocalOnlyExcludesComponentCustody } from "./worktree.ts"
 
 export type CommandContext = Readonly<
   { repo: string; report?: (message: string) => void } & Pick<RetentionVerifyOptions, "gitRun" | "gitStream">
@@ -760,6 +761,7 @@ const worktreeRemove = commandNode<CommandContext, WorktreeRemoveParams, GitSupe
       }
       componentCustody = { primaryRoot: custody.primaryRoot, targetBranch: custody.targetBranch }
     }
+    assertLocalOnlyExcludesComponentCustody(input.localOnly === true, componentCustody)
     return {
       path: input.path,
       retain: input.retain,

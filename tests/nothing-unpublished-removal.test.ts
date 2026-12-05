@@ -149,7 +149,10 @@ function recordingGitEnv(root: string): Readonly<{ env: NodeJS.ProcessEnv; calls
   })
   return {
     env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
-    calls: () => readFileSync(log, "utf8").split("\n").filter((line) => line !== ""),
+    calls: () =>
+      readFileSync(log, "utf8")
+        .split("\n")
+        .filter((line) => line !== ""),
   }
 }
 
@@ -193,6 +196,30 @@ describe("worktree remove --retain makes no network access when the route is loc
         retention: { root: join(root, "retained"), report: () => undefined },
       })
       expect(transportCalls(calls())).toEqual([])
+      expect(existsSync(linked)).toBe(true)
+      expect(git(repo, "worktree", "list", "--porcelain")).toContain(linked)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  // @dev/21 review #40856: explicit local-only must not ride along with the remote component-custody proof.
+  it("refuses local-only with component custody before any Git and keeps the worktree", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-40856-local-only-custody-"))
+    try {
+      const { repo } = repoWithRemote(root)
+      const linked = join(root, "env")
+      git(repo, "worktree", "add", "-q", "-b", "dev", linked, "main")
+      const { env, calls } = recordingGitEnv(root)
+      const store = createLocalGitWorktreeStore({ repo, env })
+      await expect(
+        store.remove(linked, {
+          localOnly: true,
+          componentCustody: { primaryRoot: repo, targetBranch: "main" },
+          retention: { root: join(root, "retained"), report: () => undefined },
+        }),
+      ).rejects.toThrow(/local-only and component custody cannot be combined/)
+      expect(calls()).toEqual([])
       expect(existsSync(linked)).toBe(true)
       expect(git(repo, "worktree", "list", "--porcelain")).toContain(linked)
     } finally {
