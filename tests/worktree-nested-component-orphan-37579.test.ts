@@ -52,17 +52,12 @@ describe("#37579 nested component worktree outside the removed parent", () => {
       })
   })
 
-  it.each([
-    { source: "cwd", insideRoot: false },
-    { source: "open file", insideRoot: false },
-    { source: "mapped file", insideRoot: false },
-    { source: "cwd", insideRoot: true },
-  ] as const)(
-    "preserves both checkouts when a process holds $source (inside root: $insideRoot)",
-    async ({ source, insideRoot }) => {
+  it.each(["cwd", "open file", "mapped file"] as const)(
+    "preserves both checkouts when an outside checkout has a process holding %s",
+    async (source) => {
       const root = await mkdtemp(join(canonicalTmpdir(), "git-super-40869-live-"))
       try {
-        const { fixture, target, external } = nestedFixture(root, insideRoot)
+        const { fixture, target, external } = nestedFixture(root)
         // The external checkout is clean in both cases: an open descriptor is not a Git change.
         const file = JSON.stringify(join(external, ".git"))
         const openFile =
@@ -151,12 +146,30 @@ describe("#37579 nested component worktree outside the removed parent", () => {
             },
           },
         }),
-      ).rejects.toThrow("census incomplete 12345")
+      ).rejects.toThrow(`${external}: census incomplete: 1 PID unreadable (12345); checkout kept`)
       expect(inspectPathHolderCensus).toHaveBeenCalledWith(external, expect.objectContaining({ scope: "all-visible" }))
-      expect(proof?.nestedCheckouts).toMatchObject([{ path: external, disposition: "refused", holders: [] }])
+      expect(proof?.nestedCheckouts).toMatchObject([
+        { path: external, disposition: "refused", holders: [], refusal: "census incomplete: 1 PID unreadable (12345)" },
+      ])
       expect(existsSync(join(target, ".git"))).toBe(true)
       expect(existsSync(join(external, ".git"))).toBe(true)
       expect(existsSync(join(root, "retained"))).toBe(false)
+    } finally {
+      // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root.
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("retires a root with only an inside checkout without running a holder census", async () => {
+    const root = await mkdtemp(join(canonicalTmpdir(), "git-super-40869-inside-only-"))
+    try {
+      const { fixture, target, external } = nestedFixture(root, true)
+      vi.mocked(inspectPathHolderCensus).mockRejectedValue(new Error("host-wide census unavailable"))
+      const store = createGitWorktreeStore({ repo: fixture.product, gitProcess: createLocalGitProcess() })
+      await store.remove(target)
+      expect(inspectPathHolderCensus).not.toHaveBeenCalled()
+      expect(existsSync(target)).toBe(false)
+      expect(existsSync(external)).toBe(false)
     } finally {
       // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root.
       await rm(root, { recursive: true, force: true })
@@ -247,14 +260,11 @@ describe("#37579 nested component worktree outside the removed parent", () => {
     }
   })
 
-  it("preserves a checkout registered after the holder census", async () => {
+  it("preserves an outside checkout registered after the holder census", async () => {
     const root = await mkdtemp(join(canonicalTmpdir(), "git-super-40869-new-checkout-"))
     try {
       const { fixture, target } = nestedFixture(root)
-      const newCheckout = join(target, "late-child")
-      const excludes = join(root, "fixture-excludes")
-      writeFileSync(excludes, "/late-child/\n")
-      git(target, "config", "core.excludesFile", excludes)
+      const newCheckout = join(root, "late-child")
       const store = createGitWorktreeStore({ repo: fixture.product, gitProcess: createLocalGitProcess() })
       await expect(
         store.remove(target, {
@@ -262,7 +272,7 @@ describe("#37579 nested component worktree outside the removed parent", () => {
             git(join(target, "packages/alpha"), "worktree", "add", "--detach", newCheckout, "HEAD")
           },
         }),
-      ).rejects.toThrow(`${newCheckout}: nested checkout identity changed after holder census`)
+      ).rejects.toThrow(`${newCheckout}: outside nested checkout registered after holder census`)
       expect(existsSync(join(target, ".git"))).toBe(true)
       expect(existsSync(join(newCheckout, ".git"))).toBe(true)
     } finally {

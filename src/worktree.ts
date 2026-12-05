@@ -91,55 +91,55 @@ type NestedCheckout = NonNullable<WorktreeRemovalProof["nestedCheckouts"]>[numbe
 type NestedCheckoutIdentity = Pick<NestedCheckout, "path" | "component" | "sha" | "insideRoot">
 
 async function inspectNestedCheckoutHolders(
-  root: string,
   candidates: readonly NestedCheckoutIdentity[],
   execution: RemovalExecution,
 ) {
   const observations: NestedCheckout[] = []
   const refusals: string[] = []
   const scopeExclusions = ["other hosts and containers", "processes entering after the census"]
-  // The root census covers every inside checkout. Outside checkouts own their own census.
-  const targets = new Map<string, NestedCheckoutIdentity[]>()
   for (const candidate of candidates) {
-    const target = candidate.insideRoot ? root : candidate.path
-    const group = targets.get(target) ?? []
-    group.push(candidate)
-    targets.set(target, group)
-  }
-  for (const [target, group] of targets) {
     checkRemovalExecution(execution)
     const censusAt = new Date().toISOString()
-    const census = await inspectPathHolderCensus(target, {
+    let refusal: string | undefined
+    const census = await inspectPathHolderCensus(candidate.path, {
       scope: "all-visible",
       ...(execution.signal === undefined ? {} : { signal: execution.signal }),
       ...(execution.remainingMs === undefined ? {} : { deadlineMs: Math.min(2_000, execution.remainingMs()) }),
     }).catch((error: unknown) => {
-      refusals.push(`${target}: census incomplete (${error instanceof Error ? error.message : String(error)})`)
+      refusal = `census incomplete (${error instanceof Error ? error.message : String(error)})`
       return undefined
     })
     checkRemovalExecution(execution)
     if (census !== undefined && !census.coverage.complete) {
       const pids = census.coverage.platform === "linux" ? census.coverage.unreadable?.map(({ pid }) => pid) : undefined
-      refusals.push(`${target}: census incomplete${pids?.length ? ` ${pids.join(", ")}` : ""}`)
+      refusal = pids?.length
+        ? `census incomplete: ${pids.length} ${pids.length === 1 ? "PID" : "PIDs"} unreadable (${pids.join(", ")})`
+        : "census incomplete"
     }
-    for (const candidate of group) {
-      const holders: NestedCheckout["holders"][number][] = []
-      for (const holder of census?.holders ?? []) {
-        if (holder.target !== candidate.path && !isStrictlyInside(holder.target, candidate.path)) continue
-        const kind =
-          holder.source === "cwd"
-            ? "cwd"
-            : holder.source === "fd/maps"
-              ? "map"
-              : holder.source.startsWith("fd/")
-                ? "fd"
-                : undefined
-        if (kind === undefined || holders.some((row) => row.pid === holder.pid && row.kind === kind)) continue
-        holders.push({ pid: holder.pid, kind })
-        refusals.push(`${candidate.path}: pid ${holder.pid} holds ${kind}`)
-      }
-      observations.push({ ...candidate, disposition: "refused", holders, censusAt, scopeExclusions })
+    if (refusal !== undefined) refusals.push(`${candidate.path}: ${refusal}; checkout kept`)
+    const holders: NestedCheckout["holders"][number][] = []
+    for (const holder of census?.holders ?? []) {
+      if (holder.target !== candidate.path && !isStrictlyInside(holder.target, candidate.path)) continue
+      const kind =
+        holder.source === "cwd"
+          ? "cwd"
+          : holder.source === "fd/maps"
+            ? "map"
+            : holder.source.startsWith("fd/")
+              ? "fd"
+              : undefined
+      if (kind === undefined || holders.some((row) => row.pid === holder.pid && row.kind === kind)) continue
+      holders.push({ pid: holder.pid, kind })
+      refusals.push(`${candidate.path}: pid ${holder.pid} holds ${kind}; checkout kept`)
     }
+    observations.push({
+      ...candidate,
+      disposition: "refused",
+      holders,
+      censusAt,
+      scopeExclusions,
+      ...(refusal === undefined ? {} : { refusal }),
+    })
   }
   return { observations, refusals }
 }
@@ -1621,6 +1621,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
    */
   const nestedComponentCheckouts = async (path: string, gitDir: string) => {
     const modules = join(gitDir, "modules")
+    const root = realpathSync(path)
     const roots: string[] = []
     const walk = (directory: string, depth: number) => {
       if (depth > 8 || !existsSync(directory)) return
@@ -1643,22 +1644,11 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         if (gitfile === "" || !isAbsolute(gitfile)) continue
         if (!existsSync(gitfile)) continue
         const checkout = realpathSync(dirname(gitfile))
-        const insideRoot = isStrictlyInside(checkout, path)
+        if (checkout === root || isStrictlyInside(checkout, root)) continue
         const component = relative(modules, store).split(`${sep}modules${sep}`).join(sep)
         // The checkout's HEAD lives in <store>/worktrees/<entry>/HEAD, never in the store's own HEAD: reading
         // the store would compare the main worktree's commit and let a detached, unreachable tip through.
         const head = await git.text(checkout, ["rev-parse", "HEAD"]).catch(() => "")
-        if (insideRoot) {
-          checkouts.push({
-            path: checkout,
-            store,
-            component,
-            sha: head,
-            insideRoot,
-            ...(head === "" ? { reason: "HEAD unreadable" } : {}),
-          })
-          continue
-        }
         const status = await git
           .text(checkout, ["status", "--porcelain", "--untracked-files=all"])
           .catch((cause: unknown) => `ERR ${String(cause)}`)
@@ -1699,7 +1689,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           store,
           component,
           sha: head,
-          insideRoot,
+          insideRoot: false,
           ...(reason === undefined ? {} : { reason }),
         })
       }
@@ -2149,33 +2139,23 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         }
         // #37579: decide every nested component checkout before anything is destroyed.
         const nestedStarted = Date.now()
-        const registeredNested = await nestedComponentCheckouts(path, gitDir)
-        const linkedInside = await captureLinkedChildren(path, gitDir, removeOptions.excludedSubmodules ?? [])
-        const candidates = new Map<string, NestedCheckoutIdentity>(
-          registeredNested.map(({ path, component, sha, insideRoot }) => [path, { path, component, sha, insideRoot }]),
-        )
-        for (const child of linkedInside) {
-          if (child.tip === undefined) throw new Error(`nested checkout ${child.path}: HEAD unreadable`)
-          candidates.set(child.path, {
-            path: child.path,
-            component: relative(path, child.path),
-            sha: child.tip,
-            insideRoot: true,
-          })
-        }
-        const nested = registeredNested.filter((entry) => !entry.insideRoot)
-        for (const entry of registeredNested) {
+        // The caller's root liveness check already covers checkouts inside that directory.
+        const nested = await nestedComponentCheckouts(path, gitDir)
+        for (const entry of nested) {
           options.report?.(
             `${entry.path}: ${entry.reason === undefined ? "will remove (clean, contained)" : `blocks (${entry.reason})`}\n`,
           )
         }
-        const blocking = registeredNested.flatMap((entry) =>
+        const blocking = nested.flatMap((entry) =>
           entry.reason === undefined ? [] : [`${entry.path} (${entry.reason})`],
         )
         const { observations, refusals } =
           removeOptions.dryRun === true
             ? { observations: [], refusals: [] }
-            : await inspectNestedCheckoutHolders(path, [...candidates.values()], execution)
+            : await inspectNestedCheckoutHolders(
+                nested.map(({ path, component, sha, insideRoot }) => ({ path, component, sha, insideRoot })),
+                execution,
+              )
         nestedObservations = observations
         if (removeOptions.retention !== undefined && observations.length > 0) {
           nestedProofBase = {
@@ -2761,21 +2741,11 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           children = await captureLinkedChildren(resolvedPath, gitDir, removeOptions.excludedSubmodules ?? [])
           // Retention verification releases the root writer. A checkout added or moved while it was released
           // has no admission evidence from the earlier census, so keep the root and its administration intact.
-          const knownNested = new Map(nestedObservations.map((entry) => [entry.path, entry]))
-          const lateNested = [
-            ...children.map((child) => ({ path: child.path, sha: child.tip, insideRoot: true })),
-            ...(await nestedComponentCheckouts(resolvedPath, gitDir)),
-          ]
-          for (const entry of lateNested) {
-            const observed = knownNested.get(entry.path)
-            if (
-              !entry.insideRoot ||
-              observed === undefined ||
-              observed.sha !== entry.sha ||
-              observed.disposition === "deleted"
-            ) {
-              throw new Error(`${entry.path}: nested checkout identity changed after holder census; root worktree kept`)
-            }
+          const [lateOutside] = await nestedComponentCheckouts(resolvedPath, gitDir)
+          if (lateOutside !== undefined) {
+            throw new Error(
+              `${lateOutside.path}: outside nested checkout registered after holder census; root worktree kept`,
+            )
           }
           await admitCaller()
 
@@ -2991,11 +2961,6 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             options.report?.(`${path}: removed-with-remainder; staged work remains at ${stagingPath}`)
           }
         }
-      }
-      if (nativeRemovalVerified && !stagingRemainder) {
-        nestedObservations = nestedObservations.map((entry) =>
-          entry.insideRoot ? { ...entry, disposition: "deleted" } : entry,
-        )
       }
       await reportNestedProof()
       if (custodyRefusal !== undefined) return { custodyRefusal }

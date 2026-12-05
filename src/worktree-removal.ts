@@ -189,6 +189,7 @@ export type WorktreeRemovalProof = Readonly<{
     holders: readonly Readonly<{ pid: number; kind: "cwd" | "fd" | "map" }>[]
     censusAt: string
     scopeExclusions: readonly string[]
+    refusal?: string
   }>[]
   componentCustody?: ComponentCustodyProof
   /**
