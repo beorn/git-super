@@ -220,17 +220,51 @@ describe("git super worktree add", () => {
       const stdout = outputSink()
       const stderr = outputSink()
 
-      expect(await runCli(["--repo", source, "--json", "worktree", "add", path, pin], stdout, stderr)).toBe(2)
+      expect(await runCli(["--repo", source, "--json", "worktree", "add", path, "HEAD"], stdout, stderr)).toBe(2)
       expect(JSON.parse(stdout.output).detail).toMatchObject({
         code: "private-component-worktree-outside-author-root",
         message: expect.stringContaining(author),
-        remedy: expect.stringContaining("git super --repo <canonical-component-checkout> worktree add"),
+        remedy: expect.stringMatching(
+          new RegExp(`git super --repo <canonical-component-checkout> worktree add .+ '${pin}'$`),
+        ),
       })
-      expect(stdout.output).toContain(pin)
       expect(existsSync(path)).toBe(false)
       expect(git(component, ["worktree", "list", "--porcelain"])).toBe(registrations)
     },
   )
+
+  it("uses the checked inside destination if an alias changes while registration waits (#40874)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "git-super-private-component-alias-"))
+    roots.push(root)
+    const { product, pin, product_head } = createSuperproject(root)
+    const author = join(root, "author")
+    git(product, ["worktree", "add", "-q", "--detach", author, product_head])
+    git(author, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
+    const component = join(author, "vendor/dep")
+    const alias = join(author, "alias")
+    const inside = join(author, "inside")
+    mkdirSync(inside)
+    symlinkSync(inside, alias)
+    const common = git(component, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    const held = await acquireExclusive(join(common, "yrd-worktree-mutations"), { timeoutMs: 0 }, "alias fixture")
+    const stdout = outputSink()
+    const stderr = outputSink()
+    const requestedPath = join(alias, "scratch")
+    const invocation = runCli(["--repo", component, "--json", "worktree", "add", requestedPath, pin], stdout, stderr)
+    try {
+      for (let poll = 0; poll < 250 && stderr.output === ""; poll += 1) await Bun.sleep(20)
+      expect(stderr.output).toContain("waiting for writer lock")
+      unlinkSync(alias)
+      symlinkSync(root, alias)
+    } finally {
+      held.release()
+      await invocation
+    }
+    expect(await invocation).toBe(0)
+    expect(JSON.parse(stdout.output).path).toBe(requestedPath)
+    expect(git(join(inside, "scratch"), ["rev-parse", "HEAD"])).toBe(pin)
+    expect(existsSync(join(root, "scratch"))).toBe(false)
+  })
 
   it("admits inside and canonical component adds and keeps canonical scratch after author retirement (#40874)", async () => {
     const root = mkdtempSync(join(tmpdir(), "git-super-canonical-component-add-"))

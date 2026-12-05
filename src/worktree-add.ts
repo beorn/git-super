@@ -257,7 +257,8 @@ async function privateComponentAuthor(git: GitWorktreeStore["git"], repo: string
  */
 export async function superWorktreeAdd(options: SuperWorktreeAddOptions): Promise<SuperWorktreeAddResult> {
   const repo = resolve(options.repo)
-  const path = resolve(options.path)
+  const requestedPath = resolve(options.path)
+  let path = requestedPath
   const reference = options.reference === undefined ? repo : resolve(options.reference)
   const env = options.env
   const store = createLocalGitWorktreeStore({
@@ -273,7 +274,7 @@ export async function superWorktreeAdd(options: SuperWorktreeAddOptions): Promis
     gitmodules?: boolean,
   ): SuperWorktreeAddResult => ({
     ...gitSuperResult([{ repository: repo, state, detail: failure, refs: [] }], failure),
-    path,
+    path: requestedPath,
     requested: options.commit,
     ...(commit === undefined ? {} : { commit }),
     ...(gitmodules === undefined ? {} : { gitmodules }),
@@ -356,17 +357,21 @@ export async function superWorktreeAdd(options: SuperWorktreeAddOptions): Promis
 
   try {
     const author = await privateComponentAuthor(store.git, repo)
-    const target = author === undefined ? path : canonicalProspectivePath(path)
-    if (author !== undefined && target !== author && !isStrictlyInside(target, author)) {
-      return failed(
-        "failed",
-        detail(
-          "private-component-worktree-outside-author-root",
-          "add",
-          `Worktree ${path} is outside ${author}, which owns the selected private component store.`,
-          `Use git super --repo <canonical-component-checkout> worktree add ${shellQuote(path)} ${shellQuote(options.commit)}`,
-        ),
-      )
+    if (author !== undefined) {
+      path = canonicalProspectivePath(requestedPath)
+      if (path !== author && !isStrictlyInside(path, author)) {
+        const commit = await store.git.commit(repo, frozenCommit)
+        return failed(
+          "failed",
+          detail(
+            "private-component-worktree-outside-author-root",
+            "add",
+            `Worktree ${requestedPath} is outside ${author}, which owns the selected private component store.`,
+            `Use git super --repo <canonical-component-checkout> worktree add ${shellQuote(requestedPath)} ${shellQuote(commit)}`,
+          ),
+          commit,
+        )
+      }
     }
     await store.add({
       kind: "detached",
@@ -421,7 +426,7 @@ export async function superWorktreeAdd(options: SuperWorktreeAddOptions): Promis
           [{ repository: repo, state: "updated", refs: [] }],
           detail("worktree-added", "report", report),
         ),
-        path,
+        path: requestedPath,
         requested: options.commit,
         commit,
         gitmodules,
@@ -463,7 +468,7 @@ export async function superWorktreeAdd(options: SuperWorktreeAddOptions): Promis
         : `; ${String(excluded.length)} excluded, left empty and uninitialized (${excluded.map((entry) => entry.path).join(", ")})`)
     return {
       ...gitSuperResult([{ repository: repo, state: "updated", refs: [] }], detail("worktree-added", "report", report)),
-      path,
+      path: requestedPath,
       requested: options.commit,
       commit,
       gitmodules,
