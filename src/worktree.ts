@@ -17,7 +17,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { spawnSync } from "node:child_process"
 import { setTimeout as delay } from "node:timers/promises"
 import { appendFile, link, lstat, readFile, rm, rmdir, writeFile } from "node:fs/promises"
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { tmpdir } from "node:os"
 import { acquireExclusive, DEFAULT_MUTATION_LOCK_WAIT_MS, type WriterLock } from "./exclusive.ts"
@@ -3176,7 +3176,17 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           if ((await git.text(plan.path, ["rev-parse", "--show-toplevel"])) !== plan.path) {
             throw new Error(`restored worktree '${plan.path}' resolves to a different checkout`)
           }
-          const status = await git.text(plan.path, ["--no-optional-locks", "status", "--porcelain"])
+          let status: string
+          try {
+            status = await git.text(plan.path, ["--no-optional-locks", "status", "--porcelain"])
+          } catch (cause) {
+            const restored = plan.writes.map((file) => basename(file.path)).join(", ")
+            const detail = cause instanceof Error ? cause.message : String(cause)
+            throw new Error(
+              `worktree administration verified at ${plan.head} in '${plan.path}'${restored ? `; restored ${restored}` : ""}; git status failed: ${detail}`,
+              { cause },
+            )
+          }
           adminRecovery.report({ ...plan, state, applied: plan.writes.length > 0, status })
         }
         if (apply) await runWithMutationLock(join(common, "yrd-worktree-mutations"), operation, recover)

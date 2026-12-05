@@ -817,6 +817,21 @@ describe("createGitWorktreeStore", () => {
       expect(await readFile(headFile, "utf8")).toBe(symbolicHead)
       await store.recoverDestroyed(checkout, "retry completed repair", undefined, { ...repair, apply: true })
       expect(reports[3]).toMatchObject({ state: "complete", writes: [], applied: false })
+
+      git(checkout, ["update-index", "--add", "--cacheinfo", `160000,${head},child`])
+      const child = join(checkout, "child")
+      await mkdir(child)
+      const childGitfile = `gitdir: ${join(root, "missing-child-store")}\n`
+      await writeFile(join(child, ".git"), childGitfile)
+      await rm(commonFile)
+
+      await expect(
+        store.recoverDestroyed(checkout, "repair with missing child store", undefined, { ...repair, apply: true }),
+      ).rejects.toThrow(/worktree administration verified.*restored commondir.*git status failed.*child\/\.git/u)
+      expect(await readFile(commonFile, "utf8")).toBe(`${common}\n`)
+      expect(await readFile(join(child, ".git"), "utf8")).toBe(childGitfile)
+      expect(git(checkout, ["rev-parse", "HEAD"]).trim()).toBe(head)
+      expect(reports).toHaveLength(4)
     } finally {
       // raw-delete-allow: root is this test's fresh mkdtemp fixture.
       await rm(root, { recursive: true, force: true })
