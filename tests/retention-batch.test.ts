@@ -33,6 +33,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { runCli } from "git-super/cli"
 import { selectedCustodyAdapters } from "git-super/worktree"
 import { createLocalGitProcess } from "../src/process.ts"
+import type { RetentionChunkResult } from "../src/retention-chunks.ts"
 import {
   fragmentUseText,
   retireRetainedBatch,
@@ -1184,12 +1185,14 @@ describe("retention retirement batch (#33010)", async () => {
     }
 
     const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    const report = vi.fn<(message: string) => void>()
     let result: Awaited<ReturnType<typeof retireRetainedBatch>>
     try {
-      result = await retireRetainedBatch(options())
-      // The loud report stays part of the contract: one line naming the count and both lists.
-      expect(warning).toHaveBeenCalledWith(expect.stringContaining("2 object director(ies) have no proved Git owner"))
-      expect(warning).toHaveBeenCalledWith(expect.stringContaining("identity-unknown-entries.txt"))
+      result = await retireRetainedBatch(options({ report }))
+      // In-process callers own their diagnostic sink; this warning cannot escape to ambient stderr.
+      expect(report).toHaveBeenCalledWith(expect.stringContaining("2 object director(ies) have no proved Git owner"))
+      expect(report).toHaveBeenCalledWith(expect.stringContaining("identity-unknown-entries.txt"))
+      expect(warning).not.toHaveBeenCalled()
     } finally {
       warning.mockRestore()
     }
@@ -1781,7 +1784,6 @@ describe("retention retirement batch (#33010)", async () => {
     writeFileSync(join(third, "manifest.json"), "{ not json")
     const entries = names.slice(0, 2).map((name) => join(root, name))
     const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined)
-    let output = ""
     try {
       // Library at an eligible clock: the stop alone decides, every other gate passes.
       const direct = await retireRetainedBatch({ ...options({ apply }), entries })
@@ -1794,40 +1796,56 @@ describe("retention retirement batch (#33010)", async () => {
       expect(direct.windows).toEqual([])
       expect(readdirSync(root)).toHaveLength(3)
       expect(warning).toHaveBeenCalledWith(expect.stringContaining("stops before any deletion"))
-      // CLI at the real clock: the same stop reaches the caller as exit 2 with the full report.
-      const code = await runCli(
-        [
-          "--repo",
-          dirname(common),
-          "--json",
-          "worktree",
-          "retention",
-          "retire-batch",
-          "--root",
-          root,
-          "--common",
-          common,
-          "--namespace",
-          fixtureRoot,
-          "--artifact-dir",
-          join(fixtureRoot, "artifacts"),
-          ...(apply ? ["--apply"] : []),
-          ...entries,
-        ],
-        {
-          write: (value) => {
-            output += value
+      warning.mockClear()
+      // The existing standalone and chunked CLI must deliver the same warning to its supplied stderr.
+      // Direct library coverage cannot catch a dropped CommandContext.report at either command node.
+      for (const chunked of [false, true]) {
+        let output = ""
+        let errors = ""
+        const code = await runCli(
+          [
+            "--repo",
+            dirname(common),
+            "--json",
+            "worktree",
+            "retention",
+            "retire-batch",
+            "--root",
+            root,
+            "--common",
+            common,
+            "--namespace",
+            fixtureRoot,
+            "--artifact-dir",
+            join(fixtureRoot, "artifacts"),
+            ...(apply ? ["--apply"] : []),
+            ...(chunked ? ["--chunk-size", "2"] : []),
+            ...entries,
+          ],
+          {
+            write: (value) => {
+              output += value
+            },
           },
-        },
-        sink(),
-      )
-      const report = JSON.parse(output) as RetentionBatchResult
-      expect(code, output).toBe(2)
-      expect(report.stopped).toContain("@gate/retention-cold-proof: cold-proof-incomplete")
-      expect(report.owners?.coldProofFailed).toBeGreaterThan(0)
-      expect(report.rows.map((row) => row.entry)).toEqual(entries)
-      expect(report.rows.every((row) => row.outcome !== "retired")).toBe(true)
-      expect(readdirSync(root)).toHaveLength(3)
+          {
+            write: (value) => {
+              errors += value
+            },
+          },
+        )
+        const report = chunked
+          ? (JSON.parse(output) as RetentionChunkResult).chunks[0]
+          : (JSON.parse(output) as RetentionBatchResult)
+        expect(code, output).toBe(2)
+        expect(report?.stopped).toContain("@gate/retention-cold-proof: cold-proof-incomplete")
+        expect(report?.owners?.coldProofFailed).toBeGreaterThan(0)
+        expect(report?.rows.map((row) => row.entry)).toEqual(entries)
+        expect(report?.rows.every((row) => row.outcome !== "retired")).toBe(true)
+        expect(errors).toContain(`cannot prove cold owner ${join(third, "modules", "vendor", "dep")}`)
+        expect(errors).toContain("batch stops before any deletion\n")
+        expect(warning).not.toHaveBeenCalled()
+        expect(readdirSync(root)).toHaveLength(3)
+      }
     } finally {
       warning.mockRestore()
     }

@@ -571,6 +571,7 @@ const retentionBatch = commandNode<CommandContext, RetentionBatchParams, Retenti
   run: (context, input) =>
     retireRetainedBatch({
       ...input,
+      ...(context.report === undefined ? {} : { report: context.report }),
       ...(context.gitRun === undefined ? {} : { gitRun: context.gitRun }),
       ...(context.gitStream === undefined ? {} : { gitStream: context.gitStream }),
     }),
@@ -625,6 +626,7 @@ export const retentionChunks = commandNode<CommandContext, RetentionChunksParams
   run: (context, input) =>
     retireRetainedBatchInChunks({
       ...input,
+      ...(context.report === undefined ? {} : { report: context.report }),
       ...(context.gitRun === undefined ? {} : { gitRun: context.gitRun }),
       ...(context.gitStream === undefined ? {} : { gitStream: context.gitStream }),
     }),

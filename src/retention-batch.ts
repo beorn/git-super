@@ -98,6 +98,8 @@ export type RetentionBatchOptions = Readonly<{
    */
   gitRun?: GitRun
   gitStream?: GitStreamFactory
+  /** Diagnostic lines for an in-process caller; absent, preserve the native console warning stream. */
+  report?: (message: string) => void
   /**
    * 37792 (@cto 1a773179): set false to force every entry's witness walk, for a caller or case that proves the walk
    * itself. Default: gate 5 answers from one timestamped live remote snapshot per component when the copy is redundant.
@@ -579,6 +581,7 @@ export async function retireRetainedBatch(
   proofBudgetAfterScan?: (scanFinishedAt: number) => number,
   reportEstate?: typeof scanEstate,
 ): Promise<RetentionBatchResult> {
+  const report = options.report ?? console.warn
   const apply = options.apply === true
   const borrowerScanRoots = [...new Set([...options.namespaceRoots, ...(options.borrowerNamespaceRoots ?? [])])]
   const monotonic = options.monotonic ?? (() => performance.now())
@@ -1160,7 +1163,7 @@ export async function retireRetainedBatch(
     if (typeof classification === "object") {
       coldProofFailedOwners.push(owner)
       coldProofFailures.push(`${owner}: ${classification.failure}`)
-      console.warn(
+      report(
         `retention: cannot prove cold owner ${owner}: ${classification.failure}; owner evidence is incomplete, so the batch stops before any deletion`,
       )
     }
@@ -1203,7 +1206,7 @@ export async function retireRetainedBatch(
     lines([...identityUnknown].flatMap(([entry, lenders]) => lenders.map((objects) => `${entry}\t${objects}`))),
   )
   if (unproved.length > 0) {
-    console.warn(
+    report(
       `retention: ${String(unproved.length)} object director(ies) have no proved Git owner and cannot be leased; nothing under them is deleted, and ${String(identityUnknown.size)} selected entr(ies) that borrow from them are kept (paths in ${unprovedList}, per-entry skips in ${identityUnknownList})`,
     )
   }
@@ -1316,7 +1319,7 @@ export async function retireRetainedBatch(
     }
     const commonPath = join(common, "yrd-worktree-mutations", "writer.lock")
     const reportReapedLease = (path: string, detail: string): void => {
-      console.warn(`retention: ${detail} (${path})`)
+      report(`retention: ${detail} (${path})`)
     }
     const takeCommonLease = (create: boolean): FlockHandle | null =>
       acquireFlockWithTimeout(commonPath, DEFAULT_MUTATION_LOCK_WAIT_MS, {
