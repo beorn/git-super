@@ -15,14 +15,24 @@
 import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join, relative } from "node:path"
 import { afterEach, describe, expect, test, vi } from "vitest"
-import { describeModuleStores, inspectModuleStores, moduleStoreValue } from "../src/module-store-custody.ts"
+import {
+  describeModuleStores,
+  inspectModuleStores as inspectModuleStoresTraversal,
+  moduleStoreValue as moduleStoreValueTraversal,
+} from "../src/module-store-custody.ts"
+import { driveSync } from "../src/status-traversal.ts"
 import { pinRef } from "../src/objects.ts"
 import { superStatus } from "../src/status.ts"
-import { createLocalGitWorktreeStore } from "../src/worktree.ts"
+import { createGitWorktreeStore, createLocalGitWorktreeStore } from "../src/worktree.ts"
+import { createLocalGitProcess } from "../src/process.ts"
 import { advanceRepository, canonicalTmpdir, createProductFixture, git } from "./fixture.ts"
 
 const roots: string[] = []
 const DATE = "2026-10-21"
+const inspectModuleStores = (...args: Parameters<typeof inspectModuleStoresTraversal>) =>
+  driveSync(inspectModuleStoresTraversal(...args))
+const moduleStoreValue = (...args: Parameters<typeof moduleStoreValueTraversal>) =>
+  driveSync(moduleStoreValueTraversal(...args))
 
 afterEach(() => {
   // raw-delete-allow: teardown of this file's own mkdtempSync fixture roots under tmpdir.
@@ -98,6 +108,38 @@ function refusal(run: () => unknown): string {
 }
 
 describe("slot module store custody", () => {
+  // The selected runner owns transport admission. Environment-only coverage cannot
+  // catch a custody reader bypassing the caller's runner for its remote observation.
+  test.each(["orphan", "declared-empty", "recover", "hydrate"] as const)(
+    "%s custody obeys the supplied GitProcess before contacting a store remote",
+    async (operation) => {
+      const slot = await linkedSlot(fixtureRoot("module-supplied-process"))
+      if (operation === "declared-empty") git(slot.linked, "submodule", "deinit", "-f", "packages/alpha")
+      else dropAlphaFromHead(slot.linked)
+      if (operation === "recover") renameSync(slot.linked, `${slot.linked}-moved`)
+      if (operation === "hydrate") advanceRepository(slot.fixture.alpha, "alpha.ts", "export const alpha = 8\n")
+      const local = createLocalGitProcess()
+      let denied = 0
+      const guarded = createGitWorktreeStore({
+        repo: slot.fixture.product,
+        gitProcess: {
+          async run(request) {
+            if (request.args.includes(operation === "hydrate" ? "fetch" : "ls-remote")) {
+              denied += 1
+              throw new Error("caller refuses module remote observation")
+            }
+            return local.run(request)
+          },
+        },
+      })
+      const read = operation === "recover" ? guarded.recoverDestroyed(slot.linked) : guarded.inspectRemoval(slot.linked)
+      await expect(read).rejects.toThrow("caller refuses module remote observation")
+      expect(denied).toBeGreaterThan(0)
+      expect(existsSync(join(slot.modules, "packages/alpha"))).toBe(true)
+      expect(await slot.store.inspect(slot.linked)).toMatchObject({ registered: true })
+    },
+  )
+
   // Remote custody reads must use the worktree caller's transport policy, including
   // synchronous module-store reads that do not pass through its GitProcess.
   test.each(["inspect", "recover"] as const)(

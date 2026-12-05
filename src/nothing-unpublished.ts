@@ -34,6 +34,7 @@
 
 import { lstatSync } from "node:fs"
 import { moduleStorePaths } from "./module-store-custody.ts"
+import { driveAsync } from "./status-traversal.ts"
 
 /** The slice of git this module needs: run one git command in one directory and return its stdout. */
 export interface PredicateGit {
@@ -142,13 +143,21 @@ async function submodulesOf(git: PredicateGit, cwd: string): Promise<string[]> {
  * non-store entry inside it, or an unreadable directory throws, and the caller answers `unknown`: a walk that lost a
  * store would let the copy holding it be skipped.
  */
-function storesUnder(modulesRoot: string): string[] {
+async function storesUnder(modulesRoot: string, git: PredicateGit): Promise<string[]> {
   const state = lstatSync(modulesRoot, { throwIfNoEntry: false })
   if (state === undefined) return []
   if (!state.isDirectory() || state.isSymbolicLink()) {
     throw new Error(`modules root ${modulesRoot} is not a plain directory`)
   }
-  return moduleStorePaths(modulesRoot)
+  return driveAsync(
+    moduleStorePaths(modulesRoot),
+    {
+      async run(cwd, args) {
+        return { code: 0, stdout: await git.text(cwd, args), stderr: "" }
+      },
+    },
+    30_000,
+  )
 }
 
 export async function nothingUnpublished(input: NothingUnpublishedInput): Promise<NothingUnpublishedVerdict> {
@@ -163,7 +172,7 @@ export async function nothingUnpublished(input: NothingUnpublishedInput): Promis
     if (input.refreshRemotes !== undefined) await input.refreshRemotes()
     // The worktree and its submodule checkouts answer the publication question; the module stores are read on their
     // own as well, because a store with no checkout (a submodule never initialized) is deleted with the slot too.
-    const stores = input.modulesRoot === undefined ? [] : storesUnder(input.modulesRoot)
+    const stores = input.modulesRoot === undefined ? [] : await storesUnder(input.modulesRoot, git)
     const storeSet = new Set(stores)
     // A store is read through an explicit --git-dir and --work-tree, never `-C alone`: a copy's own config still names
     // the removed checkout as `core.worktree`, and git chdir's there before running anything (a real retained entry

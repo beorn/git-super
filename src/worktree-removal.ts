@@ -28,7 +28,7 @@ import { fileLockHolders, formatLockHolders } from "@bearly/flock/holders"
 import { spawnSync } from "node:child_process"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { classifyExcludedPath, inspectExcludedCheckout, superStatus, type SuperStatusResult } from "./status.ts"
-import { statusWithGit } from "./status-traversal.ts"
+import { driveAsync, driveSync, statusWithGit, type Traversal } from "./status-traversal.ts"
 import { readCommitSubmodules, readPrivateSubmodules, type SelectedCommitSubmodules } from "./commit-graph.ts"
 import type { PrivateGitProjection } from "./private-git-projection.ts"
 import { alternatesLineage, alternatesLineageSync } from "./alternates.ts"
@@ -777,7 +777,7 @@ export function inspectRemovalStatus(
   timeoutMs: number | undefined = DEFAULT_REMOVAL_STATUS_TIMEOUT_MS,
 ): SuperStatusResult {
   const status = withGitTimeout(timeoutMs, () => superStatus({ repo: path, excludedSubmodules }))
-  return knownRemovalStatus(path, status)
+  return admitOnRemoteSelections(knownRemovalStatus(path, status))
 }
 
 /** Internal supplied-port counterpart; public synchronous inspection retains its native driver. */
@@ -786,10 +786,11 @@ export async function inspectRemovalStatusWithGit(
   path: string,
   excludedSubmodules: readonly string[] = [],
 ): Promise<SuperStatusResult> {
-  return knownRemovalStatus(
+  const status = knownRemovalStatus(
     path,
     await statusWithGit({ repo: path, excludedSubmodules }, git, DEFAULT_REMOVAL_STATUS_TIMEOUT_MS),
   )
+  return driveAsync(admitOnRemoteSelectionsTraversal(status), git, DEFAULT_REMOVAL_STATUS_TIMEOUT_MS)
 }
 
 function knownRemovalStatus(path: string, status: SuperStatusResult): SuperStatusResult {
@@ -798,29 +799,25 @@ function knownRemovalStatus(path: string, status: SuperStatusResult): SuperStatu
       `worktree ${path} has unknown submodule state: ${status.submoduleProblems.map((problem) => `${problem.path}: ${problem.reason}${problem.gitDir === undefined ? "" : ` (gitdir ${problem.gitDir})`}`).join("; ")}; preserve and resolve it before removal`,
     )
   }
-  return admitOnRemoteSelections(status)
+  return status
 }
 
-function gitText(repo: string, args: string[]): { code: number; stdout: string; stderr: string } {
-  const result = spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" })
-  return {
-    code: result.status ?? -1,
-    stdout: result.stdout ?? "",
-    stderr: (result.error?.message ?? result.stderr ?? "").trim().replaceAll("\n", "; "),
-  }
+function* gitText(repo: string, args: string[]): Traversal<{ code: number; stdout: string; stderr: string }> {
+  const result = yield { cwd: repo, args }
+  return { code: result.status, stdout: result.stdout, stderr: result.stderr.trim().replaceAll("\n", "; ") }
 }
 
-function ancestorOf(repo: string, ancestor: string, descendant: string) {
-  return gitText(repo, ["merge-base", "--is-ancestor", ancestor, descendant])
+function* ancestorOf(repo: string, ancestor: string, descendant: string) {
+  return yield* gitText(repo, ["merge-base", "--is-ancestor", ancestor, descendant])
 }
 
 /** A component checkout whose pins and local refs are on its remote default branch (31031). */
-function componentSelectionOnRemote(
+function* componentSelectionOnRemote(
   parent: string,
   path: string,
   store: string,
-): { onRemote: true; headPin: string; indexPin: string } | { onRemote: false; reason: string } {
-  const porcelain = gitText(store, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all"])
+): Traversal<{ onRemote: true; headPin: string; indexPin: string } | { onRemote: false; reason: string }> {
+  const porcelain = yield* gitText(store, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all"])
   if (porcelain.code !== 0) {
     return {
       onRemote: false,
@@ -833,21 +830,21 @@ function componentSelectionOnRemote(
       reason: `${path}: checkout ${store} has uncommitted or untracked files; commit or preserve them before removal`,
     }
   }
-  const gitDir = gitText(store, ["rev-parse", "--absolute-git-dir"])
+  const gitDir = yield* gitText(store, ["rev-parse", "--absolute-git-dir"])
   if (gitDir.code !== 0) {
     return {
       onRemote: false,
       reason: `${path}: cannot read the Git directory of ${store} (git exit ${gitDir.code}: ${gitDir.stderr}); inspect the component store before removal`,
     }
   }
-  const remote = storeRemote(gitDir.stdout.trim())
+  const remote = yield* storeRemote(gitDir.stdout.trim())
   if (remote === undefined) {
     return {
       onRemote: false,
       reason: `${path}: component store ${store} has no remote; configure its component remote before removal`,
     }
   }
-  const tracking = gitText(store, ["symbolic-ref", "--quiet", `refs/remotes/${remote}/HEAD`])
+  const tracking = yield* gitText(store, ["symbolic-ref", "--quiet", `refs/remotes/${remote}/HEAD`])
   if (tracking.code !== 0) {
     return {
       onRemote: false,
@@ -855,7 +852,7 @@ function componentSelectionOnRemote(
     }
   }
   const target = tracking.stdout.trim()
-  const targetCommit = gitText(store, ["rev-parse", "--verify", `${target}^{commit}`])
+  const targetCommit = yield* gitText(store, ["rev-parse", "--verify", `${target}^{commit}`])
   if (targetCommit.code !== 0) {
     return {
       onRemote: false,
@@ -863,14 +860,14 @@ function componentSelectionOnRemote(
     }
   }
   const targetOid = targetCommit.stdout.trim()
-  const head = gitText(store, ["rev-parse", "--verify", "HEAD^{commit}"])
+  const head = yield* gitText(store, ["rev-parse", "--verify", "HEAD^{commit}"])
   if (head.code !== 0) {
     return {
       onRemote: false,
       reason: `${path}: cannot read HEAD in ${store} (git exit ${head.code}: ${head.stderr}); inspect the component HEAD before removal`,
     }
   }
-  const headAncestry = ancestorOf(store, head.stdout.trim(), targetOid)
+  const headAncestry = yield* ancestorOf(store, head.stdout.trim(), targetOid)
   if (headAncestry.code !== 0 && headAncestry.code !== 1) {
     return {
       onRemote: false,
@@ -883,8 +880,8 @@ function componentSelectionOnRemote(
       reason: `${path}: HEAD ${head.stdout.trim()} is not on ${target}; push it to the component remote ${remote} before removal`,
     }
   }
-  const indexPin = gitText(parent, ["rev-parse", "--verify", `:${path}`])
-  const headPin = gitText(parent, ["rev-parse", "--verify", `HEAD:${path}`])
+  const indexPin = yield* gitText(parent, ["rev-parse", "--verify", `:${path}`])
+  const headPin = yield* gitText(parent, ["rev-parse", "--verify", `HEAD:${path}`])
   if (indexPin.code !== 0) {
     return {
       onRemote: false,
@@ -897,7 +894,7 @@ function componentSelectionOnRemote(
       reason: `${path}: cannot read the HEAD gitlink in ${parent} (git exit ${headPin.code}: ${headPin.stderr}); inspect the parent HEAD before removal`,
     }
   }
-  const indexAncestry = ancestorOf(store, indexPin.stdout.trim(), targetOid)
+  const indexAncestry = yield* ancestorOf(store, indexPin.stdout.trim(), targetOid)
   if (indexAncestry.code !== 0 && indexAncestry.code !== 1) {
     return {
       onRemote: false,
@@ -910,7 +907,7 @@ function componentSelectionOnRemote(
       reason: `${path}: index gitlink ${indexPin.stdout.trim()} is not on ${target}; push it to the component remote ${remote} before removal`,
     }
   }
-  const pinAncestry = ancestorOf(store, headPin.stdout.trim(), targetOid)
+  const pinAncestry = yield* ancestorOf(store, headPin.stdout.trim(), targetOid)
   if (pinAncestry.code !== 0 && pinAncestry.code !== 1) {
     return {
       onRemote: false,
@@ -923,7 +920,7 @@ function componentSelectionOnRemote(
       reason: `${path}: HEAD gitlink ${headPin.stdout.trim()} is not on ${target}; push it to the component remote ${remote} before removal`,
     }
   }
-  const refs = gitText(store, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"])
+  const refs = yield* gitText(store, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"])
   if (refs.code !== 0) {
     return {
       onRemote: false,
@@ -939,7 +936,7 @@ function componentSelectionOnRemote(
         reason: `${path}: local ref listing in ${store} is unreadable (${JSON.stringify(line)}); inspect the component refs before removal`,
       }
     }
-    const ancestry = ancestorOf(store, oid, targetOid)
+    const ancestry = yield* ancestorOf(store, oid, targetOid)
     if (ancestry.code !== 0 && ancestry.code !== 1) {
       return {
         onRemote: false,
@@ -958,12 +955,19 @@ function componentSelectionOnRemote(
 
 /** Drop gitlink records that are on the component remote. They are class `on-remote`, not dirt (31031). */
 export function admitOnRemoteSelections(status: SuperStatusResult): SuperStatusResult {
+  return driveSync(admitOnRemoteSelectionsTraversal(status))
+}
+
+function* admitOnRemoteSelectionsTraversal(status: SuperStatusResult): Traversal<SuperStatusResult> {
   const onRemote = [...(status.onRemote ?? [])]
   const offRemote: { record: string; reason: string }[] = []
   const records: string[] = []
   // #34883: the answer is the component's, not the record's, and each read is a synchronous `git status` of the
   // whole component. Read it once per component: per record, 19,459 dirty files held yrd's event loop ~5 min.
-  const selections = new Map<string, ReturnType<typeof componentSelectionOnRemote>>()
+  const selections = new Map<
+    string,
+    ReturnType<typeof componentSelectionOnRemote> extends Traversal<infer T> ? T : never
+  >()
   for (const record of status.records) {
     const path = record.slice(3)
     const component = status.consultedRepositories
@@ -973,7 +977,7 @@ export function admitOnRemoteSelections(status: SuperStatusResult): SuperStatusR
     if (component !== undefined && component.path !== "." && parent !== undefined) {
       let selection = selections.get(component.root)
       if (selection === undefined) {
-        selection = componentSelectionOnRemote(parent.root, component.path, component.root)
+        selection = yield* componentSelectionOnRemote(parent.root, component.path, component.root)
         selections.set(component.root, selection)
       }
       if (selection.onRemote) {
@@ -1085,7 +1089,11 @@ async function componentHasOwnChanges(git: Git, store: string): Promise<boolean>
 
 async function componentOffTarget(git: Git, store: string): Promise<string | undefined> {
   if (await componentHasOwnChanges(git, store)) return "its own index or worktree has changes"
-  const remote = storeRemote(await git.text(store, ["rev-parse", "--absolute-git-dir"]))
+  const remote = await driveAsync(
+    storeRemote(await git.text(store, ["rev-parse", "--absolute-git-dir"])),
+    git,
+    DEFAULT_REMOVAL_STATUS_TIMEOUT_MS,
+  )
   if (remote === undefined) return "it has no remote"
   const defaultRef = `refs/remotes/${remote}/HEAD`
   const tracking = await git.run(store, ["symbolic-ref", "--quiet", defaultRef], true)
@@ -1158,7 +1166,16 @@ async function cleanSnapshot(
       ) {
         continue
       }
-      if (componentSelectionOnRemote(parentRoot, component.path, component.root).onRemote) continue
+      if (
+        (
+          await driveAsync(
+            componentSelectionOnRemote(parentRoot, component.path, component.root),
+            git,
+            DEFAULT_REMOVAL_STATUS_TIMEOUT_MS,
+          )
+        ).onRemote
+      )
+        continue
       own(parent, line)
     }
   }

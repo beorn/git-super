@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, type Dirent } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
-import { tryGit, withGitTimeout } from "./git.ts"
+import type { Traversal } from "./status-traversal.ts"
 import { pinRef } from "./objects.ts"
 
 /**
@@ -34,21 +34,19 @@ const STORE_TIMEOUT_MS = 30_000
 const REMOTE_READ_TIMEOUT_MS = 120_000
 
 /**
- * Every git call here goes through the package's one runner, `tryGit`, which strips an inherited `GIT_DIR`,
- * `GIT_COMMON_DIR` or `GIT_OBJECT_DIRECTORY` (a git hook exports them) that would otherwise point a store read at
- * another repository's refs and objects. A call that cannot run, or does not finish inside its bound, names what
- * could not be read; it is never an empty answer (fail closed).
+ * Custody yields every Git read to the existing status traversal driver. Worktree callers use their supplied
+ * GitProcess; synchronous status keeps its native driver. A failed or unfinished read names what could not be
+ * read and preserves the worktree, rather than producing an empty answer.
  */
-function readGit(
+function* readGit(
   cwd: string,
   args: readonly string[],
   what: string,
   timeout = STORE_TIMEOUT_MS,
   input?: string,
-): Capture {
+): Traversal<Capture> {
   try {
-    const result = withGitTimeout(timeout, () => tryGit(cwd, args, undefined, input))
-    return { status: result.exitCode, stdout: result.stdout, stderr: result.stderr }
+    return yield { cwd, args, timeoutMs: timeout, reportOnly: true, ...(input === undefined ? {} : { stdin: input }) }
   } catch (error) {
     throw new Error(
       `${what} could not be read: ${error instanceof Error ? error.message : String(error)}; worktree preserved`,
@@ -65,8 +63,13 @@ function readGit(
  * `core.worktree` and die on `cannot chdir`. So the work tree is the store itself, an existing directory these
  * commands never write to, and git hands that to every subprocess.
  */
-function storeGit(gitDir: string, args: readonly string[], timeout = STORE_TIMEOUT_MS, input?: string): Capture {
-  return readGit(
+function* storeGit(
+  gitDir: string,
+  args: readonly string[],
+  timeout = STORE_TIMEOUT_MS,
+  input?: string,
+): Traversal<Capture> {
+  return yield* readGit(
     gitDir,
     ["--git-dir", gitDir, "--work-tree", gitDir, ...args],
     `module store ${gitDir}`,
@@ -80,13 +83,13 @@ function within(parent: string, candidate: string): boolean {
   return part === "" || (part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part))
 }
 
-function isStore(path: string): boolean {
+function* isStore(path: string): Traversal<boolean> {
   if (!existsSync(join(path, "HEAD"))) return false
   if (existsSync(join(path, "objects")) && existsSync(join(path, "config"))) return true
   if (!existsSync(join(path, "commondir"))) return false
   // Linked administration owns HEAD/index, while native Git resolves its required shared repository.
   // Explicit --git-dir prevents an invalid candidate from resolving to the enclosing checkout instead.
-  const resolved = storeGit(path, ["rev-parse", "--absolute-git-dir"])
+  const resolved = yield* storeGit(path, ["rev-parse", "--absolute-git-dir"])
   if (resolved.status !== 0 || resolved.stdout.trim() === "") {
     throw new Error(
       `module store ${path} is not a readable Git repository (${resolved.stderr.trim()}); worktree preserved`,
@@ -118,25 +121,27 @@ function readEntries(path: string): Dirent[] {
 function* moduleEntries(
   root: string,
   path = root,
-): Generator<Readonly<{ name: string; path: string; store: boolean }>> {
+): Traversal<Readonly<{ name: string; path: string; store: boolean }>[]> {
+  const entries: Readonly<{ name: string; path: string; store: boolean }>[] = []
   for (const entry of readEntries(path)) {
     const candidate = join(path, entry.name)
     if (!entry.isDirectory()) {
-      yield { name: relative(root, candidate), path: candidate, store: false }
+      entries.push({ name: relative(root, candidate), path: candidate, store: false })
       continue
     }
-    if (isStore(candidate)) {
-      yield { name: relative(root, candidate), path: candidate, store: true }
+    if (yield* isStore(candidate)) {
+      entries.push({ name: relative(root, candidate), path: candidate, store: true })
       continue
     }
     // An empty namespace directory holds nothing, so it is safe to release with the slot; a directory with
     // contents recurses, and anything inside it that is not a store still refuses.
-    yield* moduleEntries(root, candidate)
+    entries.push(...(yield* moduleEntries(root, candidate)))
   }
+  return entries
 }
 
-function refsMatching(gitDir: string, prefixes: readonly string[]): string[] {
-  const listed = storeGit(gitDir, ["for-each-ref", "--format=%(refname)", ...prefixes])
+function* refsMatching(gitDir: string, prefixes: readonly string[]): Traversal<string[]> {
+  const listed = yield* storeGit(gitDir, ["for-each-ref", "--format=%(refname)", ...prefixes])
   if (listed.status !== 0) {
     throw new Error(`module store ${gitDir} has unreadable refs (${listed.stderr.trim()}); worktree preserved`)
   }
@@ -144,9 +149,9 @@ function refsMatching(gitDir: string, prefixes: readonly string[]): string[] {
 }
 
 /** The commits among `shas` whose objects the store does not have yet. */
-function missingObjects(gitDir: string, shas: readonly string[]): string[] {
+function* missingObjects(gitDir: string, shas: readonly string[]): Traversal<string[]> {
   if (shas.length === 0) return []
-  const checked = storeGit(gitDir, ["cat-file", "--batch-check"], STORE_TIMEOUT_MS, `${shas.join("\n")}\n`)
+  const checked = yield* storeGit(gitDir, ["cat-file", "--batch-check"], STORE_TIMEOUT_MS, `${shas.join("\n")}\n`)
   if (checked.status !== 0) {
     throw new Error(
       `module store ${gitDir} could not be read (git cat-file: ${checked.stderr.trim()}); worktree preserved`,
@@ -169,12 +174,12 @@ function missingObjects(gitDir: string, shas: readonly string[]): string[] {
  * GitSuper publishes permanent pins named for the exact commit they hold. Query only the pins for local tips:
  * those objects are already here, so this adds neither a remote-wide pin listing nor any pin fetches.
  */
-function remoteDurableTips(
+function* remoteDurableTips(
   gitDir: string,
   remote: string,
   pinNames: ReadonlySet<string>,
-): Readonly<{ defaultBranch?: string; tips: string[]; archiveRefs: string[] }> {
-  const listed = storeGit(
+): Traversal<Readonly<{ defaultBranch?: string; tips: string[]; archiveRefs: string[] }>> {
+  const listed = yield* storeGit(
     gitDir,
     ["ls-remote", "--symref", remote, "HEAD", "refs/archive/*", "refs/tags/*", ...pinNames],
     REMOTE_READ_TIMEOUT_MS,
@@ -218,12 +223,12 @@ function remoteDurableTips(
     defaultBranch === undefined || headTip === undefined ? [] : [[`refs/heads/${defaultBranch}`, headTip] as const]
   const named = [...head, ...archive]
   const tips = [...new Set(named.map(([, sha]) => sha))]
-  const missing = new Set(missingObjects(gitDir, tips))
+  const missing = new Set(yield* missingObjects(gitDir, tips))
   if (missing.size > 0) {
     const wanted = named.filter(([, sha]) => missing.has(sha)).map(([ref]) => ref)
     // An empty `--refmap` keeps this read from rewriting the store's own remote-tracking refs: only objects land.
     // A tip the remote rewrote meanwhile stays absent, and the count below then fails loudly on it.
-    const fetched = storeGit(
+    const fetched = yield* storeGit(
       gitDir,
       [
         "fetch",
@@ -245,7 +250,7 @@ function remoteDurableTips(
     }
   }
   const tagTips = [...new Set(tags.values())]
-  const absentTags = new Set(missingObjects(gitDir, tagTips))
+  const absentTags = new Set(yield* missingObjects(gitDir, tagTips))
   return {
     ...(defaultBranch === undefined ? {} : { defaultBranch }),
     tips: [...new Set([...tips, ...tagTips.filter((sha) => !absentTags.has(sha)), ...pins])],
@@ -256,16 +261,16 @@ function remoteDurableTips(
 /** A ref that could hold work, and the name its commit is archived under. */
 type LocalRef = Readonly<{ source: string; label: string }>
 
-function localPinNames(gitDir: string, remote: string, refs: readonly LocalRef[]): ReadonlySet<string> {
+function* localPinNames(gitDir: string, remote: string, refs: readonly LocalRef[]): Traversal<ReadonlySet<string>> {
   if (refs.length === 0) return new Set()
   const input = refs.map(({ source }) => `${source}\n`).join("")
   const args = ["rev-list", "--no-walk=unsorted", "--stdin"]
-  let tips = storeGit(gitDir, args, STORE_TIMEOUT_MS, input)
+  let tips = yield* storeGit(gitDir, args, STORE_TIMEOUT_MS, input)
   if (tips.status === 128) {
     // Git exits 128 when it cannot resolve a missing tip. The existing remote read can
     // hydrate published objects. Require every local tip to resolve before comparing pins.
-    remoteDurableTips(gitDir, remote, new Set())
-    tips = storeGit(gitDir, args, STORE_TIMEOUT_MS, input)
+    yield* remoteDurableTips(gitDir, remote, new Set())
+    tips = yield* storeGit(gitDir, args, STORE_TIMEOUT_MS, input)
   }
   if (tips.status !== 0) {
     throw new Error(
@@ -280,15 +285,15 @@ function localPinNames(gitDir: string, remote: string, refs: readonly LocalRef[]
  * the store, so it holds work rather than proving it is kept), and every stash entry. A stash entry has no ref
  * name of its own, so its commit is archived under its position.
  */
-function localRefs(gitDir: string): LocalRef[] {
-  const refs = refsMatching(gitDir, ["refs/heads", "refs/tags", "refs/archive"])
-  const head = storeGit(gitDir, ["rev-parse", "--verify", "--quiet", "HEAD"])
+function* localRefs(gitDir: string): Traversal<LocalRef[]> {
+  const refs = yield* refsMatching(gitDir, ["refs/heads", "refs/tags", "refs/archive"])
+  const head = yield* storeGit(gitDir, ["rev-parse", "--verify", "--quiet", "HEAD"])
   const headTip = head.status === 0 ? head.stdout.trim() : ""
   // Stash entries are commits reachable only through refs/stash's reflog, so its tip alone is not enough.
-  const hasStash = storeGit(gitDir, ["reflog", "exists", "refs/stash"])
+  const hasStash = yield* storeGit(gitDir, ["reflog", "exists", "refs/stash"])
   const stash: LocalRef[] = []
   if (hasStash.status === 0) {
-    const entries = storeGit(gitDir, ["reflog", "show", "--format=%H", "refs/stash"])
+    const entries = yield* storeGit(gitDir, ["reflog", "show", "--format=%H", "refs/stash"])
     if (entries.status !== 0) {
       throw new Error(
         `module store ${gitDir} has an unreadable stash reflog (${entries.stderr.trim()}); worktree preserved`,
@@ -316,8 +321,8 @@ function localRefs(gitDir: string): LocalRef[] {
  * The remote an archive may be pushed to: `origin` when configured, otherwise the one configured remote. Removal
  * reads the same remote for its on-target proof of a component store (30715).
  */
-export function storeRemote(gitDir: string): string | undefined {
-  const remotes = storeGit(gitDir, ["config", "--get-regexp", "^remote\\..*\\.url$"])
+export function* storeRemote(gitDir: string): Traversal<string | undefined> {
+  const remotes = yield* storeGit(gitDir, ["config", "--get-regexp", "^remote\\..*\\.url$"])
   // Exit 1 is git's answer for "no remote configured"; any other failure leaves the configuration unread.
   if (remotes.status === 1) return undefined
   if (remotes.status !== 0) {
@@ -332,10 +337,10 @@ export function storeRemote(gitDir: string): string | undefined {
   return names.includes("origin") ? "origin" : names[0]
 }
 
-function count(gitDir: string, wants: readonly string[], exclusions: readonly string[]): number {
+function* count(gitDir: string, wants: readonly string[], exclusions: readonly string[]): Traversal<number> {
   if (wants.length === 0) return 0
   const args = ["rev-list", "--count", ...wants, ...(exclusions.length === 0 ? [] : ["--not", ...exclusions])]
-  const counted = storeGit(gitDir, args)
+  const counted = yield* storeGit(gitDir, args)
   if (counted.status !== 0) {
     throw new Error(`module store ${gitDir} could not be counted (${counted.stderr.trim()}); worktree preserved`)
   }
@@ -354,29 +359,37 @@ function count(gitDir: string, wants: readonly string[], exclusions: readonly st
  * or its local tips' exact published pins on that remote, all read from the remote now. A store with no remote
  * has nothing proving its bytes exist elsewhere, so every commit it holds counts as value.
  */
-export function moduleStoreValue(gitDir: string): Readonly<{
-  valueCommits: number
-  refs: readonly Readonly<{ source: string; label: string }>[]
-  remote?: string
-  defaultBranch?: string
-  head?: string
-}> {
-  const remote = storeRemote(gitDir)
-  const local = localRefs(gitDir)
+export function* moduleStoreValue(gitDir: string): Traversal<
+  Readonly<{
+    valueCommits: number
+    refs: readonly Readonly<{ source: string; label: string }>[]
+    remote?: string
+    defaultBranch?: string
+    head?: string
+  }>
+> {
+  const remote = yield* storeRemote(gitDir)
+  const local = yield* localRefs(gitDir)
   const durable =
     remote === undefined
       ? { tips: [], archiveRefs: [] }
-      : remoteDurableTips(gitDir, remote, localPinNames(gitDir, remote, local))
+      : yield* remoteDurableTips(gitDir, remote, yield* localPinNames(gitDir, remote, local))
   const exclusions = durable.tips
-  const valueCommits = count(
+  const valueCommits = yield* count(
     gitDir,
     local.map((ref) => ref.source),
     exclusions,
   )
+  const valuedRefs: LocalRef[] = []
+  if (valueCommits > 0) {
+    for (const ref of local) {
+      if ((yield* count(gitDir, [ref.source], exclusions)) > 0) valuedRefs.push(ref)
+    }
+  }
   const headShort = local.find((ref) => ref.label === "HEAD")?.source.slice(0, 12)
   return {
     valueCommits,
-    refs: valueCommits === 0 ? [] : local.filter((ref) => count(gitDir, [ref.source], exclusions) > 0),
+    refs: valuedRefs,
     ...(remote === undefined ? {} : { remote }),
     ...(durable.defaultBranch === undefined ? {} : { defaultBranch: durable.defaultBranch }),
     ...(headShort === undefined ? {} : { head: headShort }),
@@ -384,9 +397,9 @@ export function moduleStoreValue(gitDir: string): Readonly<{
 }
 
 /** The module names a slot's own HEAD declares, read from the committed `.gitmodules` rather than a working file. */
-function headModuleNames(checkout: string): string[] {
+function* headModuleNames(checkout: string): Traversal<string[]> {
   const declarations = `HEAD:.gitmodules in ${checkout}`
-  const blob = readGit(checkout, ["cat-file", "-e", "HEAD:.gitmodules"], declarations)
+  const blob = yield* readGit(checkout, ["cat-file", "-e", "HEAD:.gitmodules"], declarations)
   // 128 is git's answer for a commit that carries no `.gitmodules` at all: no declarations, not unreadable.
   if (blob.status === 128) return []
   if (blob.status !== 0) {
@@ -394,7 +407,7 @@ function headModuleNames(checkout: string): string[] {
       `${declarations} could not be read, so the slot's own stores are unknown: ${blob.stderr}; worktree preserved`,
     )
   }
-  const listing = readGit(
+  const listing = yield* readGit(
     checkout,
     ["config", "-z", "--blob", "HEAD:.gitmodules", "--get-regexp", "^submodule\\..*\\.path$"],
     declarations,
@@ -419,11 +432,15 @@ function headModuleNames(checkout: string): string[] {
 }
 
 /** Each declared module's own store inside this slot, whether or not its checkout still exists. */
-function referencedModuleStores(checkout: string): string[] {
+function* referencedModuleStores(checkout: string): Traversal<string[]> {
   const stores: string[] = []
-  for (const name of headModuleNames(checkout)) {
+  for (const name of yield* headModuleNames(checkout)) {
     const what = `module store for declared submodule ${name} in ${checkout}`
-    const resolved = readGit(checkout, ["rev-parse", "--path-format=absolute", "--git-path", `modules/${name}`], what)
+    const resolved = yield* readGit(
+      checkout,
+      ["rev-parse", "--path-format=absolute", "--git-path", `modules/${name}`],
+      what,
+    )
     if (resolved.status !== 0) {
       throw new Error(`${what} could not be resolved: ${resolved.stderr}; worktree preserved`)
     }
@@ -451,24 +468,28 @@ function referencedModuleStores(checkout: string): string[] {
  * caller's custody claim cannot reach a store nothing names, so any unreferenced store here stays unclaimed and
  * refuses exactly as before 30580 rather than being judged on the caller's behalf.
  */
-export function inspectModuleStores(
+export function* inspectModuleStores(
   checkout: string,
   gitDir: string,
   excludedStores: readonly string[] = [],
   unclaimedExclusions: readonly string[] = [],
-): ModuleInventory {
+): Traversal<ModuleInventory> {
   const modules = modulesDirectory(gitDir)
   if (modules === undefined) return { stores: [] }
-  return judgeStores(modules, [...referencedModuleStores(checkout), ...excludedStores], unclaimedExclusions)
+  return yield* judgeStores(
+    modules,
+    [...(yield* referencedModuleStores(checkout)), ...excludedStores],
+    unclaimedExclusions,
+  )
 }
 
 /**
  * The inventory of a registration whose checkout is already gone (`recoverDestroyed` without retention): no
  * checkout is left to consult any store, so every store under `modules/` is judged, declared or not.
  */
-export function inspectDestroyedModuleStores(gitDir: string): ModuleInventory {
+export function* inspectDestroyedModuleStores(gitDir: string): Traversal<ModuleInventory> {
   const modules = modulesDirectory(gitDir)
-  return modules === undefined ? { stores: [] } : judgeStores(modules, [], [])
+  return modules === undefined ? { stores: [] } : yield* judgeStores(modules, [], [])
 }
 
 /**
@@ -500,7 +521,7 @@ function isMirrorRef(ref: string): boolean {
  * `<repo>/.git/worktrees/<slot>`, and the projection's stores at `<repo>/.git/modules`, so module `name` pairs with
  * `modules/<name>`. A slot outside that layout has no derivable survivor and is left to its caller.
  */
-export function assertModuleRefsRecoverable(checkout: string, gitDir: string): void {
+export function* assertModuleRefsRecoverable(checkout: string, gitDir: string): Traversal<void> {
   if (!existsSync(checkout)) return
   const modules = modulesDirectory(gitDir)
   if (modules === undefined || basename(dirname(gitDir)) !== "worktrees") return
@@ -508,9 +529,9 @@ export function assertModuleRefsRecoverable(checkout: string, gitDir: string): v
   const unrecoverable: string[] = []
   let judged = 0
   let mirrors = 0
-  for (const store of referencedModuleStores(checkout)) {
+  for (const store of yield* referencedModuleStores(checkout)) {
     const surviving = join(survivors, relative(modules, store))
-    const listing = storeGit(store, ["for-each-ref", "--format=%(objectname) %(refname)"])
+    const listing = yield* storeGit(store, ["for-each-ref", "--format=%(objectname) %(refname)"])
     if (listing.status !== 0) {
       throw new Error(
         `${checkout} removal refused: the refs of its module store ${store} could not be read ` +
@@ -533,7 +554,7 @@ export function assertModuleRefsRecoverable(checkout: string, gitDir: string): v
       }
       continue
     }
-    const probe = storeGit(
+    const probe = yield* storeGit(
       surviving,
       ["cat-file", "--batch-check=%(objectname)"],
       STORE_TIMEOUT_MS,
@@ -577,13 +598,13 @@ function modulesDirectory(gitDir: string): string | undefined {
   return modules
 }
 
-function judgeStores(
+function* judgeStores(
   modules: string,
   skipped: readonly string[],
   unclaimedExclusions: readonly string[],
-): ModuleInventory {
+): Traversal<ModuleInventory> {
   const stores: ModuleStore[] = []
-  for (const entry of moduleEntries(modules)) {
+  for (const entry of yield* moduleEntries(modules)) {
     if (skipped.some((store) => within(entry.path, store))) continue
     if (!entry.store) {
       throw new Error(
@@ -595,7 +616,7 @@ function judgeStores(
         `excluded ${unclaimedExclusions.join(", ")}: target-owned store ${entry.path} has no included parent identity; worktree preserved before store inspection; preserve the store outside the slot's checkout and git dir before retrying removal`,
       )
     }
-    const value = moduleStoreValue(entry.path)
+    const value = yield* moduleStoreValue(entry.path)
     stores.push({
       name: entry.name,
       gitDir: entry.path,
@@ -631,9 +652,9 @@ export function describeModuleStores(stores: readonly ModuleStore[]): string[] {
  * `<store>/modules/` and ride with it). A non-store file, or a directory that cannot be read, throws: the caller
  * must answer `unknown`, never "no stores" (#38246, @cto 2026-11-24T21:28Z).
  */
-export function moduleStorePaths(modulesRoot: string): string[] {
+export function* moduleStorePaths(modulesRoot: string): Traversal<string[]> {
   const stores: string[] = []
-  for (const entry of moduleEntries(modulesRoot)) {
+  for (const entry of yield* moduleEntries(modulesRoot)) {
     if (!entry.store) throw new Error(`module entry ${entry.path} under ${modulesRoot} is not a Git store`)
     stores.push(entry.path)
   }

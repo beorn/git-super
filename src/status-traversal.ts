@@ -9,6 +9,7 @@ import {
   isSubmoduleExcluded,
   probeRepository,
   tryGit,
+  withGitTimeout,
   validateExcludedSubmodules,
 } from "./git.ts"
 import { parseIndexEntries } from "./index-entries.ts"
@@ -20,9 +21,16 @@ import { moduleStoreValue } from "./module-store-custody.ts"
 
 const ZERO_OID = "0".repeat(40)
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-type StatusGitRequest = Readonly<{ cwd: string; args: readonly string[]; indexFile?: string; reportOnly?: true }>
+type StatusGitRequest = Readonly<{
+  cwd: string
+  args: readonly string[]
+  indexFile?: string
+  stdin?: string
+  timeoutMs?: number
+  reportOnly?: true
+}>
 type StatusGitResult = Readonly<{ status: number; stdout: string; stderr: string }>
-type Traversal<T> = Generator<StatusGitRequest, T, StatusGitResult>
+export type Traversal<T> = Generator<StatusGitRequest, T, StatusGitResult>
 
 function* queryGit(cwd: string, args: readonly string[], indexFile?: string): Traversal<StatusGitResult> {
   return yield { cwd, args, ...(indexFile === undefined ? {} : { indexFile }) }
@@ -95,7 +103,8 @@ export function driveSync<T>(traversal: Traversal<T>): T {
   while (!step.done) {
     const request = step.value
     try {
-      const result = tryGit(request.cwd, [...request.args], request.indexFile)
+      const read = () => tryGit(request.cwd, [...request.args], request.indexFile, request.stdin)
+      const result = request.timeoutMs === undefined ? read() : withGitTimeout(request.timeoutMs, read)
       step = traversal.next({ status: result.exitCode, stdout: result.stdout, stderr: result.stderr })
     } catch (error) {
       if (request.reportOnly) {
@@ -113,18 +122,15 @@ export function driveSync<T>(traversal: Traversal<T>): T {
   return step.value
 }
 /** Caller-owned async execution; each request carries its own index and explicit operation bound. */
-async function driveAsync<T>(traversal: Traversal<T>, git: Pick<Git, "run">, timeoutMs: number): Promise<T> {
+export async function driveAsync<T>(traversal: Traversal<T>, git: Pick<Git, "run">, timeoutMs: number): Promise<T> {
   let step = traversal.next()
   while (!step.done) {
     const request = step.value
     try {
-      const result = await git.run(
-        request.cwd,
-        request.args,
-        true,
-        timeoutMs,
-        request.indexFile === undefined ? undefined : { env: { GIT_INDEX_FILE: request.indexFile } },
-      )
+      const result = await git.run(request.cwd, request.args, true, request.timeoutMs ?? timeoutMs, {
+        ...(request.indexFile === undefined ? {} : { env: { GIT_INDEX_FILE: request.indexFile } }),
+        ...(request.stdin === undefined ? {} : { stdin: request.stdin }),
+      })
       step = traversal.next({ status: result.code, stdout: result.stdout, stderr: result.stderr.trim() })
     } catch (error) {
       if (request.reportOnly) {
@@ -713,9 +719,9 @@ function* statusRepository(
           // held by compared refs on its remote, read from that remote now, the empty
           // checkout really does hold nothing. One predicate decides this here and in removal's `modules/`
           // inventory. A store or remote that cannot be read is still a problem, never "holds nothing".
-          let value: ReturnType<typeof moduleStoreValue>
+          let value: ReturnType<typeof moduleStoreValue> extends Traversal<infer T> ? T : never
           try {
-            value = moduleStoreValue(module.dir)
+            value = yield* moduleStoreValue(module.dir)
           } catch (error) {
             submoduleProblems.push({
               kind: "repository-not-consulted",
