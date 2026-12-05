@@ -22,7 +22,7 @@
  * index, a failed git command, an unwritable sidecar or a cap hit is `unknown`; a root OID the
  * component's own store no longer carries is a violated condition.
  */
-import { spawnSync } from "node:child_process"
+import { spawnNativeGitSync } from "./native-git.ts"
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { isAbsolute, join, relative, sep } from "node:path"
 import { alternateEntries } from "./alternates.ts"
@@ -273,7 +273,7 @@ export function defaultGitRun(args: readonly string[], options: GitRunOptions = 
   // spawnSync requires a non-negative integer and treats 0 as "no timeout"; clamp to >=1 ms so a
   // zero or fractional bound still kills a hung child instead of throwing or disarming the guard.
   const timeoutMs = options.timeoutMs === undefined ? undefined : Math.max(1, Math.ceil(options.timeoutMs))
-  const result = spawnSync(options.executable ?? "git", [...args], {
+  const result = spawnNativeGitSync(options.executable ?? "git", args, {
     encoding: "utf8",
     maxBuffer: 1 << 30,
     ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),

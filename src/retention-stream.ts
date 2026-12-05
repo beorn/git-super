@@ -12,7 +12,8 @@
  * existing sidecar, or an unwritable directory raises, and the caller maps that to `unknown`
  * with no partial certificate.
  */
-import { spawn } from "node:child_process"
+import { spawnNativeGit } from "./native-git.ts"
+import { cleanGitRepositoryEnvironment } from "./git.ts"
 import { createHash } from "node:crypto"
 import { createReadStream } from "node:fs"
 import {
@@ -696,13 +697,14 @@ export function createGitLineStream(options: GitLineFramerOptions = {}): GitLine
  * settles, so a supervised host can share the framing without spawning anything.
  */
 export function gitLineStream(args: readonly string[], options: GitStreamOptions = {}): GitLineStream {
-  const child = spawn(options.executable ?? "git", [...args], {
+  const child = spawnNativeGit(options.executable ?? "git", args, {
     stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     ...(options.killSignal === undefined ? {} : { killSignal: options.killSignal }),
     env: options.env ?? {
-      PATH: process.env.PATH ?? "",
-      HOME: process.env.HOME ?? "",
+      ...(process.env.GIT_SUPER_AUTH_POLICY === undefined
+        ? { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" }
+        : cleanGitRepositoryEnvironment()),
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_TERMINAL_PROMPT: "0",
       GIT_OPTIONAL_LOCKS: "0",

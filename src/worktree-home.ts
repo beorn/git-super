@@ -4,7 +4,7 @@
  * the package barrel reaches every git-super module, and a supervisor measuring that closure restarted km-daemon
  * on git-super changes it never runs. Node built-ins only. worktree-add.ts re-exports everything here unchanged.
  */
-import { spawnSync } from "node:child_process"
+import { spawnNativeGitSync } from "./native-git.ts"
 import { existsSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 
@@ -102,7 +102,7 @@ interface GitProbe {
 }
 
 function gitProbe(repo: string, args: readonly string[]): GitProbe {
-  const result = spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" })
+  const result = spawnNativeGitSync("git", ["-C", repo, ...args], { encoding: "utf8" })
   return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" }
 }
 

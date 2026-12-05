@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process"
+import { spawnNativeGitSync } from "./native-git.ts"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { accessSync, constants, lstatSync, readdirSync, statSync } from "node:fs"
 import { delimiter, isAbsolute } from "node:path"
@@ -85,6 +85,9 @@ export function cleanGitEnvironment(environment: NodeJS.ProcessEnv = process.env
     ...Object.fromEntries(
       Object.entries(environment).filter(([key, value]) => value !== undefined && !key.startsWith("GIT_")),
     ),
+    ...(environment.GIT_SUPER_AUTH_POLICY === undefined
+      ? {}
+      : { GIT_SUPER_AUTH_POLICY: environment.GIT_SUPER_AUTH_POLICY }),
     KM_NO_AUTO_SUBMODULE_UPDATE: "1",
   }
 }
@@ -169,7 +172,7 @@ export function tryGit(cwd: string, args: readonly string[], indexFile?: string,
   const env = cleanGitRepositoryEnvironment()
   if (indexFile !== undefined) env.GIT_INDEX_FILE = indexFile
   const timeoutMs = executionEnvironment.getStore()?.timeoutMs
-  const result = spawnSync("git", ["-C", cwd, ...args], {
+  const result = spawnNativeGitSync("git", ["-C", cwd, ...args], {
     encoding: "utf8",
     env,
     maxBuffer: 64 * 1024 * 1024,

@@ -14,7 +14,7 @@ import {
   rmSync,
   statSync,
 } from "node:fs"
-import { spawn } from "node:child_process"
+import { replaceWithNativeGit, spawnNativeGit } from "./native-git.ts"
 import type { Readable } from "node:stream"
 import { constants as osConstants, tmpdir } from "node:os"
 import { delimiter, join, resolve } from "node:path"
@@ -22,6 +22,14 @@ import { fileURLToPath } from "node:url"
 import { fullJitter } from "@bearly/pacing"
 import { shellQuote } from "./shell-command.ts"
 import { gitLineStream, type GitLineStream } from "./retention-stream.ts"
+
+export {
+  gitAuthenticationEnvironment,
+  gitAuthenticationTransportUrl,
+  inspectGitAuthentication,
+  preflightGitAuthentication,
+  type GitAuthCure,
+} from "./git-authentication.ts"
 
 export {
   assertStreamComplete,
@@ -85,7 +93,7 @@ function spawnGit(
   },
 ) {
   options.signal?.throwIfAborted()
-  const child = spawn(options.executable ?? nativeGitExecutable(options.env.PATH), [...args], {
+  const child = spawnNativeGit(options.executable ?? nativeGitExecutable(options.env.PATH), args, {
     env: options.env,
     stdio: [options.stdin, "pipe", "pipe"],
     ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -170,7 +178,7 @@ export async function delegateNativeGit(
       throw new Error(`git-super: Bun ${Bun.version} lacks process.execve; use Bun >=1.3.14 for native Git delegation`)
     }
     const executable = nativeGitExecutable(env.PATH)
-    process.execve(executable, [executable, ...args], env)
+    replaceWithNativeGit(executable, args, env)
   }
   // In-process CLI consumers retain their process and supply the output sinks.
   const child = spawnGit(args, { env, stdin: "inherit" })

@@ -25,7 +25,7 @@ import { lstat, open, readdir, readlink, realpath, rmdir, stat, unlink } from "n
 import { createExclusive, DEFAULT_MUTATION_LOCK_WAIT_MS, reapStaleWriterLease } from "./exclusive.ts"
 import { tryAcquireFlock, type FlockHandle } from "@bearly/flock"
 import { fileLockHolders, formatLockHolders } from "@bearly/flock/holders"
-import { spawnSync } from "node:child_process"
+import { spawnNativeGitSync } from "./native-git.ts"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { classifyExcludedPath, inspectExcludedCheckout, superStatus, type SuperStatusResult } from "./status.ts"
 import { driveAsync, driveSync, statusWithGit, type Traversal } from "./status-traversal.ts"
@@ -454,7 +454,7 @@ export async function assertExcludedRemovalCustody(
  */
 export interface RehomeBorrowersOptions {
   readonly repackTimeoutMs?: number
-  readonly spawn?: typeof spawnSync
+  readonly spawn?: typeof spawnNativeGitSync
 }
 
 /** Protected roots are pruned before entry, including symlinks. */
@@ -715,7 +715,7 @@ async function rehomeBorrowerCandidates(
           const subGitDir = dirname(objectsDir)
           const subRel = relative(candidateModules, subGitDir)
           const timeoutMs = options?.repackTimeoutMs ?? 120_000
-          const runSpawn = options?.spawn ?? spawnSync
+          const runSpawn = options?.spawn ?? spawnNativeGitSync
           const repacked = runSpawn("git", ["--git-dir", subGitDir, "repack", "-a", "-d"], {
             encoding: "utf8",
             timeout: timeoutMs,
