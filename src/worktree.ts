@@ -2759,6 +2759,24 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             }
           }
           children = await captureLinkedChildren(resolvedPath, gitDir, removeOptions.excludedSubmodules ?? [])
+          // Retention verification releases the root writer. A checkout added or moved while it was released
+          // has no admission evidence from the earlier census, so keep the root and its administration intact.
+          const knownNested = new Map(nestedObservations.map((entry) => [entry.path, entry]))
+          const lateNested = [
+            ...children.map((child) => ({ path: child.path, sha: child.tip, insideRoot: true })),
+            ...(await nestedComponentCheckouts(resolvedPath, gitDir)),
+          ]
+          for (const entry of lateNested) {
+            const observed = knownNested.get(entry.path)
+            if (
+              !entry.insideRoot ||
+              observed === undefined ||
+              observed.sha !== entry.sha ||
+              observed.disposition === "deleted"
+            ) {
+              throw new Error(`${entry.path}: nested checkout identity changed after holder census; root worktree kept`)
+            }
+          }
           await admitCaller()
 
           // Target-only two-phase removal (#27551, CTO ruling beadc3d2):

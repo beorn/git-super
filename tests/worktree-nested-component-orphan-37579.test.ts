@@ -247,6 +247,30 @@ describe("#37579 nested component worktree outside the removed parent", () => {
     }
   })
 
+  it("preserves a checkout registered after the holder census", async () => {
+    const root = await mkdtemp(join(canonicalTmpdir(), "git-super-40869-new-checkout-"))
+    try {
+      const { fixture, target } = nestedFixture(root)
+      const newCheckout = join(target, "late-child")
+      const excludes = join(root, "fixture-excludes")
+      writeFileSync(excludes, "/late-child/\n")
+      git(target, "config", "core.excludesFile", excludes)
+      const store = createGitWorktreeStore({ repo: fixture.product, gitProcess: createLocalGitProcess() })
+      await expect(
+        store.remove(target, {
+          beforeRemove: async () => {
+            git(join(target, "packages/alpha"), "worktree", "add", "--detach", newCheckout, "HEAD")
+          },
+        }),
+      ).rejects.toThrow(`${newCheckout}: nested checkout identity changed after holder census`)
+      expect(existsSync(join(target, ".git"))).toBe(true)
+      expect(existsSync(join(newCheckout, ".git"))).toBe(true)
+    } finally {
+      // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root.
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it("removes a clean component worktree whose own checkout carries an initialized submodule", async () => {
     // 37970 / 95283a71: km and its vendors are submodules, so a km worktree registered under a landing's store
     // refuses plain `git worktree remove` with "working trees containing submodules cannot be moved or removed".
