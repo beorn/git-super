@@ -31,7 +31,9 @@ function authenticationPolicy(source: NodeJS.ProcessEnv, helper?: string): Authe
     inherited = { version: 1, mode: "refuse", helper: candidate.helper }
   }
   const selected = helper ?? inherited?.helper
-  if (selected === undefined) return undefined
+  if (selected === undefined) {
+    return undefined
+  }
   if (selected.trim() === "" || /[\r\n\0]/u.test(selected)) {
     throw new Error("git-super: authentication helper must be non-empty and single-line; value withheld")
   }
@@ -41,7 +43,9 @@ function authenticationPolicy(source: NodeJS.ProcessEnv, helper?: string): Authe
 /** Build one selected-helper policy; unconfigured callers retain their environment. */
 export function gitAuthenticationEnvironment(source: NodeJS.ProcessEnv, helper?: string): NodeJS.ProcessEnv {
   const policy = authenticationPolicy(source, helper)
-  if (policy === undefined) return source
+  if (policy === undefined) {
+    return source
+  }
   const env = Object.fromEntries(
     Object.entries(source).filter(
       ([key, value]) =>
@@ -111,7 +115,9 @@ export type GitAuthCure = Readonly<{
 
 /** Remove URL credentials before a queue-owned transport or diagnostic sees the address. */
 export function gitAuthenticationTransportUrl(url: string, env: NodeJS.ProcessEnv): string {
-  if (authenticationPolicy(env) === undefined) return url
+  if (authenticationPolicy(env) === undefined) {
+    return url
+  }
   // Preserve Git's transport spelling; URL serialisation otherwise changes local
   // paths and repository identity. SSH's usual GitHub user becomes the same
   // HTTPS transport selected by the queue's insteadOf policy.
@@ -145,7 +151,9 @@ export function inspectGitAuthentication(
     report?: (event: GitAuthCure) => void
   }>,
 ): void {
-  if (authenticationPolicy(source) === undefined) return
+  if (authenticationPolicy(source) === undefined) {
+    return
+  }
   const {
     custody,
     executable = "git",
@@ -168,7 +176,9 @@ export function inspectGitAuthentication(
   // These are local-only config/rev-parse probes. Raw output may contain
   // credentials, so it never enters the public process journal or error cause.
   const run = (args: readonly string[], detail: string, key = "config"): string => {
-    if (args[0] !== "config" && args[0] !== "rev-parse") return refuse("non-local config probe", key)
+    if (args[0] !== "config" && args[0] !== "rev-parse") {
+      return refuse("non-local config probe", key)
+    }
     let result: SpawnSyncReturns<string>
     try {
       result = spawnSync(executable, [...args], {
@@ -182,7 +192,9 @@ export function inspectGitAuthentication(
     } catch {
       return refuse(detail, key)
     }
-    if (result.error !== undefined || result.status !== 0 || result.signal !== null) return refuse(detail, key)
+    if (result.error !== undefined || result.status !== 0 || result.signal !== null) {
+      return refuse(detail, key)
+    }
     return result.stdout
   }
   const owned = new Set<string>()
@@ -201,7 +213,9 @@ export function inspectGitAuthentication(
       "config inspection",
     )
     const fields = output.split("\0")
-    if (fields.pop() !== "" || fields.length % 3 !== 0) return refuse("incomplete config inspection")
+    if (fields.pop() !== "" || fields.length % 3 !== 0) {
+      return refuse("incomplete config inspection")
+    }
     const rows: ConfigRow[] = []
     for (let index = 0; index < fields.length; index += 3) {
       const [scope, origin, entry] = fields.slice(index, index + 3)
@@ -219,8 +233,9 @@ export function inspectGitAuthentication(
     return rows
   }
   const repaired = (row: ConfigRow): Readonly<{ key: string; value: string }> | undefined => {
-    if (/^credential\./iu.test(row.key) || /^http(?:\..*)?\.(?:extraheader|proactiveauth|emptyauth)$/iu.test(row.key))
+    if (/^credential\./iu.test(row.key) || /^http(?:\..*)?\.(?:extraheader|proactiveauth|emptyauth)$/iu.test(row.key)) {
       return undefined
+    }
     const rewrite = /^url\.(.*)\.(pushinsteadof|insteadof)$/iu
     return {
       key: row.key.replace(
@@ -236,21 +251,33 @@ export function inspectGitAuthentication(
   const changes = new Map<string, { file: string; key: string; rows: ConfigRow[] }>()
   const rows = read()
   for (const row of rows) {
-    if (row.scope !== "local" && row.scope !== "worktree") continue
+    if (row.scope !== "local" && row.scope !== "worktree") {
+      continue
+    }
     const clean = repaired(row)
-    if (clean !== undefined && clean.key === row.key && clean.value === row.value) continue
+    if (clean !== undefined && clean.key === row.key && clean.value === row.value) {
+      continue
+    }
     const key = safeConfigKey(row.key)
-    if (custody === "author") return refuse(`author-config ${key}`, key)
-    if (!row.origin.startsWith("file:")) return refuse(`unowned ${key}`, key)
+    if (custody === "author") {
+      return refuse(`author-config ${key}`, key)
+    }
+    if (!row.origin.startsWith("file:")) {
+      return refuse(`unowned ${key}`, key)
+    }
     const file = resolve(repo, row.origin.slice(5))
-    if (!owned.has(file)) return refuse(`included ${key}`, key)
+    if (!owned.has(file)) {
+      return refuse(`included ${key}`, key)
+    }
     let symlink: boolean
     try {
       symlink = lstatSync(file).isSymbolicLink()
     } catch {
       return refuse(`unowned ${key}`, key)
     }
-    if (symlink) return refuse(`symlinked ${key}`, key)
+    if (symlink) {
+      return refuse(`symlinked ${key}`, key)
+    }
     changes.set(`${file}\0${row.key}`, {
       file,
       key: row.key,
@@ -269,7 +296,9 @@ export function inspectGitAuthentication(
     report({ repo, key, outcome: "cured" })
   }
   for (const row of read()) {
-    if (row.scope !== "local" && row.scope !== "worktree") continue
+    if (row.scope !== "local" && row.scope !== "worktree") {
+      continue
+    }
     const clean = repaired(row)
     if (clean === undefined || clean.key !== row.key || clean.value !== row.value) {
       return refuse(`verification of ${safeConfigKey(row.key)}`, row.key)
@@ -286,13 +315,20 @@ function gitTarget(argv: readonly string[], initialCwd: string, initialGitDir?: 
     const argument = argv[index] as string
     const separated = ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(argument)
     const value = separated ? argv[index + 1] : undefined
-    if (separated && value === undefined)
+    if (separated && value === undefined) {
       throw new Error(`git-super: Git ${argument} requires a value before config preflight`)
-    if (argument === "-C" && value !== "") cwd = resolve(cwd, value as string)
-    else if (argument.startsWith("-C") && argument.length > 2) cwd = resolve(cwd, argument.slice(2))
-    else if (argument === "--git-dir") gitDir = value
-    else if (argument.startsWith("--git-dir=")) gitDir = argument.slice("--git-dir=".length)
-    else if (argument === "--bare") gitDir = "."
+    }
+    if (argument === "-C" && value !== "") {
+      cwd = resolve(cwd, value as string)
+    } else if (argument.startsWith("-C") && argument.length > 2) {
+      cwd = resolve(cwd, argument.slice(2))
+    } else if (argument === "--git-dir") {
+      gitDir = value
+    } else if (argument.startsWith("--git-dir=")) {
+      gitDir = argument.slice("--git-dir=".length)
+    } else if (argument === "--bare") {
+      gitDir = "."
+    }
     index += separated ? 2 : 1
   }
   const command = argv[index]
@@ -319,11 +355,14 @@ export function preflightGitAuthentication(
     report?: (event: GitAuthCure) => void
   }>,
 ): NodeJS.ProcessEnv {
-  if (authenticationPolicy(options.env) === undefined) return options.env
+  if (authenticationPolicy(options.env) === undefined) {
+    return options.env
+  }
   const env: NodeJS.ProcessEnv = { ...gitAuthenticationEnvironment(options.env), GIT_NO_LAZY_FETCH: "1" }
   // Native callers already selected these values explicitly after cleaning
   // ambient routing. Recompiling authentication must retain their private
-  // repository/index/object context and bounded-read controls.
+  // repository/index/object context, commit identity, bounded-read controls,
+  // and supervision of descendant processes.
   for (const key of [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -334,8 +373,28 @@ export function preflightGitAuthentication(
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_NO_REPLACE_OBJECTS",
     "GIT_OPTIONAL_LOCKS",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+    "GIT_SUPER_APPLY_GROUPS",
+    "GIT_SUPER_PHASE",
   ]) {
-    if (options.env[key] !== undefined) env[key] = options.env[key]
+    if (options.env[key] !== undefined) {
+      env[key] = options.env[key]
+    }
+  }
+  // Git treats this environment allow-list as stronger than protocol.*.allow.
+  // Keep private callers' restrictions (including an empty deny-all list), but
+  // never let one re-enable the SSH or external-command routes policy denies.
+  if (options.env.GIT_ALLOW_PROTOCOL !== undefined) {
+    env.GIT_ALLOW_PROTOCOL = options.env.GIT_ALLOW_PROTOCOL.split(":")
+      .filter((protocol) => !/^(?:ssh|ext)$/iu.test(protocol))
+      .join(":")
   }
   const target = gitTarget(args, options.cwd, options.env.GIT_DIR)
   if (target.remote) {

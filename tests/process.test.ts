@@ -34,10 +34,86 @@ import { advanceRepository, canonicalTmpdir, createRepository, git } from "./fix
 const roots: string[] = []
 
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+  for (const root of roots.splice(0)) {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 describe("GitProcess", () => {
+  // Accepted requirement: rebuilding authentication retains explicit native execution context.
+  // Existing auth tests assert refusal, but cannot detect lost identity/backstop fields or a relaxed protocol ban.
+  test("authentication policy retains private execution context and protocol denial", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-auth-context-"))
+    roots.push(root)
+    const repo = join(root, "repo")
+    createRepository(repo, "local.txt", "local objects\n")
+    const records = join(root, "calls.jsonl")
+    const objects = join(root, "private-objects")
+    mkdirSync(objects)
+    const context = {
+      GIT_INDEX_FILE: join(root, "private-index"),
+      GIT_OBJECT_DIRECTORY: objects,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: join(repo, ".git", "objects"),
+      GIT_AUTHOR_NAME: "Projection Author",
+      GIT_AUTHOR_EMAIL: "author@example.test",
+      GIT_AUTHOR_DATE: "2001-02-03T04:05:06Z",
+      GIT_COMMITTER_NAME: "Projection Committer",
+      GIT_COMMITTER_EMAIL: "committer@example.test",
+      GIT_COMMITTER_DATE: "2001-02-03T04:05:07Z",
+      GIT_GRAFT_FILE: join(root, "no-grafts"),
+      GIT_REPLACE_REF_BASE: "refs/private-replace/",
+      GIT_SUPER_PHASE: "refresh",
+      GIT_ALLOW_PROTOCOL: "",
+    }
+    writeFileSync(context.GIT_GRAFT_FILE, "")
+    const keys = [...Object.keys(context), "GIT_SUPER_APPLY_GROUPS"]
+    writeFileSync(
+      join(root, "git"),
+      `#!${process.execPath}\nimport { appendFileSync } from "node:fs"\n` +
+        `appendFileSync(${JSON.stringify(records)}, JSON.stringify({ args: process.argv.slice(2), context: Object.fromEntries(${JSON.stringify(keys)}.map(key => [key, process.env[key] ?? null])) }) + "\\n")\n` +
+        `const child = Bun.spawnSync([${JSON.stringify(processPort.nativeGitExecutable())}, ...process.argv.slice(2)], { env: process.env, stdin: "inherit", stdout: "inherit", stderr: "inherit" })\nprocess.exit(child.exitCode)\n`,
+      { mode: 0o755 },
+    )
+    const runner = createLocalGitProcess({
+      ...process.env,
+      PATH: `${root}${delimiter}${process.env.PATH ?? ""}`,
+      GIT_SUPER_AUTH_POLICY: JSON.stringify({ version: 1, helper: "!exit 99", mode: "refuse" }),
+    })
+    const local = await runner.run({
+      repo,
+      args: ["var", "GIT_AUTHOR_IDENT"],
+      env: context,
+      backstopMs: 10_000,
+    })
+    const denied = await runner.run({ repo, args: ["ls-remote", repo, "HEAD"], env: context })
+    const calls = readFileSync(records, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { args: string[]; context: Record<string, string | null> })
+    const observed = calls.find((call) => call.args.includes("GIT_AUTHOR_IDENT"))?.context
+    expect.soft(local.code, local.stderr).toBe(0)
+    expect.soft(local.stdout).toContain("Projection Author <author@example.test>")
+    expect.soft(observed).toMatchObject(context)
+    expect.soft(observed?.GIT_SUPER_APPLY_GROUPS).toMatch(/git-super-apply-groups-[^/]+\/groups$/u)
+    expect.soft(denied.code, denied.stderr).not.toBe(0)
+    expect.soft(denied.stderr).toContain("transport 'file' not allowed")
+    // GIT_ALLOW_PROTOCOL overrides protocol.*.allow in native Git. Even an
+    // explicit allow-list must not reopen SSH/ext. The SSH command is inert if
+    // this regresses, and the ext command is false: neither fixture can connect.
+    for (const [protocol, remote] of [
+      ["ssh", "ssh://example.invalid/repo"],
+      ["ext", "ext::false"],
+    ] as const) {
+      const result = await runner.run({
+        repo,
+        args: ["ls-remote", remote, "HEAD"],
+        env: { ...context, GIT_ALLOW_PROTOCOL: "ssh:ext", GIT_SSH_COMMAND: "false" },
+      })
+      expect.soft(result.code, result.stderr).not.toBe(0)
+      expect.soft(result.stderr).toContain(`transport '${protocol}' not allowed`)
+    }
+  })
+
   // Accepted requirement: an explicit authentication policy judges the actual Git target at each transport,
   // including a component selected by -C. Existing environment tests cannot detect a later local config change.
   test.each(["component", "bare"] as const)(
@@ -92,16 +168,24 @@ describe("GitProcess", () => {
         rmSync(transport, { force: true })
         const invoke = async (): Promise<{ code: number; stdout: string; stderr: string }> => {
           try {
-            if (mode === "capture") return await runner.run({ repo: product, args })
+            if (mode === "capture") {
+              return await runner.run({ repo: product, args })
+            }
             if (mode === "stream") {
               const stream = runner.stream?.({ repo: product, args, maxLines: 4, timeoutMs: 5_000 })
-              if (stream === undefined) throw new Error("selected Git process has no stream")
+              if (stream === undefined) {
+                throw new Error("selected Git process has no stream")
+              }
               let stdout = ""
-              for await (const line of stream.lines) stdout += `${line}\n`
+              for await (const line of stream.lines) {
+                stdout += `${line}\n`
+              }
               const outcome = await stream.outcome
               return { code: outcome.code ?? 1, stdout, stderr: outcome.stderr }
             }
-            if (mode === "sync") return defaultGitRun(["-C", product, ...args], { env, executable })
+            if (mode === "sync") {
+              return defaultGitRun(["-C", product, ...args], { env, executable })
+            }
             const child = Bun.spawnSync(
               [process.execPath, join(import.meta.dirname, "../bin/git-super"), "-C", product, ...args],
               {
@@ -137,7 +221,9 @@ describe("GitProcess", () => {
     for (const file of readdirSync(sourceRoot, { recursive: true, encoding: "utf8" }).filter((name) =>
       /\.tsx?$/u.test(name),
     )) {
-      if (file === native) continue
+      if (file === native) {
+        continue
+      }
       const source = ts.createSourceFile(
         file,
         readFileSync(join(sourceRoot, file), "utf8"),
@@ -150,20 +236,23 @@ describe("GitProcess", () => {
           !ts.isImportDeclaration(statement) ||
           !ts.isStringLiteral(statement.moduleSpecifier) ||
           !["node:child_process", "child_process"].includes(statement.moduleSpecifier.text)
-        )
+        ) {
           continue
+        }
         const bindings = statement.importClause?.namedBindings
         if (statement.importClause?.name !== undefined || bindings === undefined || !ts.isNamedImports(bindings)) {
           violations.push(`${file}: unclassified child_process import`)
           continue
         }
-        for (const specifier of bindings.elements)
+        for (const specifier of bindings.elements) {
           imports.set(specifier.name.text, specifier.propertyName?.text ?? specifier.name.text)
+        }
       }
       const calls: ts.CallExpression[] = []
       const visit = (node: ts.Node): void => {
-        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && imports.has(node.expression.text))
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && imports.has(node.expression.text)) {
           calls.push(node)
+        }
         ts.forEachChild(node, visit)
       }
       visit(source)
@@ -173,17 +262,21 @@ describe("GitProcess", () => {
           ["submodules.ts", "worktree.ts"].includes(file) &&
           operation === "spawnSync" &&
           call.arguments[0]?.getText(source) === "process.execPath"
-        )
+        ) {
           continue
+        }
         if (file === "git-authentication.ts" && operation === "spawnSync") {
           let owner: ts.Node | undefined = call.parent
-          while (owner !== undefined && !ts.isArrowFunction(owner)) owner = owner.parent
+          while (owner !== undefined && !ts.isArrowFunction(owner)) {
+            owner = owner.parent
+          }
           if (owner !== undefined && ts.isVariableDeclaration(owner.parent) && ts.isIdentifier(owner.parent.name)) {
             const helper = owner.parent.name.text
             const localCalls: ts.CallExpression[] = []
             const localVisit = (node: ts.Node): void => {
-              if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === helper)
+              if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === helper) {
                 localCalls.push(node)
+              }
               ts.forEachChild(node, localVisit)
             }
             localVisit(source)
@@ -194,8 +287,9 @@ describe("GitProcess", () => {
                 const verb = argv !== undefined && ts.isArrayLiteralExpression(argv) ? argv.elements[0] : undefined
                 return verb !== undefined && ts.isStringLiteral(verb) && ["config", "rev-parse"].includes(verb.text)
               })
-            )
+            ) {
               continue
+            }
           }
         }
         violations.push(`${file}:${source.getLineAndCharacterOfPosition(call.getStart()).line + 1}: ${operation}`)
@@ -260,9 +354,13 @@ describe("GitProcess", () => {
       const selected = createLocalGitProcess(selectedEnvironment)
       expect(selected.stream).toBeTypeOf("function")
       const stream = selected.stream?.({ repo: root, args: ["version"], maxLines: 4, framing: "nul" })
-      if (stream === undefined) throw new Error("local Git process did not expose its bounded stream")
+      if (stream === undefined) {
+        throw new Error("local Git process did not expose its bounded stream")
+      }
       const lines: string[] = []
-      for await (const line of stream.lines) lines.push(line)
+      for await (const line of stream.lines) {
+        lines.push(line)
+      }
       await expect(stream.outcome).resolves.toMatchObject({ code: 0, timedOut: false, capped: false })
       expect(lines).toEqual(["selected-environment|absent|absent|absent\0", "second\0"])
     } finally {
@@ -279,7 +377,9 @@ describe("GitProcess", () => {
     const directory = join(root, "objects")
     mkdirSync(directory)
     const invalidPaths = [join(root, `delimiter${delimiter}objects`), join(root, "line\nobjects")]
-    for (const path of invalidPaths) mkdirSync(path)
+    for (const path of invalidPaths) {
+      mkdirSync(path)
+    }
     for (const objects of [
       { directory: "relative-objects" },
       { directory: join(root, "missing") },
@@ -376,7 +476,9 @@ describe("GitProcess", () => {
     const alternate = join(root, "public-alternate")
     const decoy = join(root, "decoy")
     renameSync(join(repo, ".git", "objects"), alternate)
-    for (const path of [primary, decoy, join(repo, ".git", "objects")]) mkdirSync(path)
+    for (const path of [primary, decoy, join(repo, ".git", "objects")]) {
+      mkdirSync(path)
+    }
     const entered = join(root, "entered.json")
     const release = join(root, "release")
     const fixture = join(root, "pause.ts")
@@ -411,7 +513,9 @@ while (!existsSync(${JSON.stringify(release)})) {
     })
     try {
       const deadline = Date.now() + 2000
-      while (!existsSync(entered) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 1))
+      while (!existsSync(entered) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 1))
+      }
       expect(existsSync(entered), "Native Git did not reach the cancellation fixture").toBe(true)
       expect(JSON.parse(readFileSync(entered, "utf8"))).toEqual({
         directory: primary,
@@ -511,7 +615,9 @@ process.exitCode = 19
               )
             : undefined
         if (protocol) {
-          if (typeof fd !== "number") throw new Error("Test did not open the requested control descriptor")
+          if (typeof fd !== "number") {
+            throw new Error("Test did not open the requested control descriptor")
+          }
           writeSync(fd, JSON.stringify({ version: 1, token: "native-fd-token" }) + "\n")
         }
         const [code, stdout, stderr, controlBytes] = await Promise.all([
@@ -574,7 +680,9 @@ process.exitCode = 19
       },
     )
     const fd = child.stdio[3]
-    if (typeof fd !== "number") throw new Error("Test did not open the requested control descriptor")
+    if (typeof fd !== "number") {
+      throw new Error("Test did not open the requested control descriptor")
+    }
     writeSync(fd, JSON.stringify({ version: 1, token: "large-index" }) + "\n")
     const stderr = new Response(child.stderr).text()
     const control = await new Response(Bun.file(fd).stream()).text()
@@ -584,7 +692,9 @@ process.exitCode = 19
     let bytes = 0
     for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
       // A nonblocking writer can drop output and exit while the reader waits.
-      if (bytes === 0) await Promise.race([child.exited, Bun.sleep(100)])
+      if (bytes === 0) {
+        await Promise.race([child.exited, Bun.sleep(100)])
+      }
       bytes += chunk.value.byteLength
       hash.update(chunk.value)
     }
@@ -626,7 +736,9 @@ process.exitCode = 19
       },
     )
     const fd = child.stdio[3]
-    if (typeof fd !== "number") throw new Error("Test did not open the requested control descriptor")
+    if (typeof fd !== "number") {
+      throw new Error("Test did not open the requested control descriptor")
+    }
     const control = new Response(Bun.file(fd).stream()).text()
     writeSync(fd, JSON.stringify({ version: 1, token: "launch-failure" }) + "\n")
     const [code, stdout, stderr, frames] = await Promise.all([
@@ -660,7 +772,9 @@ process.exitCode = 19
       },
     )
     const fd = child.stdio[3]
-    if (typeof fd !== "number") throw new Error("Test did not open the requested control descriptor")
+    if (typeof fd !== "number") {
+      throw new Error("Test did not open the requested control descriptor")
+    }
     const control = new Response(Bun.file(fd).stream()).text()
     // The test owns delivery: macOS sockets can return a short write or
     // EAGAIN before the child begins reading. Bound backpressure handling so
@@ -670,14 +784,21 @@ process.exitCode = 19
       try {
         const count = await new Promise<number>((resolve, reject) => {
           write(fd, greeting, offset, greeting.length - offset, null, (error, count) => {
-            if (error !== null) reject(error)
-            else resolve(count)
+            if (error !== null) {
+              reject(error)
+            } else {
+              resolve(count)
+            }
           })
         })
-        if (count === 0) throw new Error(`Control fixture wrote zero bytes at ${offset}`)
+        if (count === 0) {
+          throw new Error(`Control fixture wrote zero bytes at ${offset}`)
+        }
         offset += count
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EAGAIN" || Date.now() >= deadline) throw error
+        if ((error as NodeJS.ErrnoException).code !== "EAGAIN" || Date.now() >= deadline) {
+          throw error
+        }
         await new Promise((resolve) => setTimeout(resolve, 1))
       }
     }
@@ -689,7 +810,9 @@ process.exitCode = 19
     ])
     expect({ code, stdout, frames }).toEqual({ code: 1, stdout: "", frames: "" })
     expect(stderr).toContain("git-super: control descriptor 3")
-    if (label === "oversized greeting") expect(stderr).toContain("greeting exceeds the 65536-byte limit")
+    if (label === "oversized greeting") {
+      expect(stderr).toContain("greeting exceeds the 65536-byte limit")
+    }
   })
 
   test("a second greeting after readiness is a visible protocol defect", async () => {
@@ -735,20 +858,26 @@ process.exitCode = 23
       },
     )
     const fd = child.stdio[3]
-    if (typeof fd !== "number") throw new Error("Test did not open the requested control descriptor")
+    if (typeof fd !== "number") {
+      throw new Error("Test did not open the requested control descriptor")
+    }
     const reader = Bun.file(fd).stream().getReader()
     const greeting = JSON.stringify({ version: 1, token: "duplicate" }) + "\n"
     writeSync(fd, greeting)
     let frames = ""
     while (!frames.includes("\n")) {
       const next = await reader.read()
-      if (next.done) throw new Error("Producer closed before readiness")
+      if (next.done) {
+        throw new Error("Producer closed before readiness")
+      }
       frames += Buffer.from(next.value).toString()
     }
     expect(JSON.parse(frames)).toEqual({ version: 1, token: "duplicate", ready: true })
     try {
       const deadline = Date.now() + 2_000
-      while (!existsSync(entered) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 1))
+      while (!existsSync(entered) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 1))
+      }
       expect(existsSync(entered), "Producer never reached the blocking hook").toBe(true)
       writeSync(fd, greeting)
     } finally {
@@ -756,7 +885,9 @@ process.exitCode = 23
     }
     while (true) {
       const next = await reader.read()
-      if (next.done) break
+      if (next.done) {
+        break
+      }
       frames += Buffer.from(next.value).toString()
     }
     reader.releaseLock()
@@ -818,7 +949,9 @@ process.exitCode = 23
       },
     )
     const fd = child.stdio[3]
-    if (typeof fd !== "number") throw new Error("Test did not open the requested control descriptor")
+    if (typeof fd !== "number") {
+      throw new Error("Test did not open the requested control descriptor")
+    }
     const control = new Response(Bun.file(fd).stream()).text()
     writeSync(fd, JSON.stringify({ version: 1, token: "hook-refusal" }) + "\n")
     const [code, stdout, stderr, frames] = await Promise.all([
