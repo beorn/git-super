@@ -30,6 +30,44 @@ function nestedFixture(root: string) {
 }
 
 describe("#37579 nested component worktree outside the removed parent", () => {
+  it.each(["cwd", "open file"] as const)(
+    "preserves both checkouts when a process holds the external %s",
+    async (source) => {
+      const root = await mkdtemp(join(canonicalTmpdir(), "git-super-40869-live-"))
+      try {
+        const { fixture, target, external } = nestedFixture(root)
+        // The external checkout is clean in both cases: an open descriptor is not a Git change.
+        const openFile =
+          source === "open file" ? `require("node:fs").openSync(${JSON.stringify(join(external, ".git"))}, "r");` : ""
+        const holder = Bun.spawn(
+          [process.execPath, "-e", `${openFile} console.log("ready"); setInterval(() => {}, 1000);`],
+          { cwd: source === "cwd" ? external : root, stdout: "pipe", stderr: "inherit" },
+        )
+        try {
+          const reader = holder.stdout.getReader()
+          try {
+            const ready = await reader.read()
+            expect(new TextDecoder().decode(ready.value)).toContain("ready")
+          } finally {
+            reader.releaseLock()
+          }
+          const store = createGitWorktreeStore({ repo: fixture.product, gitProcess: createLocalGitProcess() })
+          const removal = store.remove(target)
+          await expect(removal).rejects.toThrow(external)
+          await expect(removal).rejects.toThrow(String(holder.pid))
+          expect(existsSync(join(target, ".git"))).toBe(true)
+          expect(existsSync(join(external, ".git"))).toBe(true)
+        } finally {
+          holder.kill()
+          await holder.exited
+        }
+      } finally {
+        // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root.
+        await rm(root, { recursive: true, force: true })
+      }
+    },
+  )
+
   it("removes a clean component worktree whose HEAD the component store still keeps", async () => {
     const root = await mkdtemp(join(canonicalTmpdir(), "git-super-37579-clean-"))
     try {
