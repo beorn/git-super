@@ -121,8 +121,12 @@ type CapturedEnrollment = Readonly<{
 }>
 
 function stableValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stableValue)
-  if (typeof value !== "object" || value === null) return value
+  if (Array.isArray(value)) {
+    return value.map(stableValue)
+  }
+  if (typeof value !== "object" || value === null) {
+    return value
+  }
   const object = value as Record<string, unknown>
   return Object.fromEntries(
     Object.keys(object)
@@ -185,8 +189,12 @@ async function commandResult(
     context,
     params,
   )
-  if (invocation.state === "invalid") throw invocation.error
-  if (invocation.state !== "ready") throw new Error(`git super: command invocation is ${invocation.state}`)
+  if (invocation.state === "invalid") {
+    throw invocation.error
+  }
+  if (invocation.state !== "ready") {
+    throw new Error(`git super: command invocation is ${invocation.state}`)
+  }
   return Promise.resolve(node.run(context, invocation.params as never))
 }
 
@@ -196,19 +204,28 @@ const ENRICHED_COMMANDS = new Set(["diff", "status", "merge-base", "merge", "pul
 const OWNED_WORKTREE_SUBCOMMANDS = new Set(["add", "remove", "retention", "private-store"])
 
 function inputObjects(command: string, args: readonly string[]): readonly { argument: string; object: string }[] {
-  if (command === "status") return []
-  if (command === "pull") throw new Error("implicit pull does not identify its incoming objects")
+  if (command === "status") {
+    return []
+  }
+  if (command === "pull") {
+    throw new Error("implicit pull does not identify its incoming objects")
+  }
   const operands: string[] = []
   let options = true
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]
-    if (arg === undefined) break
+    if (arg === undefined) {
+      break
+    }
     if (options && arg === "--") {
-      if (command === "diff") break // The remaining words are paths, not revisions.
+      if (command === "diff") {
+        break
+      } // The remaining words are paths, not revisions.
       options = false
     } else if (options && arg.startsWith("-")) {
-      if (["-m", "--message", "-b", "-B", "--expected-head", "--expected-branch"].includes(arg)) index += 1
-      else if (
+      if (["-m", "--message", "-b", "-B", "--expected-head", "--expected-branch"].includes(arg)) {
+        index += 1
+      } else if (
         ![
           "--quiet",
           "-q",
@@ -239,11 +256,15 @@ function inputObjects(command: string, args: readonly string[]): readonly { argu
       ) {
         throw new Error(`implicit ${command} cannot determine input objects for option '${arg}'`)
       }
-    } else operands.push(arg)
+    } else {
+      operands.push(arg)
+    }
   }
   if (command === "push") {
     const refspecs = operands.slice(1) // The first operand is Git's remote, never an object.
-    if (refspecs.length === 0) throw new Error("implicit push requires explicit source refspecs")
+    if (refspecs.length === 0) {
+      throw new Error("implicit push requires explicit source refspecs")
+    }
     return refspecs.map((argument) => {
       const object = argument.replace(/^\+/u, "").split(":")[0] ?? ""
       if (object === "" || object.includes("*")) {
@@ -252,7 +273,9 @@ function inputObjects(command: string, args: readonly string[]): readonly { argu
       return { argument, object }
     })
   }
-  if (command === "worktree") return [{ argument: operands[2] ?? "HEAD", object: operands[2] ?? "HEAD" }]
+  if (command === "worktree") {
+    return [{ argument: operands[2] ?? "HEAD", object: operands[2] ?? "HEAD" }]
+  }
   return operands.flatMap((argument) =>
     argument.split(/\.{2,3}/u).map((object) => ({ argument, object: object || "HEAD" })),
   )
@@ -269,9 +292,13 @@ function statusPathArgument(args: readonly string[]): string | undefined {
   const valueOptions = new Set(["--exclude-submodule", "--index-file"])
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index]
-    if (argument === undefined) continue
+    if (argument === undefined) {
+      continue
+    }
     if (argument.startsWith("-")) {
-      if (valueOptions.has(argument)) index += 1
+      if (valueOptions.has(argument)) {
+        index += 1
+      }
       continue
     }
     return argument
@@ -289,11 +316,17 @@ function statusPathArgument(args: readonly string[]): string | undefined {
  * cure prints the absolute toplevel the explicit call needs.
  */
 async function namesRepositoryPath(globals: readonly string[], path: string | undefined): Promise<string | undefined> {
-  if (path === undefined) return undefined
+  if (path === undefined) {
+    return undefined
+  }
   const probe = await readNativeGit([...globals, "-C", path, "rev-parse", "--show-toplevel", "--show-prefix"])
-  if (probe.code !== 0) return undefined
+  if (probe.code !== 0) {
+    return undefined
+  }
   const [toplevel, prefix] = probe.stdout.split("\n")
-  if (toplevel === undefined || (prefix ?? "").trim() !== "") return undefined
+  if (toplevel === undefined || (prefix ?? "").trim() !== "") {
+    return undefined
+  }
   return toplevel.trim()
 }
 
@@ -330,15 +363,23 @@ async function enrichedInvocation(argv: readonly string[]): Promise<readonly str
   ) {
     return argv
   }
-  if (argv[0] === "--version" || argv[0] === "-v") return undefined
-  if (ENRICHED_COMMANDS.has(argv[0] ?? "") && (argv[1] === "-h" || argv[1] === "--help")) return argv
+  if (argv[0] === "--version" || argv[0] === "-v") {
+    return undefined
+  }
+  if (ENRICHED_COMMANDS.has(argv[0] ?? "") && (argv[1] === "-h" || argv[1] === "--help")) {
+    return argv
+  }
 
   let commandIndex = 0
   while (argv[commandIndex]?.startsWith("-")) {
     const option = argv[commandIndex]
-    if (option === undefined) break
+    if (option === undefined) {
+      break
+    }
     if (["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(option)) {
-      if (argv[commandIndex + 1] === undefined) return undefined // Native Git diagnoses the missing operand.
+      if (argv[commandIndex + 1] === undefined) {
+        return undefined
+      } // Native Git diagnoses the missing operand.
       commandIndex += 2
     } else if (
       /^(?:--(?:git-dir|work-tree|namespace|config-env)=|-C.|-c.)/u.test(option) ||
@@ -360,9 +401,13 @@ async function enrichedInvocation(argv: readonly string[]): Promise<readonly str
     }
   }
   const command = argv[commandIndex]
-  if (command === undefined || !ENRICHED_COMMANDS.has(command)) return undefined
+  if (command === undefined || !ENRICHED_COMMANDS.has(command)) {
+    return undefined
+  }
   if (command === "worktree") {
-    if (!OWNED_WORKTREE_SUBCOMMANDS.has(argv[commandIndex + 1] ?? "")) return undefined
+    if (!OWNED_WORKTREE_SUBCOMMANDS.has(argv[commandIndex + 1] ?? "")) {
+      return undefined
+    }
     return argv
   }
   const globals = argv.slice(0, commandIndex)
@@ -375,7 +420,9 @@ async function enrichedInvocation(argv: readonly string[]): Promise<readonly str
     "rev-parse",
     bare.stdout === "true\n" ? "--absolute-git-dir" : "--show-toplevel",
   ])
-  if (root.code !== 0) throw new Error(`git-super: cannot locate repository for ${argv.join(" ")}\n${root.stderr}`)
+  if (root.code !== 0) {
+    throw new Error(`git-super: cannot locate repository for ${argv.join(" ")}\n${root.stderr}`)
+  }
   const repo = root.stdout.trim()
   // The refusal's cure must name a tree that actually works: the work tree the
   // caller's path names when that path is one, else the CWD repo. It named the CWD
@@ -419,8 +466,12 @@ async function enrichedInvocation(argv: readonly string[]): Promise<readonly str
     ])
     // Git's quiet verification returns 1 for an absent/non-tree object, including
     // an unborn HEAD. The actual command retains responsibility for that error.
-    if (resolved.code === 1 && resolved.stderr === "") continue
-    if (resolved.code !== 0) throw refuse(`cannot inspect argument '${argument}'\n${resolved.stderr}`)
+    if (resolved.code === 1 && resolved.stderr === "") {
+      continue
+    }
+    if (resolved.code !== 0) {
+      throw refuse(`cannot inspect argument '${argument}'\n${resolved.stderr}`)
+    }
     let hasGitlinks: boolean
     try {
       hasGitlinks = (await readCommitSubmodules(git, repo, resolved.stdout.trim())).length > 0
@@ -431,7 +482,9 @@ async function enrichedInvocation(argv: readonly string[]): Promise<readonly str
       throw refuse(`argument '${argument}' carries gitlinks against this ${context}`)
     }
   }
-  if (tree.stdout.split("\0").some((entry) => entry.startsWith("160000 "))) throw refuse("the index carries gitlinks")
+  if (tree.stdout.split("\0").some((entry) => entry.startsWith("160000 "))) {
+    throw refuse("the index carries gitlinks")
+  }
   return undefined
 }
 
@@ -447,13 +500,18 @@ export async function runCli(
   replaceProcess = false,
   ports?: Readonly<Pick<CommandContext, "gitRun" | "gitStream"> & { env?: NodeJS.ProcessEnv }>,
 ): Promise<number> {
-  if (argv[0] === "observe") argv = ["super", ...argv]
-  if (!argv[0]?.startsWith("--protocol-fd"))
+  if (argv[0] === "observe") {
+    argv = ["super", ...argv]
+  }
+  if (!argv[0]?.startsWith("--protocol-fd")) {
     return runInvocation(argv, stdout, stderr, replaceProcess, undefined, ports)
+  }
   let protocol: InvocationProtocol | undefined
   let code = 1
   try {
-    if (argv[0] !== "--protocol-fd=3") throw new Error("git-super: the control option must be --protocol-fd=3")
+    if (argv[0] !== "--protocol-fd=3") {
+      throw new Error("git-super: the control option must be --protocol-fd=3")
+    }
     protocol = await openInvocationProtocol()
     code = await runInvocation(argv.slice(1), stdout, stderr, replaceProcess, protocol, ports)
   } catch (error) {
@@ -504,7 +562,9 @@ async function runInvocation(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     stderr.write(`${message}\n`)
-    if (!delegated) await protocol?.refuse("unjudged", message)
+    if (!delegated) {
+      await protocol?.refuse("unjudged", message)
+    }
     // A refusal to select or measure exits 2, like every commandResult refusal
     // below. It must never exit 1: for merge-base that code is a measured verdict
     // ("not an ancestor"), and the post-land audit read a superproject's
@@ -1286,14 +1346,18 @@ async function runInvocation(
   try {
     await program.parseAsync(["bun", "git-super", ...argv])
   } catch (error) {
-    if (error instanceof CommanderError) return error.exitCode
+    if (error instanceof CommanderError) {
+      return error.exitCode
+    }
     throw error
   }
   if (usage !== undefined) {
     stderr.write(usage.endsWith("\n") ? usage : `${usage}\n`)
     return 2
   }
-  if (captured === undefined) return 0
+  if (captured === undefined) {
+    return 0
+  }
   const invocation = captured
 
   const globals = program.opts() as { repo: string; objectDirectory?: string; alternateObjectDirectory: string[] }
@@ -1381,7 +1445,9 @@ async function runInvocation(
     return 2
   }
 
-  if (captured.node === commands["merge-base"] && !(result as SuperIsAncestorResult).isAncestor) return 1
+  if (captured.node === commands["merge-base"] && !(result as SuperIsAncestorResult).isAncestor) {
+    return 1
+  }
   // Removal safety is a verdict, not a plain status: a scripted reaper must see clean (0), dirty (1) and
   // unknown submodule state (2) as distinct outcomes rather than a status that always succeeds. The JSON
   // result (records + submoduleProblems) is the dirty/unknown payload.
@@ -1390,7 +1456,9 @@ async function runInvocation(
     return status.submoduleProblems.length > 0 ? 2 : status.records.length > 0 ? 1 : 0
   }
   // A stopped compaction is a judgment too: a run that refused at a child must not read as success.
-  if (captured.node === commands.worktree.retention.enroll) return (result as RetentionEnrollReport).complete ? 0 : 1
+  if (captured.node === commands.worktree.retention.enroll) {
+    return (result as RetentionEnrollReport).complete ? 0 : 1
+  }
   if (captured.node === commands.worktree.retention.compact) {
     const report = result as CompactRetainedRootReport
     // A refusal before any write is reported by class and the run continues, but it is never
@@ -1401,12 +1469,16 @@ async function runInvocation(
   // against it must not read "not a candidate" as success. Same code family as `super observe`.
   if (captured.node === commands.worktree["private-store"].verify) {
     const candidate = result as PrivateStoreCandidateResult
-    if (candidate.verdict === "candidate") return 0
+    if (candidate.verdict === "candidate") {
+      return 0
+    }
     return candidate.verdict === "not-a-candidate" ? 3 : candidate.verdict === "unproven" ? 4 : 2
   }
   if (captured.node === commands.merge) {
     const merge = result as SuperMergeResult
-    if (merge.state === "updated" || merge.state === "unchanged") return 0
+    if (merge.state === "updated" || merge.state === "unchanged") {
+      return 0
+    }
     await protocol?.refuse(
       "unjudged",
       merge.detail?.message ?? `Merge in ${globals.repo} ended ${merge.state}; its outcome requires reconciliation.`,
@@ -1415,7 +1487,9 @@ async function runInvocation(
   }
   // A pull that held a signal during its apply exits for it now that its result is written (24907, 128+signal).
   const deferred = captured.node === commands.pull ? (result as GitSuperResult).deferredSignal : undefined
-  if (deferred !== undefined) return 128 + (osConstants.signals[deferred.signal] ?? 15)
+  if (deferred !== undefined) {
+    return 128 + (osConstants.signals[deferred.signal] ?? 15)
+  }
   if (
     captured.node === commands.pull ||
     captured.node === commands.push ||
@@ -1487,12 +1561,16 @@ async function writeResult(
         : (result as SuperDiffResult | SuperStatusResult | SuperIsAncestorResult).notCompared
     for (const observation of observations) {
       stderr.write(`${observation.path}: ${observation.message}\n`)
-      if (observation.remedy !== undefined) stderr.write(`${observation.remedy}\n`)
+      if (observation.remedy !== undefined) {
+        stderr.write(`${observation.remedy}\n`)
+      }
     }
   }
   if (captured.node === nodes.status) {
     const reasons = new Set((result as SuperStatusResult).offRemote?.map(({ reason }) => reason))
-    for (const reason of reasons) stderr.write(`${reason}\n`)
+    for (const reason of reasons) {
+      stderr.write(`${reason}\n`)
+    }
     for (const problem of (result as SuperStatusResult).submoduleProblems) {
       stderr.write(
         `${problem.path}: ${problem.reason}${problem.gitDir === undefined ? "" : `; Git directory ${problem.gitDir}`}\n`,
@@ -1502,7 +1580,9 @@ async function writeResult(
   if (captured.node === nodes.diff) {
     for (const entry of (result as SuperDiffResult).consultedRepositories) {
       const comparison = entry.targetComparison
-      if (comparison === undefined || (captured.json && comparison.kind === "at-target")) continue
+      if (comparison === undefined || (captured.json && comparison.kind === "at-target")) {
+        continue
+      }
       stderr.write(
         comparison.kind === "at-target"
           ? `${entry.path}: already in ${comparison.target} @ ${comparison.commit}\n`
@@ -1548,7 +1628,9 @@ async function writeResult(
     await writeReport(diff.consultedRepositories, stderr)
   } else if (captured.node === nodes.status) {
     const status = result as SuperStatusResult
-    for (const path of status.uninitializedSubmodules) stderr.write(`${path}: not checked out\n`)
+    for (const path of status.uninitializedSubmodules) {
+      stderr.write(`${path}: not checked out\n`)
+    }
     if (status.records.length > 0) {
       stdout.write(`${status.records.join(captured.nul ? "\0" : "\n")}${captured.nul ? "\0" : "\n"}`)
     }
@@ -1557,7 +1639,9 @@ async function writeResult(
     await writeReport((result as SuperIsAncestorResult).consultedRepositories, stderr)
   } else if (captured.node === nodes.merge) {
     const merge = result as SuperMergeResult
-    if (merge.commit !== undefined) stdout.write(`${merge.commit}\n`)
+    if (merge.commit !== undefined) {
+      stdout.write(`${merge.commit}\n`)
+    }
     for (const gitlink of merge.gitlinks) {
       if (
         merge.notCompared?.some((observation) => observation.path === gitlink.path && observation.reason === "excluded")
@@ -1579,7 +1663,9 @@ async function writeResult(
         )
       }
     }
-    if (merge.detail !== undefined) stderr.write(`${merge.detail.message}\n`)
+    if (merge.detail !== undefined) {
+      stderr.write(`${merge.detail.message}\n`)
+    }
   } else if (captured.node === nodes.push) {
     const push = result as GitSuperResult
     stdout.write(`${push.state}\n`)
@@ -1590,7 +1676,9 @@ async function writeResult(
         }
       }
     }
-    if (push.detail !== undefined) stderr.write(`${push.detail.message}\n`)
+    if (push.detail !== undefined) {
+      stderr.write(`${push.detail.message}\n`)
+    }
   } else if (captured.node === nodes.worktree.retention.verify) {
     const verify = result as RetentionVerifyResult
     stdout.write(`${verify.verdict}\n`)
@@ -1599,12 +1687,16 @@ async function writeResult(
     }
   } else if (captured.node === nodes.worktree.retention.audit) {
     const operation = result as GitSuperResult
-    if (operation.detail === undefined) throw new Error("retention audit returned no result detail")
+    if (operation.detail === undefined) {
+      throw new Error("retention audit returned no result detail")
+    }
     const product = operation.detail.code === "audit-pass" || operation.detail.code === "audit-incomplete"
     const sink = product ? stdout : stderr
     sink.write(`${operation.detail.message}\n`)
     for (const row of operation.repositories) {
-      if (row.detail?.code === "audit-stale") stdout.write(`${row.detail.message}\n`)
+      if (row.detail?.code === "audit-stale") {
+        stdout.write(`${row.detail.message}\n`)
+      }
     }
   } else if (captured.node === retentionRank) {
     const ranking = result as RetainedRanking
@@ -1621,7 +1713,9 @@ async function writeResult(
           "\n",
       )
     }
-    for (const row of ranking.unmeasured) stderr.write(`unmeasured ${row.reason}: ${row.entry}\n`)
+    for (const row of ranking.unmeasured) {
+      stderr.write(`unmeasured ${row.reason}: ${row.entry}\n`)
+    }
   } else if (captured.node === nodes.worktree.retention["retire-batch"]) {
     const batch = result as RetentionBatchResult
     stdout.write(
@@ -1690,11 +1784,15 @@ async function writeResult(
           `${batch.owners.unprovedList}, per-entry skips in ${batch.owners.identityUnknownList}\n`,
       )
     }
-    for (const row of batch.rows) stdout.write(`${row.outcome} ${row.entry}: ${row.reason}\n`)
+    for (const row of batch.rows) {
+      stdout.write(`${row.outcome} ${row.entry}: ${row.reason}\n`)
+    }
     for (const window of batch.windows) {
       stdout.write(`${windowLine(window)}\n`)
     }
-    if (batch.stopped !== undefined) stderr.write(`${batch.stopped}\n`)
+    if (batch.stopped !== undefined) {
+      stderr.write(`${batch.stopped}\n`)
+    }
   } else if (captured.node === retentionChunks) {
     const chunks = result as RetentionChunkResult
     stdout.write(
@@ -1704,11 +1802,17 @@ async function writeResult(
         (chunks.nextCursor === null ? "" : `; next run starts after ${basename(chunks.nextCursor)}`) +
         "\n",
     )
-    for (const row of chunks.rows) stdout.write(`${row.outcome} ${row.entry}: ${row.reason}\n`)
-    for (const chunk of chunks.chunks) {
-      for (const window of chunk.windows) stdout.write(`${windowLine(window)}\n`)
+    for (const row of chunks.rows) {
+      stdout.write(`${row.outcome} ${row.entry}: ${row.reason}\n`)
     }
-    if (chunks.stopped !== undefined) stderr.write(`${chunks.stopped}\n`)
+    for (const chunk of chunks.chunks) {
+      for (const window of chunk.windows) {
+        stdout.write(`${windowLine(window)}\n`)
+      }
+    }
+    if (chunks.stopped !== undefined) {
+      stderr.write(`${chunks.stopped}\n`)
+    }
   } else if (captured.node === nodes.worktree.retention.enroll) {
     const report = result as RetentionEnrollReport
     stdout.write(`${report.apply ? "apply" : "dry-run"} enroll ${report.root} common ${report.common}\n`)
@@ -1723,7 +1827,9 @@ async function writeResult(
     for (const observation of report.observations) {
       stdout.write(`${observation.kind} ${observation.path} -> ${observation.target}: ${observation.reason}\n`)
     }
-    for (const error of report.errors) stderr.write(error + "\n")
+    for (const error of report.errors) {
+      stderr.write(error + "\n")
+    }
   } else if (captured.node === nodes.worktree.retention.compact) {
     const report = result as CompactRetainedRootReport
     stdout.write(`${report.dryRun ? "dry-run" : "compact"} ${report.root}\n`)
@@ -1731,7 +1837,9 @@ async function writeResult(
       `children ${report.children}: eligible ${report.counts.eligible}, refused ${report.counts.refused}, stopped-partial ${report.counts["stopped-partial"]}, already-compacted ${report.counts["already-compacted"]}, no-entries-map ${report.counts["no-entries-map"]}, incomplete-proof ${report.counts["incomplete-proof"]}, no-manifest ${report.counts["no-manifest"]}${report.limit === null ? "" : `, limit ${report.limit}`}\n`,
     )
     for (const entry of report.entries) {
-      if (entry.classification === "eligible") continue
+      if (entry.classification === "eligible") {
+        continue
+      }
       stdout.write(
         `${entry.classification} ${entry.entry}${entry.step === null ? "" : ` ${entry.step}`}${entry.detail === null ? "" : ` (${entry.detail})`}\n`,
       )
@@ -1739,16 +1847,24 @@ async function writeResult(
     for (const entry of report.processed) {
       stdout.write(`${report.dryRun ? "would-compact" : "compacted"} ${entry}\n`)
     }
-    if (report.failed !== null) stdout.write(`failed ${report.failed.entry} ${report.failed.step}\n`)
+    if (report.failed !== null) {
+      stdout.write(`failed ${report.failed.entry} ${report.failed.step}\n`)
+    }
   } else if (captured.node === nodes.worktree["private-store"].verify) {
     const candidate = result as PrivateStoreCandidateResult
     stdout.write(`${candidate.verdict}\n`)
-    for (const reason of candidate.reasons) stdout.write(`${reason.code}: ${reason.message}\n`)
+    for (const reason of candidate.reasons) {
+      stdout.write(`${reason.code}: ${reason.message}\n`)
+    }
     stdout.write(`${candidate.notCovered}\n`)
-    for (const path of candidate.paths) stdout.write(`${path}\n`)
+    for (const path of candidate.paths) {
+      stdout.write(`${path}\n`)
+    }
   } else {
     const pull = result as GitSuperResult
     stdout.write(`${pull.state}\n`)
-    if (pull.detail !== undefined) stderr.write(`${pull.detail.message}\n`)
+    if (pull.detail !== undefined) {
+      stderr.write(`${pull.detail.message}\n`)
+    }
   }
 }
