@@ -123,6 +123,7 @@ describe("GitProcess", () => {
   test.each(["component", "bare"] as const)(
     "authentication boundary refuses changed %s config before every transport",
     async (selection) => {
+      using diagnostics = vi.spyOn(console, "error").mockImplementation(() => {})
       const root = mkdtempSync(join(canonicalTmpdir(), "git-super-auth-boundary-"))
       roots.push(root)
       const remote = join(root, "remote")
@@ -238,12 +239,23 @@ describe("GitProcess", () => {
         expect(`${refused.stdout}${refused.stderr}`, mode).not.toContain("fixture-secret-do-not-print")
         expect(existsSync(transport), `${mode} started ls-remote before authentication admission`).toBe(false)
       }
+      const reportedRepo = selection === "component" ? component : bare
+      const report = (key: string) =>
+        `queue-health: auth-config-refused repo=${JSON.stringify(reportedRepo)} key=${key} reason=author-config; value withheld`
+      expect(diagnostics.mock.calls).toEqual([
+        [report("credential.helper")],
+        [report("credential.helper")],
+        [report("http.<url>.extraheader")],
+        [report("http.<url>.extraheader")],
+        [report("http.<url>.extraheader")],
+      ])
     },
   )
 
   // Accepted requirement: native recursive transport cannot bypass individual
   // store checks. Existing direct-store cases never start a recursive native verb.
   test("authentication policy refuses native recursive transport and names the checked route", async () => {
+    using diagnostics = vi.spyOn(console, "error").mockImplementation(() => {})
     const root = mkdtempSync(join(canonicalTmpdir(), "git-super-auth-recursion-"))
     roots.push(root)
     const repo = join(root, "repo")
@@ -275,6 +287,9 @@ describe("GitProcess", () => {
       expect.soft(existsSync(transport), args.join(" ")).toBe(false)
       rmSync(transport, { force: true })
     }
+    expect(diagnostics).toHaveBeenCalledExactlyOnceWith(
+      `queue-health: auth-config-refused repo=${JSON.stringify(repo)} key=fetch.recursesubmodules reason=author-config; value withheld`,
+    )
   })
 
   // The native boundary must cover future callsites too. Runtime cases exercise existing owners but cannot
