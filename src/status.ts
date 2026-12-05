@@ -5,6 +5,9 @@ import type { ConsultedRepository, NotCompared } from "./diff.ts"
 export type { ConsultedRepository } from "./diff.ts"
 import { inspectUninitializedCheckout, validateExcludedSubmodules } from "./git.ts"
 
+/** Async form of superStatus using the caller's supplied Git runner and timeout. */
+export { statusWithGit } from "./status-traversal.ts"
+
 export type SuperStatusOptions = Readonly<{ repo: string; indexFile?: string; excludedSubmodules?: readonly string[] }>
 
 /** Inspect selected checkout metadata without following an ancestor or reading Git pointer/store bytes. */
