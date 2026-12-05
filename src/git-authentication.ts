@@ -83,12 +83,19 @@ export function gitAuthenticationEnvironment(source: NodeJS.ProcessEnv, helper?:
     ["url.https://github.com/.insteadOf", "ssh://git@github.com/"],
     ["protocol.ssh.allow", "never"],
     ["http.extraHeader", ""],
+    ["fetch.recurseSubmodules", "false"],
+    ["push.recurseSubmodules", "no"],
   ] as const
   return {
     ...env,
     ...(source.GIT_NO_LAZY_FETCH === "1" ? { GIT_NO_LAZY_FETCH: "1" } : {}),
     GIT_SUPER_AUTH_POLICY: JSON.stringify(policy),
     GIT_SSH_COMMAND: "false",
+    // A repository may enable ext/custom helpers; none may escape to ambient credentials.
+    GIT_ALLOW_PROTOCOL: (source.GIT_ALLOW_PROTOCOL ?? "https:http:file")
+      .split(":")
+      .filter((protocol) => /^(?:https?|file)$/u.test(protocol))
+      .join(":"),
     GIT_ASKPASS: "false",
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_GLOBAL: "/dev/null",
@@ -149,6 +156,8 @@ export function inspectGitAuthentication(
     custody: "owned" | "author"
     executable?: string
     report?: (event: GitAuthCure) => void
+    /** Exact native prefix and invocation directory; Git resolves config overrides itself. */
+    prefix?: Readonly<{ args: readonly string[]; cwd: string }>
   }>,
 ): void {
   if (authenticationPolicy(source) === undefined) {
@@ -162,7 +171,14 @@ export function inspectGitAuthentication(
         `queue-health: auth-config-${event.outcome} repo=${JSON.stringify(event.repo)} key=${event.key}${event.reason === undefined ? "" : ` reason=${event.reason}`}; value withheld`,
       ),
   } = options
-  const env = { ...gitAuthenticationEnvironment(source), GIT_NO_LAZY_FETCH: "1" }
+  const env: NodeJS.ProcessEnv = {
+    ...gitAuthenticationEnvironment(source),
+    // Inspect caller overrides without confusing our own indexed policy with
+    // user-provided command config. These probes cannot perform transport.
+    GIT_CONFIG_COUNT: "0",
+    GIT_NO_LAZY_FETCH: "1",
+    ...(source.GIT_DIR === undefined ? {} : { GIT_DIR: repo }),
+  }
   const location = `repo=${JSON.stringify(repo)}`
   const refuse = (detail: string, key = "config"): never => {
     report({
@@ -181,8 +197,8 @@ export function inspectGitAuthentication(
     }
     let result: SpawnSyncReturns<string>
     try {
-      result = spawnSync(executable, [...args], {
-        cwd: repo,
+      result = spawnSync(executable, [...(options.prefix?.args ?? []), ...args], {
+        cwd: options.prefix?.cwd ?? repo,
         env,
         encoding: "utf8",
         timeout: 10_000,
@@ -251,7 +267,14 @@ export function inspectGitAuthentication(
   const changes = new Map<string, { file: string; key: string; rows: ConfigRow[] }>()
   const rows = read()
   for (const row of rows) {
-    if (row.scope !== "local" && row.scope !== "worktree") {
+    if (
+      row.scope === "command" &&
+      /^(?:fetch|push)\.recursesubmodules$/iu.test(row.key) &&
+      !/^(?:false|no|off|0)$/iu.test(row.value)
+    ) {
+      return refuse("native recursive transport; use git super pull or git super push", row.key)
+    }
+    if (row.scope !== "local" && row.scope !== "worktree" && row.scope !== "command") {
       continue
     }
     const clean = repaired(row)
@@ -296,7 +319,7 @@ export function inspectGitAuthentication(
     report({ repo, key, outcome: "cured" })
   }
   for (const row of read()) {
-    if (row.scope !== "local" && row.scope !== "worktree") {
+    if (row.scope !== "local" && row.scope !== "worktree" && row.scope !== "command") {
       continue
     }
     const clean = repaired(row)
@@ -334,8 +357,20 @@ function gitTarget(argv: readonly string[], initialCwd: string, initialGitDir?: 
   const command = argv[index]
   const commandArgs = argv.slice(index + 1)
   const subcommand = commandArgs.find((argument) => !argument.startsWith("-"))
+  const recursive = commandArgs.some(
+    (argument) =>
+      argument === "--recursive" ||
+      argument === "--recurse-submodules" ||
+      (argument.startsWith("--recurse-submodules=") &&
+        !["no", "false", "off", "0"].includes(argument.slice("--recurse-submodules=".length))),
+  )
+  const nativeRecursion =
+    (command === "submodule" && (subcommand === "update" || subcommand === "add")) ||
+    (["clone", "fetch", "pull", "push"].includes(command ?? "") && recursive)
   return {
     repo: gitDir === undefined ? cwd : resolve(cwd, gitDir),
+    prefix: { args: argv.slice(0, index), cwd: initialCwd },
+    nativeRecursion,
     remote:
       ["fetch", "push", "ls-remote", "clone", "pull"].includes(command ?? "") ||
       (command === "remote" &&
@@ -388,18 +423,16 @@ export function preflightGitAuthentication(
       env[key] = options.env[key]
     }
   }
-  // Git treats this environment allow-list as stronger than protocol.*.allow.
-  // Keep private callers' restrictions (including an empty deny-all list), but
-  // never let one re-enable the SSH or external-command routes policy denies.
-  if (options.env.GIT_ALLOW_PROTOCOL !== undefined) {
-    env.GIT_ALLOW_PROTOCOL = options.env.GIT_ALLOW_PROTOCOL.split(":")
-      .filter((protocol) => !/^(?:ssh|ext)$/iu.test(protocol))
-      .join(":")
-  }
   const target = gitTarget(args, options.cwd, options.env.GIT_DIR)
+  if (target.nativeRecursion) {
+    throw new Error(
+      "git-super: native recursive transport is refused under the authentication policy; use git super pull, git super push, or git super submodule prepare so each repository is checked before transport",
+    )
+  }
   if (target.remote) {
     inspectGitAuthentication(target.repo, env, {
       custody: "author",
+      prefix: target.prefix,
       ...(options.executable === undefined ? {} : { executable: options.executable }),
       ...(options.report === undefined ? {} : { report: options.report }),
     })

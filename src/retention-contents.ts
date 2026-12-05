@@ -71,15 +71,24 @@ export type GitRun = (args: readonly string[], options?: GitRunOptions) => GitRu
 /** Streams a git child's stdout as bounded lines; the seam tests use to fake a large or broken output. */
 export type GitStreamFactory = (args: readonly string[], options?: GitStreamOptions) => GitLineStream
 
+function retentionGitEnvironment(): NodeJS.ProcessEnv {
+  const selected = cleanGitRepositoryEnvironment()
+  return {
+    ...(selected.GIT_SUPER_AUTH_POLICY === undefined
+      ? { PATH: selected.PATH ?? "", HOME: selected.HOME ?? "" }
+      : selected),
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+  }
+}
+
 /** The production line stream: a real child, killed at its byte/line cap or deadline. */
 export const defaultGitStream: GitStreamFactory = (args, options = {}) =>
   gitLineStream(args, {
     ...options,
     env: {
-      ...cleanGitRepositoryEnvironment(),
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_TERMINAL_PROMPT: "0",
-      GIT_OPTIONAL_LOCKS: "0",
+      ...retentionGitEnvironment(),
       ...options.env,
     },
   })
@@ -197,7 +206,7 @@ export async function observeRefs(
   }
   if (seen !== undefined) {
     const untyped = options.requireTypes === true && seen.some((row) => row.type === undefined)
-    return untyped ? await typed() : seen
+    return untyped ? typed() : seen
   }
   let rows: readonly RefObservationRow[]
   try {
@@ -282,10 +291,7 @@ export function defaultGitRun(args: readonly string[], options: GitRunOptions = 
     killSignal: options.killSignal ?? "SIGKILL",
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     env: {
-      ...cleanGitRepositoryEnvironment(),
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_TERMINAL_PROMPT: "0",
-      GIT_OPTIONAL_LOCKS: "0",
+      ...retentionGitEnvironment(),
       ...options.env,
     },
   })

@@ -781,22 +781,22 @@ export function gitLineStream(args: readonly string[], options: GitStreamOptions
           Math.max(1, options.timeoutMs),
         )
 
+  const finish = async (result: GitFramerSettlement): Promise<void> => {
+    await framer.end()
+    framer.settle(result)
+  }
   child.on("close", (code) => {
     if (timer !== undefined) clearTimeout(timer)
-    void framer.end().then(() => {
-      framer.settle({
-        code: timedOut ? 1 : (code ?? 1),
-        stderr,
-        ...(timedOut ? { timedOut: true } : {}),
-        ...(stdinError === undefined ? {} : { stdinError }),
-      })
+    void finish({
+      code: timedOut ? 1 : (code ?? 1),
+      stderr,
+      ...(timedOut ? { timedOut: true } : {}),
+      ...(stdinError === undefined ? {} : { stdinError }),
     })
   })
   child.on("error", (error: Error) => {
     stderr = `${stderr}\n${error.message}`.trim()
-    void framer.end().then(() => {
-      framer.settle({ code: 1, stderr })
-    })
+    void finish({ code: 1, stderr })
   })
 
   // The child's stdout is drained EAGERLY from spawn, before it can exit: a fast command such as

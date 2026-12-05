@@ -12,7 +12,7 @@ import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Readable } from "node:stream"
-import { afterEach, describe, expect, test } from "vitest"
+import { afterEach, describe, expect, test, vi } from "vitest"
 import { withGitEnvironment } from "../src/git.ts"
 import {
   defaultGitRun,
@@ -127,9 +127,9 @@ function scan(
 const ZERO = "0".repeat(40)
 
 describe("retention contents scan — gate 4 (#27443(b))", () => {
-  // Native custody readers must retain the caller's compiled policy even when a
-  // per-call overlay only adds read-safety fields. Existing fixtures use file
-  // remotes and cannot detect a lost credential helper or SSH-denial setting.
+  // Native custody readers must retain an explicit scoped policy without
+  // inheriting ambient credential overrides. File-remote fixtures cannot catch
+  // an ambient helper replacing the repository's declared helper.
   test.each(["capture", "stream"] as const)(
     "%s retains scoped Git policy without inheriting repository routing",
     async (mode) => {
@@ -149,29 +149,33 @@ describe("retention contents scan — gate 4 (#27443(b))", () => {
         expect(result.code, result.stderr).toBe(0)
         return lines.join("\n").trim()
       }
-      await Promise.all(
-        ["fixture-first", "fixture-second"].map((helper) =>
-          withGitEnvironment(
-            {
-              ...process.env,
-              GIT_DIR: join(root, "wrong-repository"),
-              GIT_OBJECT_DIRECTORY: join(root, "wrong-objects"),
-              GIT_CONFIG_COUNT: "2",
-              GIT_CONFIG_KEY_0: "credential.helper",
-              GIT_CONFIG_VALUE_0: helper,
-              GIT_CONFIG_KEY_1: "protocol.ssh.allow",
-              GIT_CONFIG_VALUE_1: "never",
-            },
-            async () => {
-              await Promise.resolve()
-              expect(await read(["config", "--get", "credential.helper"])).toBe(helper)
-              expect(await read(["config", "--get", "protocol.ssh.allow"])).toBe("never")
-              expect(await read(["rev-parse", "--show-toplevel"])).toBe(root)
-            },
+      vi.stubEnv("GIT_SUPER_AUTH_POLICY", undefined)
+      vi.stubEnv("GIT_CONFIG_COUNT", "1")
+      vi.stubEnv("GIT_CONFIG_KEY_0", "credential.helper")
+      vi.stubEnv("GIT_CONFIG_VALUE_0", "fixture-ambient")
+      try {
+        await Promise.all(
+          ["fixture-first", "fixture-second"].map((helper) =>
+            withGitEnvironment(
+              {
+                ...process.env,
+                GIT_DIR: join(root, "wrong-repository"),
+                GIT_OBJECT_DIRECTORY: join(root, "wrong-objects"),
+                GIT_SUPER_AUTH_POLICY: JSON.stringify({ version: 1, mode: "refuse", helper }),
+              },
+              async () => {
+                await Promise.resolve()
+                expect(await read(["config", "--get", "credential.helper"])).toBe(helper)
+                expect(await read(["config", "--get", "protocol.ssh.allow"])).toBe("never")
+                expect(await read(["rev-parse", "--show-toplevel"])).toBe(root)
+              },
+            ),
           ),
-        ),
-      )
-      expect(await read(["config", "--get", "credential.helper"])).toBe("fixture-inherited")
+        )
+        expect(await read(["config", "--get", "credential.helper"])).toBe("fixture-inherited")
+      } finally {
+        vi.unstubAllEnvs()
+      }
     },
   )
 

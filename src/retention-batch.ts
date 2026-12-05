@@ -607,7 +607,7 @@ export async function retireRetainedBatch(
   const preliminary = new Map<string, RetentionVerifyResult>()
   const warnings: { entry: string; phase: "pre" | "held"; message: string }[] = []
   // 34127 (@cto 2026-11-24): set once the preliminary pass has ordered its proved entries; absent until then.
-  let candidatesForResult: readonly string[] | undefined
+  let candidatesForResult: readonly string[] | undefined = undefined
   const recordWarnings = (proof: RetentionVerifyResult, phase: "pre" | "held"): void => {
     for (const message of proof.certificate?.warnings ?? []) warnings.push({ entry: proof.entry, phase, message })
   }

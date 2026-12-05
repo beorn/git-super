@@ -100,17 +100,20 @@ describe("GitProcess", () => {
     // GIT_ALLOW_PROTOCOL overrides protocol.*.allow in native Git. Even an
     // explicit allow-list must not reopen SSH/ext. The SSH command is inert if
     // this regresses, and the ext command is false: neither fixture can connect.
+    git(repo, "config", "protocol.ext.allow", "always")
     for (const [protocol, remote] of [
       ["ssh", "ssh://example.invalid/repo"],
       ["ext", "ext::false"],
     ] as const) {
-      const result = await runner.run({
-        repo,
-        args: ["ls-remote", remote, "HEAD"],
-        env: { ...context, GIT_ALLOW_PROTOCOL: "ssh:ext", GIT_SSH_COMMAND: "false" },
-      })
-      expect.soft(result.code, result.stderr).not.toBe(0)
-      expect.soft(result.stderr).toContain(`transport '${protocol}' not allowed`)
+      for (const allow of [undefined, "ssh:ext"]) {
+        const result = await runner.run({
+          repo,
+          args: ["ls-remote", remote, "HEAD"],
+          env: { ...context, GIT_ALLOW_PROTOCOL: allow, GIT_SSH_COMMAND: "false" },
+        })
+        expect.soft(result.code, result.stderr).not.toBe(0)
+        expect.soft(result.stderr).toContain(`transport '${protocol}' not allowed`)
+      }
     }
   })
 
@@ -153,6 +156,32 @@ describe("GitProcess", () => {
       expect(first.code, first.stderr).toBe(0)
       expect(first.stdout).toContain(expectedHead)
       expect(readFileSync(transport, "utf8")).toBe("transport\n")
+      // Config passed on the command line overrides indexed policy, unlike the
+      // repository mutation below. Both forms must be refused before transport.
+      for (const override of [
+        ["-c", "credential.helper=!exit 7"],
+        ["--config-env=credential.helper=FIXTURE_AUTH_HELPER"],
+      ]) {
+        rmSync(transport, { force: true })
+        const refused = await runner.run({
+          repo: product,
+          args: [...targetArgs, ...override, "ls-remote", remote, "HEAD"],
+          env: { FIXTURE_AUTH_HELPER: "!exit 7" },
+        })
+        expect.soft(refused.code, refused.stderr).not.toBe(0)
+        expect.soft(refused.stderr).toMatch(/credential\.helper/iu)
+        expect.soft(existsSync(transport), "command override reached transport").toBe(false)
+      }
+      if (selection === "component") {
+        // Native recursion would bypass the per-store boundary. The policy
+        // must override repository defaults and leave child fetching to GitSuper.
+        git(product, "config", "submodule.recurse", "true")
+        git(product, "config", "submodule.vendor/component.fetchRecurseSubmodules", "true")
+        git(component, "remote", "set-url", "origin", "ext::false")
+        const nonrecursive = await runner.run({ repo: product, args: ["fetch", product, "HEAD"] })
+        expect.soft(nonrecursive.code, nonrecursive.stderr).toBe(0)
+        git(component, "remote", "set-url", "origin", remote)
+      }
       git(
         root,
         ...configArgs,
@@ -210,6 +239,42 @@ describe("GitProcess", () => {
       }
     },
   )
+
+  // Accepted requirement: native recursive transport cannot bypass individual
+  // store checks. Existing direct-store cases never start a recursive native verb.
+  test("authentication policy refuses native recursive transport and names the checked route", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-auth-recursion-"))
+    roots.push(root)
+    const repo = join(root, "repo")
+    createRepository(repo, "local.txt", "local objects\n")
+    const transport = join(root, "transport")
+    writeFileSync(
+      join(root, "git"),
+      `#!/bin/sh\nfor arg in "$@"; do\n case "$arg" in fetch|push|pull|clone|submodule) printf 'transport\\n' >> ${shellQuote(transport)}; exit 0;; esac\ndone\nexec ${shellQuote(processPort.nativeGitExecutable())} "$@"\n`,
+      { mode: 0o755 },
+    )
+    const runner = createLocalGitProcess({
+      ...process.env,
+      PATH: `${root}${delimiter}${process.env.PATH ?? ""}`,
+      GIT_SUPER_AUTH_POLICY: JSON.stringify({ version: 1, helper: "!exit 99", mode: "refuse" }),
+    })
+    for (const args of [
+      ["submodule", "update", "--init"],
+      ["submodule", "add", repo, "component"],
+      ["clone", "--recursive", repo, join(root, "clone")],
+      ["clone", "--recurse-submodules=component", repo, join(root, "clone")],
+      ["fetch", "--recurse-submodules=yes", repo, "HEAD"],
+      ["push", "--recurse-submodules=on-demand", repo, "HEAD"],
+      ["pull", "--recurse-submodules", repo, "HEAD"],
+      ["-c", "fetch.recurseSubmodules=true", "fetch", repo, "HEAD"],
+    ]) {
+      const result = await runner.run({ repo, args })
+      expect.soft(result.code, args.join(" ")).not.toBe(0)
+      expect.soft(result.stderr).toContain("git super")
+      expect.soft(existsSync(transport), args.join(" ")).toBe(false)
+      rmSync(transport, { force: true })
+    }
+  })
 
   // The native boundary must cover future callsites too. Runtime cases exercise existing owners but cannot
   // detect a newly introduced raw spawn that bypasses authentication on a different command path.
