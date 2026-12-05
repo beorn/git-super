@@ -17,6 +17,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./cli": "./src/cli.ts",
     "./composition": "./src/composition.ts",
     "./commit-graph": "./src/commit-graph.ts",
     "./exclusive": "./src/exclusive.ts",
@@ -44,6 +45,10 @@
       ".": {
         "types": "./dist/index.d.ts",
         "import": "./dist/index.js"
+      },
+      "./cli": {
+        "types": "./dist/cli.d.ts",
+        "import": "./dist/cli.js"
       },
       "./composition": {
         "types": "./dist/composition.d.ts",
@@ -166,6 +171,7 @@
     "dts": true,
     "entry": [
       "src/index.ts",
+      "src/cli.ts",
       "src/composition.ts",
       "src/commit-graph.ts",
       "src/exclusive.ts",

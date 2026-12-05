@@ -435,20 +435,27 @@ async function enrichedInvocation(argv: readonly string[]): Promise<readonly str
   return undefined
 }
 
+/**
+ * The existing retained CLI, with optional caller-selected Git readers. Injected readers are supported only
+ * by verify, retire, audit and retire-batch (including chunks). Rank-only uses the filesystem and needs no Git.
+ * Other verbs are refused before a native/default Git path can ignore the caller's selection.
+ */
 export async function runCli(
   argv: readonly string[],
   stdout: OutputSink,
   stderr: OutputSink,
   replaceProcess = false,
+  ports?: Readonly<Pick<CommandContext, "gitRun" | "gitStream"> & { env?: NodeJS.ProcessEnv }>,
 ): Promise<number> {
   if (argv[0] === "observe") argv = ["super", ...argv]
-  if (!argv[0]?.startsWith("--protocol-fd")) return runInvocation(argv, stdout, stderr, replaceProcess)
+  if (!argv[0]?.startsWith("--protocol-fd"))
+    return runInvocation(argv, stdout, stderr, replaceProcess, undefined, ports)
   let protocol: InvocationProtocol | undefined
   let code = 1
   try {
     if (argv[0] !== "--protocol-fd=3") throw new Error("git-super: the control option must be --protocol-fd=3")
     protocol = await openInvocationProtocol()
-    code = await runInvocation(argv.slice(1), stdout, stderr, replaceProcess, protocol)
+    code = await runInvocation(argv.slice(1), stdout, stderr, replaceProcess, protocol, ports)
   } catch (error) {
     stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
   } finally {
@@ -468,9 +475,14 @@ async function runInvocation(
   stderr: OutputSink,
   replaceProcess: boolean,
   protocol?: InvocationProtocol,
+  ports?: Readonly<Pick<CommandContext, "gitRun" | "gitStream"> & { env?: NodeJS.ProcessEnv }>,
 ): Promise<number> {
   const observationArgs = argv[0] === "super" && argv[1] === "observe" ? argv.slice(2) : undefined
   if (observationArgs !== undefined) {
+    if (ports !== undefined) {
+      stderr.write("git-super: super observe is unsupported with injected Git ports\n")
+      return 2
+    }
     if (protocol !== undefined) {
       throw new Error("super observe uses stdin/stdout, not the ordinary Git control descriptor")
     }
@@ -479,7 +491,8 @@ async function runInvocation(
   }
   let delegated = false
   try {
-    const enriched = await enrichedInvocation(argv)
+    // The existing parser diagnoses native/unknown verbs without probing or delegating to ambient Git.
+    const enriched = ports === undefined ? await enrichedInvocation(argv) : argv
     // execve on the executable path leaves native Git owning the PID, byte
     // streams and cancellation. In-process callers retain their process owner.
     if (enriched === undefined) {
@@ -1299,6 +1312,17 @@ async function runInvocation(
     | PrivateStoreCandidateResult
     | GitSuperResult
   try {
+    if (
+      ports !== undefined &&
+      invocation.node !== commands.worktree.retention.verify &&
+      invocation.node !== commands.worktree.retention.retire &&
+      invocation.node !== commands.worktree.retention.audit &&
+      invocation.node !== commands.worktree.retention["retire-batch"] &&
+      invocation.node !== retentionChunks &&
+      invocation.node !== retentionRank
+    ) {
+      throw new Error(`git-super: ${argv.join(" ")} is unsupported with injected Git ports`)
+    }
     let objects: GitObjectContext | undefined
     if (globals.objectDirectory !== undefined || globals.alternateObjectDirectory.length > 0) {
       if (program.getOptionValueSource("repo") !== "cli" || !isAbsolute(globals.repo)) {
@@ -1313,7 +1337,7 @@ async function runInvocation(
       validateGitObjectContext(objects)
     }
     result = await withGitEnvironment(
-      process.env,
+      ports?.env ?? process.env,
       () => {
         if (invocation.node === commands.status && program.getOptionValueSource("repo") === "cli") {
           const discovered = repositoryRoot(globals.repo)
@@ -1328,6 +1352,8 @@ async function runInvocation(
           invocation.node,
           {
             repo: globals.repo,
+            ...(ports?.gitRun === undefined ? {} : { gitRun: ports.gitRun }),
+            ...(ports?.gitStream === undefined ? {} : { gitStream: ports.gitStream }),
             // Every report is one line on the stream: a caller that writes anything after it (yrd's retained removal
             // proof) must find a line start, and two consecutive reports must not run together.
             report: (message) => stderr.write(message.endsWith("\n") ? message : `${message}\n`),

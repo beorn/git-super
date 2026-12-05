@@ -413,7 +413,7 @@ function incompleteSelectedRun(message: string, timedOut = false): GitRunResult 
 }
 
 /** A fail-closed, selected GitProcess adapter for Gate 4/5; every answer is bounded. */
-function selectedCustodyAdapters(
+export function selectedCustodyAdapters(
   gitProcess: GitProcess,
   repo: string,
   environment: NodeJS.ProcessEnv,

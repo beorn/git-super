@@ -48,7 +48,9 @@ import { rankRetainedEntries, type RetainedRanking } from "./retention-bytes.ts"
 import { existsSync, realpathSync } from "node:fs"
 import { superWorktreeRemove, type SuperWorktreeRemoveOptions } from "./worktree-remove.ts"
 
-export type CommandContext = Readonly<{ repo: string; report?: (message: string) => void }>
+export type CommandContext = Readonly<
+  { repo: string; report?: (message: string) => void } & Pick<RetentionVerifyOptions, "gitRun" | "gitStream">
+>
 export type DiffParams = Omit<SuperDiffOptions, "repo">
 export type StatusParams = Omit<SuperStatusOptions, "repo"> & Readonly<{ removal?: boolean }>
 export type MergeBaseParams = Omit<SuperIsAncestorOptions, "repo">
@@ -475,7 +477,12 @@ const retentionVerify = commandNode<CommandContext, RetentionVerifyParams, Reten
   description:
     "Read a retained entry and its manifest, prove identity, eligibility and the full copy-to-manifest comparison, and refuse or report incomplete rather than authorizing removal.",
   params: retentionVerifySchema,
-  run: (_context, input) => verifyRetainedEntry(input),
+  run: (context, input) =>
+    verifyRetainedEntry({
+      ...input,
+      ...(context.gitRun === undefined ? {} : { gitRun: context.gitRun }),
+      ...(context.gitStream === undefined ? {} : { gitStream: context.gitStream }),
+    }),
 })
 
 const retentionHeldSchema = params<RetentionRetireParams>((value) => {
@@ -508,7 +515,12 @@ const retentionRetire = commandNode<CommandContext, RetentionRetireParams, GitSu
   description:
     "Revalidate preliminary proof while holding existing leases, remove only this entry, and retire its exact registry pointers; never unlock a lender.",
   params: retentionHeldSchema,
-  run: (_context, input) => retireRetainedEntry(input),
+  run: (context, input) =>
+    retireRetainedEntry({
+      ...input,
+      ...(context.gitRun === undefined ? {} : { gitRun: context.gitRun }),
+      ...(context.gitStream === undefined ? {} : { gitStream: context.gitStream }),
+    }),
 })
 
 /** #34127: the `.retired` age limit, carried through both batch verbs' params; absent, nothing is aged. */
@@ -556,7 +568,12 @@ const retentionBatch = commandNode<CommandContext, RetentionBatchParams, Retenti
       ...retiredMaxAge(input),
     }
   }),
-  run: (_context, input) => retireRetainedBatch(input),
+  run: (context, input) =>
+    retireRetainedBatch({
+      ...input,
+      ...(context.gitRun === undefined ? {} : { gitRun: context.gitRun }),
+      ...(context.gitStream === undefined ? {} : { gitStream: context.gitStream }),
+    }),
 })
 
 /**
@@ -605,7 +622,12 @@ export const retentionChunks = commandNode<CommandContext, RetentionChunksParams
       ...retiredMaxAge(input),
     }
   }),
-  run: (_context, input) => retireRetainedBatchInChunks(input),
+  run: (context, input) =>
+    retireRetainedBatchInChunks({
+      ...input,
+      ...(context.gitRun === undefined ? {} : { gitRun: context.gitRun }),
+      ...(context.gitStream === undefined ? {} : { gitStream: context.gitStream }),
+    }),
 })
 
 /**
@@ -646,7 +668,12 @@ const retentionAudit = commandNode<CommandContext, RetentionRetireParams, GitSup
   description:
     "Publish immutable native legacy evidence beside the unchanged original; never retire the entry or unlock a lender.",
   params: retentionHeldSchema,
-  run: (_context, input) => auditRetainedEntry(input),
+  run: (context, input) =>
+    auditRetainedEntry({
+      ...input,
+      ...(context.gitRun === undefined ? {} : { gitRun: context.gitRun }),
+      ...(context.gitStream === undefined ? {} : { gitStream: context.gitStream }),
+    }),
 })
 
 const retentionEnroll = commandNode<CommandContext, RetentionEnrollParams, RetentionEnrollReport>({

@@ -30,7 +30,9 @@ import { tmpdir } from "node:os"
 import { basename, dirname, join, relative } from "node:path"
 import { tryAcquireFlock } from "@bearly/flock"
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
-import { runCli } from "../src/cli.ts"
+import { runCli } from "git-super/cli"
+import { selectedCustodyAdapters } from "git-super/worktree"
+import { createLocalGitProcess } from "../src/process.ts"
 import {
   fragmentUseText,
   retireRetainedBatch,
@@ -576,6 +578,116 @@ describe("retention retirement batch (#33010)", async () => {
     expect(code).not.toBe(0)
     expect(errors).toContain("namespace")
     expect(readdirSync(root)).toHaveLength(3)
+  })
+
+  // Accepted requirement: Yrd can reuse the retained CLI with its selected Git drivers without changing
+  // plain/JSON receipts. Direct driver tests miss CLI dispatch; a dropped port would silently use ambient Git.
+  it.each([false, true])("CLI preserves retained output with selected Git ports (json=%s)", async (json) => {
+    const entries = options().entries
+    for (const entry of entries) {
+      const path = join(entry, "manifest.json")
+      const proof = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>
+      proof.retainUntil = "2000-01-01T00:00:00Z"
+      writeFileSync(path, JSON.stringify(proof))
+    }
+    const argv = [
+      "--repo",
+      dirname(common),
+      ...(json ? ["--json"] : []),
+      "worktree",
+      "retention",
+      "retire-batch",
+      "--root",
+      root,
+      "--common",
+      common,
+      "--namespace",
+      fixtureRoot,
+      "--artifact-dir",
+      join(fixtureRoot, "artifacts"),
+      ...entries,
+    ]
+    const selected = selectedCustodyAdapters(
+      createLocalGitProcess(environment),
+      dirname(common),
+      environment,
+      undefined,
+      Date.now() + 60_000,
+    )
+    const gitRun = vi.fn(selected.run)
+    const gitStream = vi.fn(selected.stream)
+    const invoke = async (selected: boolean) => {
+      let stdout = ""
+      let stderr = ""
+      const code = await runCli(
+        argv,
+        {
+          write: (value) => {
+            stdout += value
+          },
+        },
+        {
+          write: (value) => {
+            stderr += value
+          },
+        },
+        false,
+        selected ? { gitRun, gitStream, env: environment } : undefined,
+      )
+      return { code, stdout, stderr }
+    }
+    const before = await invoke(false)
+    const after = await invoke(true)
+    expect(gitRun).toHaveBeenCalled()
+    expect(after.code, after.stderr).toBe(before.code)
+    expect(after.stderr).toBe(before.stderr)
+    if (json) {
+      // Only elapsed timing values vary between the two real runs. Preserve every verdict, count and path.
+      const normalize = (output: string) =>
+        JSON.parse(output, (key, value: unknown) => {
+          if (key === "ms" || key.endsWith("Ms")) return 0
+          if (typeof value === "string") return value.replace(/\b\d+(?:\.\d+)?\s?ms\b/gu, "<ms>")
+          if (
+            ["phases", "subphases", "proofPhases", "gates"].includes(key) &&
+            value !== null &&
+            typeof value === "object"
+          ) {
+            return Object.fromEntries(Object.keys(value).map((name) => [name, 0]))
+          }
+          return value
+        }) as unknown
+      expect(normalize(after.stdout)).toEqual(normalize(before.stdout))
+    } else {
+      expect(after.stdout.replace(/\b\d+(?:\.\d+)?\s?ms\b/gu, "<ms>")).toBe(
+        before.stdout.replace(/\b\d+(?:\.\d+)?\s?ms\b/gu, "<ms>"),
+      )
+    }
+    expect(readdirSync(root)).toHaveLength(3)
+  })
+
+  // The selected-process contract must refuse other verbs before any default/native Git path runs.
+  it.each([
+    ["status", ["--repo", ".", "status"]],
+    ["rev-parse", ["rev-parse", "--show-toplevel"]],
+    ["observe", ["observe", "HEAD"]],
+    ["compact", ["worktree", "retention", "compact", "--root", "."]],
+    ["enroll", ["worktree", "retention", "enroll", "--root", ".", "--common", "."]],
+  ])("CLI refuses selected Git ports for unsupported %s", async (verb, argv) => {
+    let errors = ""
+    const code = await runCli(
+      argv,
+      sink(),
+      {
+        write: (value) => {
+          errors += value
+        },
+      },
+      false,
+      { gitRun: defaultGitRun, gitStream: defaultGitStream, env: environment },
+    )
+    expect(code).not.toBe(0)
+    expect(errors).toContain(verb)
+    expect(errors).toMatch(/unsupported|unknown command/u)
   })
 
   it("keeps the complete batch without a lease window when the estate scan exceeds its alternates cap", async () => {
