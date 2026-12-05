@@ -100,27 +100,35 @@ export async function superWorktreeRemove(options: SuperWorktreeRemoveOptions): 
         },
       },
     })
+    const partialNestedRemoval = proof?.nestedCheckouts?.some(({ disposition }) => disposition === "deleted") === true
     if (outcome !== undefined && "custodyRefusal" in outcome) {
       const custody = outcome.custodyRefusal
       const detail = {
         code: "component-custody",
         phase: "custody",
         message: custody.detail,
-        remedy: "Resolve the named custody condition and retry; the worktree and retained stores were left untouched.",
+        remedy: partialNestedRemoval
+          ? "Resolve the named custody condition and inspect the nested checkout proof before retrying."
+          : "Resolve the named custody condition and retry; the worktree and retained stores were left untouched.",
       }
       return {
-        ...gitSuperResult([{ repository: repo, state: "unchanged", refs: [], detail }], detail),
+        ...gitSuperResult(
+          [{ repository: repo, state: partialNestedRemoval ? "unknown" : "unchanged", refs: [], detail }],
+          detail,
+        ),
         path,
         notCompared: [],
+        ...(proof === undefined ? {} : { proof }),
         reason: "component-custody",
         custody,
       }
     }
     if (outcome !== undefined && "borrowers" in outcome) {
       return {
-        ...gitSuperResult([{ repository: repo, state: "unchanged", refs: [] }]),
+        ...gitSuperResult([{ repository: repo, state: partialNestedRemoval ? "unknown" : "unchanged", refs: [] }]),
         path,
         notCompared: [],
+        ...(proof === undefined ? {} : { proof }),
         reason: "borrowed",
         borrowers: outcome.borrowers,
       }

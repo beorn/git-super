@@ -113,15 +113,18 @@ async function inspectNestedCheckoutHolders(
       scope: "all-visible",
       ...(execution.signal === undefined ? {} : { signal: execution.signal }),
       ...(execution.remainingMs === undefined ? {} : { deadlineMs: Math.min(2_000, execution.remainingMs()) }),
+    }).catch((error: unknown) => {
+      refusals.push(`${target}: census incomplete (${error instanceof Error ? error.message : String(error)})`)
+      return undefined
     })
     checkRemovalExecution(execution)
-    if (!census.coverage.complete) {
+    if (census !== undefined && !census.coverage.complete) {
       const pids = census.coverage.platform === "linux" ? census.coverage.unreadable?.map(({ pid }) => pid) : undefined
       refusals.push(`${target}: census incomplete${pids?.length ? ` ${pids.join(", ")}` : ""}`)
     }
     for (const candidate of group) {
       const holders: NestedCheckout["holders"][number][] = []
-      for (const holder of census.holders) {
+      for (const holder of census?.holders ?? []) {
         if (holder.target !== candidate.path && !isStrictlyInside(holder.target, candidate.path)) continue
         const kind =
           holder.source === "cwd"
@@ -2043,6 +2046,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       let stagingRemainder = false
       let borrowed: Readonly<{ borrowers: readonly string[] }> | undefined
       let removalProof: WorktreeRemovalProof | undefined
+      let nestedProofBase: WorktreeRemovalProof | undefined
       let nestedObservations: NestedCheckout[] = []
       let componentCustodyProof: ComponentCustodyProof | undefined
       let compaction: CompactionResult | undefined
@@ -2067,6 +2071,28 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         const lease = mutationLease
         mutationLease = undefined
         lease.release()
+      }
+      const reportNestedProof = async () => {
+        const proof = removalProof ?? nestedProofBase
+        if (proof === undefined || nestedObservations.length === 0) return
+        const nestedCheckouts = nestedObservations
+        removalProof = { ...proof, nestedCheckouts }
+        if (proof.retention?.kind === "retained") {
+          const manifestPath = proof.retention.manifest
+          await mutate(`record nested checkout removal for ${path}`, async () => {
+            const stored = readStoredManifest(dirname(manifestPath))
+            if (!stored.ok) throw new Error(`retired worktree ${path}: ${stored.reason}`)
+            if (stored.manifest.path !== resolve(path) || stored.manifest.head !== proof.head) {
+              throw new Error(`retired worktree ${path}: retained proof identity changed at ${manifestPath}`)
+            }
+            const nextManifest = join(dirname(manifestPath), `manifest.${randomUUID()}.json.tmp`)
+            await writeFile(nextManifest, `${JSON.stringify({ ...stored.manifest, nestedCheckouts }, null, 2)}\n`, {
+              flag: "wx",
+            })
+            renameSync(nextManifest, manifestPath)
+          })
+        }
+        await Promise.resolve(removeOptions.retention?.report(removalProof))
       }
       const removeWithOwnerLeases = async () => {
         if (removeOptions.retention !== undefined && removeOptions.unlock === true) {
@@ -2116,6 +2142,11 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         // The copy this removal will actually write, or undefined when none is needed: the sites below pass this
         // binding, so "retention was requested" and "a copy will be written" can never drift apart again.
         const retention = removeOptions.retention !== undefined && retentionCopy ? removeOptions.retention : undefined
+        if (removeOptions.dryRun !== true) {
+          const preserveStarted = Date.now()
+          preserveModuleStoreValueBeforeDelete(stores)
+          markPhase("preserveModuleStoreValue", preserveStarted)
+        }
         // #37579: decide every nested component checkout before anything is destroyed.
         const nestedStarted = Date.now()
         const registeredNested = await nestedComponentCheckouts(path, gitDir)
@@ -2146,29 +2177,27 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             ? { observations: [], refusals: [] }
             : await inspectNestedCheckoutHolders(path, [...candidates.values()], execution)
         nestedObservations = observations
-        if (blocking.length > 0 || refusals.length > 0) {
-          if (removeOptions.retention !== undefined) {
-            await Promise.resolve(
-              removeOptions.retention.report({
-                path,
-                head: await git.commit(path, "HEAD"),
-                repositories: [],
-                modules: join(gitDir, "modules"),
-                retained: null,
-                createdAt: new Date().toISOString(),
-                writerLocks: [],
-                createdWriterLocks: [],
-                notCompared,
-                nestedCheckouts: nestedObservations,
-              }),
-            )
+        if (removeOptions.retention !== undefined && observations.length > 0) {
+          nestedProofBase = {
+            path,
+            head: await git.commit(path, "HEAD"),
+            repositories: [],
+            modules: join(gitDir, "modules"),
+            retained: null,
+            createdAt: new Date().toISOString(),
+            writerLocks: [],
+            createdWriterLocks: [],
+            notCompared,
           }
+        }
+        if (blocking.length > 0 || refusals.length > 0) {
           throw new Error(
             `worktree ${path} removal refused: nested component worktree(s) cannot be removed safely — ${[...blocking, ...refusals].join("; ")}; the worktree is preserved.`,
           )
         }
         const removedNested: string[] = []
         if (removeOptions.dryRun === true) return
+        if (nested.length > 0) await admitCaller()
         for (const entry of nested) {
           checkRemovalExecution(execution)
           // A component whose own checkout carries initialized submodules (km and its vendors) makes plain
@@ -2193,15 +2222,14 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                   .join(", ")}; the worktree is preserved.`,
             )
           }
+          nestedObservations = nestedObservations.map((row) =>
+            row.path === entry.path ? { ...row, disposition: "deleted" } : row,
+          )
           await git.run(entry.store, ["--git-dir=" + entry.store, "worktree", "prune"])
           removedNested.push(entry.path)
           options.report?.(`${entry.path}: removed (clean, contained)\n`)
         }
         markPhase("nestedComponentWorktrees", nestedStarted)
-        // No custody rehome or destruction has run; a value-holding store stays in place.
-        const preserveStarted = Date.now()
-        preserveModuleStoreValueBeforeDelete(stores)
-        markPhase("preserveModuleStoreValue", preserveStarted)
         const proofDeadline = Date.now() + timeouts.cleanup
         const adapters =
           removeOptions.componentCustody === undefined
@@ -2261,7 +2289,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         const resolvedPath = resolve(path)
         let preparedRetention: Awaited<ReturnType<typeof prepareWorktreeModulesRetention>> | undefined
         try {
-          await admitCaller()
+          if (nested.length === 0) await admitCaller()
           if (removeOptions.componentCustody !== undefined && adapters !== undefined && initialCensus !== undefined) {
             let sidecarDir: string | undefined
             try {
@@ -2860,14 +2888,26 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         }
       }
       try {
-        await removeWithOwnerLeases()
-      } finally {
-        releaseMutation()
-        if (process.env.GIT_SUPER_REMOVAL_PHASES === "1") {
-          console.error(
-            `git-super removal phases ${JSON.stringify({ path, phases, totalMs: Date.now() - phaseOrigin })}`,
+        try {
+          await removeWithOwnerLeases()
+        } finally {
+          releaseMutation()
+          if (process.env.GIT_SUPER_REMOVAL_PHASES === "1") {
+            console.error(
+              `git-super removal phases ${JSON.stringify({ path, phases, totalMs: Date.now() - phaseOrigin })}`,
+            )
+          }
+        }
+      } catch (error) {
+        try {
+          await reportNestedProof()
+        } catch (proofError) {
+          throw new AggregateError(
+            [error, proofError],
+            `${String(error)}; nested removal proof failed: ${String(proofError)}`,
           )
         }
+        throw error
       }
 
       // This fact crosses the no-restoration boundary. A sink failure here cannot enter the staging restore catch.
@@ -2934,32 +2974,14 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           }
         }
       }
+      if (nativeRemovalVerified && !stagingRemainder) {
+        nestedObservations = nestedObservations.map((entry) =>
+          entry.insideRoot ? { ...entry, disposition: "deleted" } : entry,
+        )
+      }
+      await reportNestedProof()
       if (custodyRefusal !== undefined) return { custodyRefusal }
       if (borrowed !== undefined) return borrowed
-      if (nativeRemovalVerified && removalProof !== undefined && nestedObservations.length > 0) {
-        const nestedCheckouts = nestedObservations.map((entry) => ({
-          ...entry,
-          disposition: entry.insideRoot && stagingRemainder ? ("refused" as const) : ("deleted" as const),
-        }))
-        removalProof = { ...removalProof, nestedCheckouts }
-        if (removalProof.retention?.kind === "retained") {
-          const manifestPath = removalProof.retention.manifest
-          const proofHead = removalProof.head
-          await mutate(`record nested checkout removal for ${path}`, async () => {
-            const stored = readStoredManifest(dirname(manifestPath))
-            if (!stored.ok) throw new Error(`retired worktree ${path}: ${stored.reason}`)
-            if (stored.manifest.path !== resolve(path) || stored.manifest.head !== proofHead) {
-              throw new Error(`retired worktree ${path}: retained proof identity changed at ${manifestPath}`)
-            }
-            const nextManifest = join(dirname(manifestPath), `manifest.${randomUUID()}.json.tmp`)
-            await writeFile(nextManifest, `${JSON.stringify({ ...stored.manifest, nestedCheckouts }, null, 2)}\n`, {
-              flag: "wx",
-            })
-            renameSync(nextManifest, manifestPath)
-          })
-        }
-        await Promise.resolve(removeOptions.retention?.report(removalProof))
-      }
       const failures: Error[] = []
       for (const child of children) {
         try {

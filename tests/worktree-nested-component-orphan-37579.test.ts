@@ -14,6 +14,7 @@ import { inspectPathHolderCensus } from "removely"
 import { createGitWorktreeStore } from "../src/worktree.ts"
 import { createLocalGitProcess } from "../src/process.ts"
 import { runCli } from "../src/cli.ts"
+import { superWorktreeRemove } from "../src/worktree-remove.ts"
 import type { WorktreeRemovalProof } from "../src/worktree-removal.ts"
 import { addNestedAlphaSubmodule, canonicalTmpdir, createProductFixture, git } from "./fixture.ts"
 
@@ -197,6 +198,51 @@ describe("#37579 nested component worktree outside the removed parent", () => {
       })
     } finally {
       // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("reports an unavailable census and preserves the named checkout", async () => {
+    const root = await mkdtemp(join(canonicalTmpdir(), "git-super-40869-unavailable-"))
+    try {
+      const { fixture, target, external } = nestedFixture(root)
+      vi.mocked(inspectPathHolderCensus).mockRejectedValue(new Error("procfs unavailable"))
+      const result = await superWorktreeRemove({ repo: fixture.product, path: target, retain: join(root, "retained") })
+      expect(result).toMatchObject({
+        detail: { message: expect.stringContaining(`${external}: census incomplete (procfs unavailable)`) },
+        proof: { nestedCheckouts: [{ path: external, disposition: "refused", holders: [] }] },
+      })
+      expect(existsSync(target)).toBe(true)
+      expect(existsSync(external)).toBe(true)
+    } finally {
+      // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root.
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("reports a removed outside checkout when the staged root is restored", async () => {
+    const root = await mkdtemp(join(canonicalTmpdir(), "git-super-40869-partial-"))
+    try {
+      const { fixture, target, external } = nestedFixture(root)
+      const result = await superWorktreeRemove({
+        repo: fixture.product,
+        path: target,
+        retain: join(root, "retained"),
+        checkStagedWorktree: async () => ({ ok: false, reason: "injected staged custody failure" }),
+      })
+      expect(result).toMatchObject({
+        detail: { message: expect.stringContaining("injected staged custody failure") },
+        proof: { nestedCheckouts: [{ path: external, disposition: "deleted", holders: [] }] },
+      })
+      const retained = result.proof?.retention
+      if (retained?.kind !== "retained") throw new Error("the fixture did not create a retained manifest")
+      expect(JSON.parse(await readFile(retained.manifest, "utf8"))).toMatchObject({
+        nestedCheckouts: result.proof?.nestedCheckouts,
+      })
+      expect(existsSync(target)).toBe(true)
+      expect(existsSync(external)).toBe(false)
+    } finally {
+      // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root.
       await rm(root, { recursive: true, force: true })
     }
   })
