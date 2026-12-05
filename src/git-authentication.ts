@@ -89,6 +89,9 @@ export function gitAuthenticationEnvironment(source: NodeJS.ProcessEnv, helper?:
   return {
     ...env,
     ...(source.GIT_NO_LAZY_FETCH === "1" ? { GIT_NO_LAZY_FETCH: "1" } : {}),
+    // The selected pack sink measures acquired object bytes; it carries no
+    // authentication headers and must survive Gitomic/native recompilation.
+    ...(source.GIT_TRACE_PACKFILE === undefined ? {} : { GIT_TRACE_PACKFILE: source.GIT_TRACE_PACKFILE }),
     GIT_SUPER_AUTH_POLICY: JSON.stringify(policy),
     GIT_SSH_COMMAND: "false",
     // A repository may enable ext/custom helpers; none may escape to ambient credentials.

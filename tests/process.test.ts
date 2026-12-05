@@ -53,6 +53,7 @@ describe("GitProcess", () => {
     const context = {
       GIT_INDEX_FILE: join(root, "private-index"),
       GIT_OBJECT_DIRECTORY: objects,
+      GIT_TRACE_PACKFILE: join(root, "acquired.pack"),
       GIT_ALTERNATE_OBJECT_DIRECTORIES: join(repo, ".git", "objects"),
       GIT_AUTHOR_NAME: "Projection Author",
       GIT_AUTHOR_EMAIL: "author@example.test",
