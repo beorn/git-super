@@ -1,5 +1,5 @@
 import { lstat, readFile, realpath } from "node:fs/promises"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, dirname, join, relative, resolve } from "node:path"
 import type { ConditionalLogger } from "loggily"
 import { isStrictlyInside } from "removely"
 import type { NotCompared } from "./diff.ts"
@@ -221,7 +221,10 @@ async function rollback(store: GitWorktreeStore, path: string): Promise<Readonly
 }
 
 /** A private component store sits under the registration of its linked superproject. */
-async function privateComponentAuthor(git: GitWorktreeStore["git"], repo: string): Promise<string | undefined> {
+async function privateComponentAuthor(
+  git: GitWorktreeStore["git"],
+  repo: string,
+): Promise<Readonly<{ path: string; canonicalStore: string }> | undefined> {
   const commonDir = await realpath(await git.text(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]))
   for (let directory = commonDir; dirname(directory) !== directory; directory = dirname(directory)) {
     const admin = dirname(directory)
@@ -245,7 +248,21 @@ async function privateComponentAuthor(git: GitWorktreeStore["git"], repo: string
     const author = await realpath(dirname(gitfile))
     const ownerAdmin = await realpath(await git.text(author, ["rev-parse", "--absolute-git-dir"]))
     if (ownerAdmin !== admin) throw new Error(`author worktree ${author} no longer points to ${admin}`)
-    return author
+    // Module storage names need not match checkout paths. Keep the module's
+    // relative store address and let the primary store identify its checkout.
+    return { path: author, canonicalStore: join(dirname(registrations), "modules", relative(directory, commonDir)) }
+  }
+}
+
+async function canonicalComponentCheckout(git: GitWorktreeStore["git"], path: string): Promise<string | undefined> {
+  try {
+    const store = await realpath(path)
+    const checkout = await realpath(await git.text(store, ["rev-parse", "--path-format=absolute", "--show-toplevel"]))
+    const checkoutGitDir = await realpath(await git.text(checkout, ["rev-parse", "--absolute-git-dir"]))
+    return checkoutGitDir === store ? checkout : undefined
+  } catch {
+    // silent-fallback-allow: the refusal tells the caller to select the canonical component checkout explicitly.
+    return undefined
   }
 }
 
@@ -359,15 +376,18 @@ export async function superWorktreeAdd(options: SuperWorktreeAddOptions): Promis
     const author = await privateComponentAuthor(store.git, repo)
     if (author !== undefined) {
       path = canonicalProspectivePath(requestedPath)
-      if (path !== author && !isStrictlyInside(path, author)) {
+      if (path !== author.path && !isStrictlyInside(path, author.path)) {
         const commit = await store.git.commit(repo, frozenCommit)
+        const canonical = await canonicalComponentCheckout(store.git, author.canonicalStore)
+        const source = canonical === undefined ? "<canonical-component-checkout>" : shellQuote(canonical)
+        const hint = canonical === undefined ? " (the component's checkout under the shared dev repo)" : ""
         return failed(
           "failed",
           detail(
             "private-component-worktree-outside-author-root",
             "add",
-            `Worktree ${requestedPath} is outside ${author}, which owns the selected private component store.`,
-            `Use git super --repo <canonical-component-checkout> worktree add ${shellQuote(requestedPath)} ${shellQuote(commit)}`,
+            `Worktree ${requestedPath} is outside ${author.path}, whose private component store would be retired with it, losing this checkout.`,
+            `Use git super --repo ${source} worktree add ${shellQuote(requestedPath)} ${shellQuote(commit)}${hint}`,
           ),
           commit,
         )
