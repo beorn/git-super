@@ -204,43 +204,53 @@ function referenceStoreHas(fixture: SuperFixture, pin: string): boolean {
 }
 
 describe("git super worktree add", () => {
-  it.each(["outside", "through a symlink", "from a detached scratch", "without a primary checkout"])(
-    "refuses a private component add %s (#40874)",
-    async (scenario) => {
-      const root = mkdtempSync(join(tmpdir(), "git-super-private-component-add-"))
-      roots.push(root)
-      const { product, pin, product_head } = createSuperproject(root)
-      const author = join(root, "author")
-      git(product, ["worktree", "add", "-q", "--detach", author, product_head])
-      git(author, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
-      const component = join(author, "vendor/dep")
-      const source = scenario === "from a detached scratch" ? join(root, "private-source") : component
-      if (source !== component) git(component, ["worktree", "add", "-q", "--detach", source, pin])
-      if (scenario === "through a symlink") symlinkSync(root, join(author, "outside"))
-      const path =
-        scenario === "through a symlink" ? join(author, "outside", "scratch") : join(root, "scratch with spaces")
-      const primaryAbsent = scenario === "without a primary checkout"
-      if (primaryAbsent) git(product, ["submodule", "deinit", "--", "vendor/dep"])
-      const canonical = primaryAbsent
+  it.each([
+    "outside",
+    "through a symlink",
+    "from a detached scratch",
+    "without a primary checkout",
+    "with a redirected primary store",
+  ])("refuses a private component add %s (#40874)", async (scenario) => {
+    const root = mkdtempSync(join(tmpdir(), "git-super-private-component-add-"))
+    roots.push(root)
+    const { product, pin, product_head } = createSuperproject(root)
+    const author = join(root, "author")
+    git(product, ["worktree", "add", "-q", "--detach", author, product_head])
+    git(author, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
+    const component = join(author, "vendor/dep")
+    const source = scenario === "from a detached scratch" ? join(root, "private-source") : component
+    if (source !== component) git(component, ["worktree", "add", "-q", "--detach", source, pin])
+    if (scenario === "through a symlink") symlinkSync(root, join(author, "outside"))
+    const path =
+      scenario === "through a symlink" ? join(author, "outside", "scratch") : join(root, "scratch with spaces")
+    const primaryAbsent = scenario === "without a primary checkout"
+    if (primaryAbsent) git(product, ["submodule", "deinit", "--", "vendor/dep"])
+    const redirected = scenario === "with a redirected primary store"
+    if (redirected) {
+      const store = git(join(product, "vendor/dep"), ["rev-parse", "--absolute-git-dir"])
+      renameSync(store, `${store}-moved`)
+      symlinkSync(`${store}-moved`, store)
+    }
+    const canonical =
+      primaryAbsent || redirected
         ? "<canonical-component-checkout>"
         : shellQuote(realpathSync(join(product, "vendor/dep")))
-      const hint = primaryAbsent ? " (the component's checkout under the shared dev repo)" : ""
-      const registrations = git(component, ["worktree", "list", "--porcelain"])
-      const stdout = outputSink()
-      const stderr = outputSink()
+    const hint = primaryAbsent || redirected ? " (the component's checkout under the shared dev repo)" : ""
+    const registrations = git(component, ["worktree", "list", "--porcelain"])
+    const stdout = outputSink()
+    const stderr = outputSink()
 
-      expect(await runCli(["--repo", source, "--json", "worktree", "add", path, "HEAD"], stdout, stderr)).toBe(2)
-      const detail = JSON.parse(stdout.output).detail
-      expect(detail).toMatchObject({
-        code: "private-component-worktree-outside-author-root",
-        message: expect.stringContaining(author),
-        remedy: `Use git super --repo ${canonical} worktree add ${shellQuote(path)} ${shellQuote(pin)}${hint}`,
-      })
-      expect(detail.message).toContain("whose private component store would be retired with it, losing this checkout.")
-      expect(existsSync(path)).toBe(false)
-      expect(git(component, ["worktree", "list", "--porcelain"])).toBe(registrations)
-    },
-  )
+    expect(await runCli(["--repo", source, "--json", "worktree", "add", path, "HEAD"], stdout, stderr)).toBe(2)
+    const detail = JSON.parse(stdout.output).detail
+    expect(detail).toMatchObject({
+      code: "private-component-worktree-outside-author-root",
+      message: expect.stringContaining(author),
+      remedy: `Use git super --repo ${canonical} worktree add ${shellQuote(path)} ${shellQuote(pin)}${hint}`,
+    })
+    expect(detail.message).toContain("whose private component store would be retired with it, losing this checkout.")
+    expect(existsSync(path)).toBe(false)
+    expect(git(component, ["worktree", "list", "--porcelain"])).toBe(registrations)
+  })
 
   it("uses the checked inside destination if an alias changes while registration waits (#40874)", async () => {
     const root = mkdtempSync(join(tmpdir(), "git-super-private-component-alias-"))

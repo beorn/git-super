@@ -256,10 +256,17 @@ async function privateComponentAuthor(
 
 async function canonicalComponentCheckout(git: GitWorktreeStore["git"], path: string): Promise<string | undefined> {
   try {
-    const store = await realpath(path)
-    const checkout = await realpath(await git.text(store, ["rev-parse", "--path-format=absolute", "--show-toplevel"]))
-    const checkoutGitDir = await realpath(await git.text(checkout, ["rev-parse", "--absolute-git-dir"]))
-    return checkoutGitDir === store ? checkout : undefined
+    let store = path
+    while ((await realpath(store)) === store) {
+      const checkout = await realpath(await git.text(store, ["rev-parse", "--path-format=absolute", "--show-toplevel"]))
+      const checkoutGitDir = await realpath(await git.text(checkout, ["rev-parse", "--absolute-git-dir"]))
+      if (checkoutGitDir !== store) return undefined
+      const enclosing = await privateComponentAuthor(git, checkout)
+      if (enclosing === undefined) return checkout
+      // Rebasing a nested private store removes an enclosing worktree registration.
+      if (enclosing.canonicalStore.length >= store.length) return undefined
+      store = enclosing.canonicalStore
+    }
   } catch {
     // silent-fallback-allow: the refusal tells the caller to select the canonical component checkout explicitly.
     return undefined
