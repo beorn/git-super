@@ -285,6 +285,39 @@ describe("git super worktree add", () => {
     expect(existsSync(join(root, "scratch"))).toBe(false)
   })
 
+  it("finds a nested primary checkout through an unmaterialized intermediate store (#40874)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "git-super-nested-canonical-add-"))
+    roots.push(root)
+    const { product: middle } = createSuperproject(root)
+    const product = join(root, "outer-product")
+    initRepository(product, "readme", "outer fixture")
+    git(product, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", middle, "vendor/middle"])
+    git(product, ["commit", "-qm", "add middle"])
+    git(product, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "-q"])
+
+    const author = join(root, "author")
+    git(product, ["worktree", "add", "-q", "--detach", author, "HEAD"])
+    git(author, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
+    const authorMiddle = join(author, "vendor/middle")
+    const middleStore = git(authorMiddle, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    const nestedAuthor = join(author, "nested-author")
+    git(authorMiddle, ["worktree", "add", "-q", "--detach", nestedAuthor, "HEAD"])
+    git(nestedAuthor, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
+    expect(existsSync(join(middleStore, "modules/vendor/dep"))).toBe(false)
+
+    const source = join(nestedAuthor, "vendor/dep")
+    const pin = git(source, ["rev-parse", "HEAD"])
+    const path = join(root, "scratch")
+    const canonical = realpathSync(join(product, "vendor/middle/vendor/dep"))
+    const stdout = outputSink()
+    expect(await runCli(["--repo", source, "--json", "worktree", "add", path, "HEAD"], stdout, outputSink())).toBe(2)
+    expect(JSON.parse(stdout.output).detail).toMatchObject({
+      code: "private-component-worktree-outside-author-root",
+      remedy: `Use git super --repo ${shellQuote(canonical)} worktree add ${shellQuote(path)} ${shellQuote(pin)}`,
+    })
+    expect(existsSync(path)).toBe(false)
+  })
+
   it("admits inside and canonical component adds and keeps canonical scratch after author retirement (#40874)", async () => {
     const root = mkdtempSync(join(tmpdir(), "git-super-canonical-component-add-"))
     roots.push(root)
