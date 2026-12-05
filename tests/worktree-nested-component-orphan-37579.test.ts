@@ -7,21 +7,33 @@
  * @testonly none
  */
 import { existsSync, writeFileSync } from "node:fs"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+import { inspectPathHolderCensus } from "removely"
 import { createGitWorktreeStore } from "../src/worktree.ts"
 import { createLocalGitProcess } from "../src/process.ts"
 import { runCli } from "../src/cli.ts"
+import type { WorktreeRemovalProof } from "../src/worktree-removal.ts"
 import { addNestedAlphaSubmodule, canonicalTmpdir, createProductFixture, git } from "./fixture.ts"
 
+vi.mock("removely", async (original) => ({
+  ...(await original<typeof import("removely")>()),
+  inspectPathHolderCensus: vi.fn(),
+}))
+
 /** One super worktree holding a component worktree whose checkout sits outside it, registered under its admin dir. */
-function nestedFixture(root: string) {
+function nestedFixture(root: string, insideRoot = false) {
   const fixture = createProductFixture(root)
   const target = join(root, "target")
   git(fixture.product, "worktree", "add", "--detach", target)
   git(target, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
-  const external = join(root, "alpha-external")
+  const external = join(insideRoot ? target : root, "alpha-external")
+  if (insideRoot) {
+    const excludes = join(root, "fixture-excludes")
+    writeFileSync(excludes, "/alpha-external/\n")
+    git(target, "config", "core.excludesFile", excludes)
+  }
   git(join(target, "packages/alpha"), "worktree", "add", "-b", "task/external", external, "HEAD")
   const admin = git(external, "rev-parse", "--absolute-git-dir")
   expect(admin).toContain("/modules/")
@@ -30,15 +42,35 @@ function nestedFixture(root: string) {
 }
 
 describe("#37579 nested component worktree outside the removed parent", () => {
-  it.each(["cwd", "open file"] as const)(
-    "preserves both checkouts when a process holds the external %s",
-    async (source) => {
+  beforeEach(() => {
+    vi.mocked(inspectPathHolderCensus)
+      .mockReset()
+      .mockResolvedValue({
+        holders: [],
+        coverage: { platform: "darwin", mechanism: "lsof", complete: true },
+      })
+  })
+
+  it.each([
+    { source: "cwd", insideRoot: false },
+    { source: "open file", insideRoot: false },
+    { source: "mapped file", insideRoot: false },
+    { source: "cwd", insideRoot: true },
+  ] as const)(
+    "preserves both checkouts when a process holds $source (inside root: $insideRoot)",
+    async ({ source, insideRoot }) => {
       const root = await mkdtemp(join(canonicalTmpdir(), "git-super-40869-live-"))
       try {
-        const { fixture, target, external } = nestedFixture(root)
+        const { fixture, target, external } = nestedFixture(root, insideRoot)
         // The external checkout is clean in both cases: an open descriptor is not a Git change.
+        const file = JSON.stringify(join(external, ".git"))
         const openFile =
-          source === "open file" ? `require("node:fs").openSync(${JSON.stringify(join(external, ".git"))}, "r");` : ""
+          source === "open file"
+            ? `require("node:fs").openSync(${file}, "r");`
+            : source === "mapped file"
+              ? `globalThis.checkoutMap = Bun.mmap(${file});`
+              : ""
+        const kind = source === "cwd" ? "cwd" : source === "open file" ? "fd" : "map"
         const holder = Bun.spawn(
           [process.execPath, "-e", `${openFile} console.log("ready"); setInterval(() => {}, 1000);`],
           { cwd: source === "cwd" ? external : root, stdout: "pipe", stderr: "inherit" },
@@ -51,10 +83,12 @@ describe("#37579 nested component worktree outside the removed parent", () => {
           } finally {
             reader.releaseLock()
           }
+          const real = await vi.importActual<typeof import("removely")>("removely")
+          vi.mocked(inspectPathHolderCensus).mockImplementation(real.inspectPathHolderCensus)
           const store = createGitWorktreeStore({ repo: fixture.product, gitProcess: createLocalGitProcess() })
           const removal = store.remove(target)
           await expect(removal).rejects.toThrow(external)
-          await expect(removal).rejects.toThrow(String(holder.pid))
+          await expect(removal).rejects.toThrow(`pid ${holder.pid} holds ${kind}`)
           expect(existsSync(join(target, ".git"))).toBe(true)
           expect(existsSync(join(external, ".git"))).toBe(true)
         } finally {
@@ -68,21 +102,99 @@ describe("#37579 nested component worktree outside the removed parent", () => {
     },
   )
 
+  it("preserves both checkouts and names the unreadable PID in the refusal proof", async () => {
+    const root = await mkdtemp(join(canonicalTmpdir(), "git-super-40869-incomplete-"))
+    try {
+      const { fixture, target, external } = nestedFixture(root)
+      const unavailable = { exited: 0, denied: 0, missing: 0, ambiguous: 0, unanswered: 0 }
+      const source = { readable: 0, notApplicable: 0, unavailable }
+      vi.mocked(inspectPathHolderCensus).mockResolvedValue({
+        holders: [],
+        coverage: {
+          platform: "linux",
+          scope: "all-visible",
+          procRoot: "/proc",
+          complete: false,
+          processes: {
+            enumerated: 1,
+            sameUid: 0,
+            otherUid: 1,
+            admitted: 1,
+            inspected: 1,
+            excluded: 0,
+            zombie: 0,
+            sourceDenied: 1,
+            sourceUnanswered: 0,
+            sourceMissing: 0,
+            sourceAmbiguous: 0,
+            unavailable,
+          },
+          sources: { cwd: source, exe: source, root: source, argv: source, maps: source, fd: source },
+          unreadable: [
+            {
+              pid: 12345,
+              denied: ["maps"],
+              issues: [{ source: "maps", resource: "/proc/12345/maps", reason: "denied" }],
+            },
+          ],
+        },
+      })
+      const store = createGitWorktreeStore({ repo: fixture.product, gitProcess: createLocalGitProcess() })
+      let proof: WorktreeRemovalProof | undefined
+      await expect(
+        store.remove(target, {
+          retention: {
+            root: join(root, "retained"),
+            report: (result) => {
+              proof = result
+            },
+          },
+        }),
+      ).rejects.toThrow("census incomplete 12345")
+      expect(inspectPathHolderCensus).toHaveBeenCalledWith(external, expect.objectContaining({ scope: "all-visible" }))
+      expect(proof?.nestedCheckouts).toMatchObject([{ path: external, disposition: "refused", holders: [] }])
+      expect(existsSync(join(target, ".git"))).toBe(true)
+      expect(existsSync(join(external, ".git"))).toBe(true)
+      expect(existsSync(join(root, "retained"))).toBe(false)
+    } finally {
+      // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root.
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it("removes a clean component worktree whose HEAD the component store still keeps", async () => {
     const root = await mkdtemp(join(canonicalTmpdir(), "git-super-37579-clean-"))
     try {
       const { fixture, target, external } = nestedFixture(root)
+      const sha = git(external, "rev-parse", "HEAD")
       const lines: string[] = []
       const store = createGitWorktreeStore({
         repo: fixture.product,
         gitProcess: createLocalGitProcess(),
         report: (line) => lines.push(line),
       })
-      await store.remove(target)
+      let proof: WorktreeRemovalProof | undefined
+      await store.remove(target, {
+        retention: {
+          root: join(root, "retained"),
+          report: (result) => {
+            proof = result
+          },
+        },
+      })
       expect(existsSync(target)).toBe(false)
       expect(existsSync(external)).toBe(false)
       expect(lines.join("")).toContain(`${external}: will remove (clean, contained)`)
       expect(lines.join("")).toContain(`${external}: removed (clean, contained)`)
+      expect(proof?.nestedCheckouts).toMatchObject([
+        { path: external, sha, insideRoot: false, disposition: "deleted", holders: [], censusAt: expect.any(String) },
+      ])
+      const retained = proof?.retention
+      expect(retained?.kind).toBe("retained")
+      if (retained?.kind !== "retained") throw new Error("the fixture did not create a retained manifest")
+      expect(JSON.parse(await readFile(retained.manifest, "utf8"))).toMatchObject({
+        nestedCheckouts: proof?.nestedCheckouts,
+      })
     } finally {
       // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root
       await rm(root, { recursive: true, force: true })

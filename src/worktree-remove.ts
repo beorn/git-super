@@ -144,16 +144,27 @@ export async function superWorktreeRemove(options: SuperWorktreeRemoveOptions): 
       ...(outcome !== undefined && "remainder" in outcome ? { remainder: outcome.remainder } : {}),
     }
   } catch (error) {
+    const refusedNested =
+      proof?.retained === null &&
+      !!proof.nestedCheckouts?.length &&
+      proof.nestedCheckouts.every(({ disposition }) => disposition === "refused")
     const detail = {
       code: "worktree-remove-failed",
-      phase: removalReturned || proof !== undefined ? "remove" : "retention",
+      phase: !refusedNested && (removalReturned || proof !== undefined) ? "remove" : "retention",
       message: `worktree ${path} could not be removed: ${error instanceof Error ? error.message : String(error)}`,
       remedy:
         "Resolve the reported condition and inspect git worktree list before retrying; retained stores are never removed automatically.",
     }
     return {
       ...gitSuperResult(
-        [{ repository: repo, state: removalReturned || proof !== undefined ? "unknown" : "failed", refs: [], detail }],
+        [
+          {
+            repository: repo,
+            state: !refusedNested && (removalReturned || proof !== undefined) ? "unknown" : "failed",
+            refs: [],
+            detail,
+          },
+        ],
         detail,
       ),
       path,

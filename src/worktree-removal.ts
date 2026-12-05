@@ -180,6 +180,16 @@ export type WorktreeRemovalProof = Readonly<{
   writerLocks: readonly WriterLockProof[]
   createdWriterLocks: readonly WriterLockProof[]
   notCompared: readonly NotCompared[]
+  nestedCheckouts?: readonly Readonly<{
+    path: string
+    component: string
+    sha: string
+    insideRoot: boolean
+    disposition: "deleted" | "refused"
+    holders: readonly Readonly<{ pid: number; kind: "cwd" | "fd" | "map" }>[]
+    censusAt: string
+    scopeExclusions: readonly string[]
+  }>[]
   componentCustody?: ComponentCustodyProof
   /**
    * 34787 (@cto 34787-component-retention-ruling correction 3): each repository's HEAD in the verified snapshot the

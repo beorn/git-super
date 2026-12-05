@@ -8,7 +8,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { join, relative } from "node:path"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { tryAcquireFlock } from "@bearly/flock"
 import {
   CUSTODY_FRESHNESS_INPUT_SPEC,
@@ -24,6 +24,15 @@ import { gitLineStream, MAX_LINE_LENGTH, type GitStreamOutcome } from "../src/re
 import type { GitRun } from "../src/retention-contents.ts"
 import { superWorktreeRemove } from "../src/worktree-remove.ts"
 import { addNestedAlphaSubmodule, canonicalTmpdir, createProductFixture, createRepository, git } from "./fixture.ts"
+
+// These fixtures exercise Git custody and cleanup independently of the host's process census.
+vi.mock("removely", async (original) => ({
+  ...(await original<typeof import("removely")>()),
+  inspectPathHolderCensus: async () => ({
+    holders: [],
+    coverage: { platform: "darwin", mechanism: "lsof", complete: true },
+  }),
+}))
 
 describe("git-super worktree remove of a vendor component worktree (28393)", () => {
   /**
