@@ -12,7 +12,7 @@
  * @testonly none
  * @reach fs-walk <fixture-only: linked worktrees and module stores under mkdtempSync(canonicalTmpdir())>
  */
-import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join, relative } from "node:path"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import {
@@ -108,6 +108,13 @@ function refusal(run: () => unknown): string {
 }
 
 describe("slot module store custody", () => {
+  // CTO ad6c3c1e/f959e597: custody must yield Git to its caller's driver. The
+  // runtime cases cover known paths; this assertion also rejects an unexercised native bypass.
+  test("module-store custody has no native synchronous Git driver", () => {
+    const source = readFileSync(new URL("../src/module-store-custody.ts", import.meta.url), "utf8")
+    expect(source).not.toMatch(/["'](?:node:)?child_process["']|\b(?:execFileSync|execSync|spawnSync|tryGit)\b/u)
+  })
+
   // The selected runner owns transport admission. Environment-only coverage cannot
   // catch a custody reader bypassing the caller's runner for its remote observation.
   test.each(["orphan", "declared-empty", "recover", "hydrate"] as const)(
