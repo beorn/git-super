@@ -735,6 +735,94 @@ describe("createGitWorktreeStore", () => {
     }
   })
 
+  /** @failure A failed removal leaves the checkout intact but Git cannot read its administration. */
+  it("previews and repairs missing worktree administration only from matching custody", async () => {
+    const root = await mkdtemp(join(canonicalTmpdir(), "git-super-incomplete-admin-"))
+    try {
+      const repo = join(root, "repo")
+      createRepository(repo, "root.txt", "root\n")
+      const store = createLocalGitWorktreeStore({ repo })
+      const checkout = join(root, "checkout")
+      const retained = join(root, "retained")
+      const taskRef = "refs/heads/task/retained-checkout"
+      const head = git(repo, ["rev-parse", "HEAD"]).trim()
+      git(repo, ["update-ref", taskRef, head])
+      await store.add({ kind: "detached", path: checkout, ref: taskRef })
+      const admin = git(checkout, ["rev-parse", "--absolute-git-dir"]).trim()
+      const headFile = join(admin, "HEAD")
+      const commonFile = join(admin, "commondir")
+      const common = git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim()
+      const pointer = await readFile(join(checkout, ".git"), "utf8")
+      const index = await readFile(join(admin, "index"))
+      await mkdir(retained)
+      await writeFile(join(retained, "manifest.json"), JSON.stringify({ path: checkout, head }))
+      await rm(headFile)
+      await rm(commonFile)
+
+      const reports: unknown[] = []
+      const repair = {
+        retained,
+        taskRef,
+        report: (proof: unknown) => {
+          reports.push(proof)
+        },
+      }
+      await store.recoverDestroyed(checkout, "preview incomplete administration", undefined, repair)
+      expect(reports).toEqual([
+        {
+          state: "admin-incomplete",
+          path: checkout,
+          head,
+          applied: false,
+          writes: [
+            { path: commonFile, content: `${common}\n` },
+            { path: headFile, content: `ref: ${taskRef}\n` },
+          ],
+        },
+      ])
+      expect(existsSync(headFile)).toBe(false)
+      expect(existsSync(commonFile)).toBe(false)
+
+      await writeFile(join(repo, "next.txt"), "next\n")
+      git(repo, ["add", "next.txt"])
+      git(repo, ["commit", "-qm", "advance fixture task"])
+      git(repo, ["update-ref", taskRef, "HEAD"])
+      await expect(
+        store.recoverDestroyed(checkout, "repair incomplete administration", undefined, { ...repair, apply: true }),
+      ).rejects.toThrow(/retained manifest.*task ref/u)
+      expect(existsSync(headFile)).toBe(false)
+      expect(existsSync(commonFile)).toBe(false)
+
+      git(repo, ["update-ref", taskRef, head])
+      const other = join(root, "other")
+      git(repo, ["worktree", "add", other, "task/retained-checkout"])
+      await expect(
+        store.recoverDestroyed(checkout, "repair incomplete administration", undefined, { ...repair, apply: true }),
+      ).rejects.toThrow(/already checked out/u)
+      expect(existsSync(headFile)).toBe(false)
+      expect(existsSync(commonFile)).toBe(false)
+      git(other, ["switch", "--detach"])
+      await store.recoverDestroyed(checkout, "repair incomplete administration", undefined, { ...repair, apply: true })
+      expect(reports[1]).toMatchObject({ state: "admin-incomplete", applied: true })
+      expect(await readFile(join(checkout, ".git"), "utf8")).toBe(pointer)
+      expect(await readFile(join(admin, "index"))).toEqual(index)
+      expect(git(checkout, ["symbolic-ref", "HEAD"]).trim()).toBe(taskRef)
+      expect(git(checkout, ["rev-parse", "HEAD"]).trim()).toBe(head)
+      expect(git(checkout, ["--no-optional-locks", "status", "--porcelain"])).toBe("")
+
+      const symbolicHead = `ref: ${taskRef}\n`
+      await rm(commonFile)
+      await store.recoverDestroyed(checkout, "repair missing common directory", undefined, { ...repair, apply: true })
+      expect(reports[2]).toMatchObject({ writes: [{ path: commonFile, content: `${common}\n` }], applied: true })
+      expect(await readFile(headFile, "utf8")).toBe(symbolicHead)
+      await store.recoverDestroyed(checkout, "retry completed repair", undefined, { ...repair, apply: true })
+      expect(reports[3]).toMatchObject({ state: "complete", writes: [], applied: false })
+    } finally {
+      // raw-delete-allow: root is this test's fresh mkdtemp fixture.
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   /**
    * @failure Destroyed-checkout recovery keeps a child store that still borrows from a removable donor, so the
    * retained copy loses objects when that donor goes (26497, @cto finding 4).

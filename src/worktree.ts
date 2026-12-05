@@ -16,7 +16,7 @@ import {
 import { createHash, randomUUID } from "node:crypto"
 import { spawnSync } from "node:child_process"
 import { setTimeout as delay } from "node:timers/promises"
-import { appendFile, lstat, readFile, rm, rmdir, writeFile } from "node:fs/promises"
+import { appendFile, link, lstat, readFile, rm, rmdir, writeFile } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { tmpdir } from "node:os"
@@ -27,6 +27,7 @@ import {
   inspectRemovalStatusWithGit,
   prepareRemovalBorrowers,
   prepareWorktreeModulesRetention,
+  readStoredManifest,
   rehomeBorrowers,
   checkRemovalExecution,
   notRetainedRemovalProof,
@@ -84,6 +85,79 @@ import {
 
 export type GitResult = Readonly<{ code: number; stdout: string; stderr: string }>
 export type Git = ReturnType<typeof createGit>
+
+type AdminRecoveryFile = Readonly<{ path: string; content: string }>
+type AdminRecoveryReport = Readonly<{
+  state: "admin-incomplete" | "complete"
+  path: string
+  head: string
+  writes: readonly AdminRecoveryFile[]
+  applied: boolean
+  status?: string
+}>
+type AdminRecovery = Readonly<{
+  retained: string
+  taskRef: string
+  apply?: boolean
+  report: (proof: AdminRecoveryReport) => unknown
+}>
+
+async function readAdminFile(path: string): Promise<string | undefined> {
+  try {
+    if (!(await lstat(path)).isFile()) throw new Error(`worktree administration file '${path}' is not a regular file`)
+    return (await readFile(path, "utf8")).replace(/\r?\n$/u, "")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+    throw error
+  }
+}
+
+async function planAdminRecovery(git: Git, repo: string, common: string, path: string, repair: AdminRecovery) {
+  const checkout = realpathSync(path)
+  if (checkout !== resolve(path)) throw new Error(`worktree '${path}' is redirected`)
+  const gitfile = join(checkout, ".git")
+  const pointer = /^gitdir: ([^\r\n]+)$/u.exec((await readAdminFile(gitfile)) ?? "")?.[1]
+  if (pointer === undefined) throw new Error(`worktree '${checkout}' has no readable gitfile`)
+  const admin = resolve(checkout, pointer)
+  if (dirname(admin) !== join(common, "worktrees") || realpathSync(admin) !== admin) {
+    throw new Error(`worktree '${checkout}' points outside the owning administration: '${admin}'`)
+  }
+  const backlink = await readAdminFile(join(admin, "gitdir"))
+  if (backlink === undefined || resolve(admin, backlink) !== gitfile) {
+    throw new Error(`worktree administration '${admin}' does not point back to '${gitfile}'`)
+  }
+  const stored = readStoredManifest(repair.retained)
+  if (!stored.ok) throw new Error(`cannot restore '${checkout}' from retained manifest: ${stored.reason}`)
+  const head = stored.manifest.head
+  if (stored.manifest.path !== checkout || typeof head !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
+    throw new Error(`retained manifest in '${repair.retained}' does not identify '${checkout}' and its commit`)
+  }
+  if (!repair.taskRef.startsWith("refs/heads/")) throw new Error(`recovery needs a full task branch ref`)
+  await git.text(repo, ["check-ref-format", repair.taskRef])
+  if ((await git.text(repo, ["rev-parse", "--verify", `${repair.taskRef}^{commit}`])) !== head) {
+    throw new Error(`retained manifest head ${head} disagrees with task ref '${repair.taskRef}'`)
+  }
+  const otherHolder = (await listWorktrees(git, repo)).find(
+    (row) => row.branch === repair.taskRef && row.path !== checkout,
+  )
+  if (otherHolder !== undefined) {
+    throw new Error(`task ref '${repair.taskRef}' is already checked out in '${otherHolder.path}'`)
+  }
+  const commonFile = join(admin, "commondir")
+  const headFile = join(admin, "HEAD")
+  const previousCommon = await readAdminFile(commonFile)
+  const previousHead = await readAdminFile(headFile)
+  if (previousCommon !== undefined && (previousCommon === "" || resolve(admin, previousCommon) !== common)) {
+    throw new Error(`existing '${commonFile}' does not identify the owning repository '${common}'`)
+  }
+  if (previousHead !== undefined && previousHead !== head && previousHead !== `ref: ${repair.taskRef}`) {
+    throw new Error(`existing '${headFile}' disagrees with retained manifest head ${head}`)
+  }
+  const writes: AdminRecoveryFile[] = []
+  if (previousCommon === undefined) writes.push({ path: commonFile, content: `${common}\n` })
+  if (previousHead === undefined) writes.push({ path: headFile, content: `ref: ${repair.taskRef}\n` })
+  return { path: checkout, head, writes }
+}
 
 export type ComponentCustodyPolicy = Readonly<{ primaryRoot: string; targetBranch: string }>
 export type ComponentCustodyRefusal = Readonly<{
@@ -3071,7 +3145,44 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       path: string,
       operation = `recover destroyed worktree ${path}`,
       retention?: WorktreeRetention,
+      adminRecovery?: AdminRecovery,
     ): Promise<void> {
+      if (adminRecovery !== undefined) {
+        if (retention !== undefined) throw new Error("admin repair cannot also retire the worktree's module stores")
+        const apply = adminRecovery.apply === true
+        const common = realpathSync(await git.text(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]))
+        const recover = async (): Promise<void> => {
+          const plan = await planAdminRecovery(git, repo, common, path, adminRecovery)
+          const state = plan.writes.length === 0 ? "complete" : "admin-incomplete"
+          if (!apply) {
+            adminRecovery.report({ ...plan, state, applied: false })
+            return
+          }
+          for (const file of plan.writes) {
+            // Publish complete bytes without replacing an administration file that another writer restored.
+            const stagingDirectory = mkdtempSync(join(dirname(file.path), "yrd-admin-recovery-"))
+            const staged = join(stagingDirectory, "contents")
+            try {
+              await writeFile(staged, file.content, { flag: "wx" })
+              await link(staged, file.path)
+            } finally {
+              await rm(staged, { force: true })
+              await rmdir(stagingDirectory)
+            }
+          }
+          if ((await git.text(plan.path, ["rev-parse", "--verify", "HEAD^{commit}"])) !== plan.head) {
+            throw new Error(`restored worktree '${plan.path}' does not resolve retained HEAD ${plan.head}`)
+          }
+          if ((await git.text(plan.path, ["rev-parse", "--show-toplevel"])) !== plan.path) {
+            throw new Error(`restored worktree '${plan.path}' resolves to a different checkout`)
+          }
+          const status = await git.text(plan.path, ["--no-optional-locks", "status", "--porcelain"])
+          adminRecovery.report({ ...plan, state, applied: plan.writes.length > 0, status })
+        }
+        if (apply) await runWithMutationLock(join(common, "yrd-worktree-mutations"), operation, recover)
+        else await recover()
+        return
+      }
       const mutationDirectory = await mutationLock()
       let mutationLease: WriterLock | undefined = await acquireMutationLock(mutationDirectory, operation)
       try {
