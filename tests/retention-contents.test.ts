@@ -13,8 +13,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Readable } from "node:stream"
 import { afterEach, describe, expect, test } from "vitest"
+import { withGitEnvironment } from "../src/git.ts"
 import {
   defaultGitRun,
+  defaultGitStream,
   readReflogEntries,
   scanContents,
   type ContentsScan,
@@ -125,6 +127,54 @@ function scan(
 const ZERO = "0".repeat(40)
 
 describe("retention contents scan — gate 4 (#27443(b))", () => {
+  // Native custody readers must retain the caller's compiled policy even when a
+  // per-call overlay only adds read-safety fields. Existing fixtures use file
+  // remotes and cannot detect a lost credential helper or SSH-denial setting.
+  test.each(["capture", "stream"] as const)(
+    "%s retains scoped Git policy without inheriting repository routing",
+    async (mode) => {
+      const { root } = repoWithCommit("git-super-retention-policy-")
+      git(root, ["config", "credential.helper", "fixture-inherited"])
+      const read = async (args: readonly string[]): Promise<string> => {
+        const options = { env: { GIT_NO_LAZY_FETCH: "1" } }
+        if (mode === "capture") {
+          const result = defaultGitRun(["-C", root, ...args], options)
+          expect(result.code, result.stderr).toBe(0)
+          return result.stdout.trim()
+        }
+        const stream = defaultGitStream(["-C", root, ...args], options)
+        const lines: string[] = []
+        for await (const line of stream.lines) lines.push(line)
+        const result = await stream.outcome
+        expect(result.code, result.stderr).toBe(0)
+        return lines.join("\n").trim()
+      }
+      await Promise.all(
+        ["fixture-first", "fixture-second"].map((helper) =>
+          withGitEnvironment(
+            {
+              ...process.env,
+              GIT_DIR: join(root, "wrong-repository"),
+              GIT_OBJECT_DIRECTORY: join(root, "wrong-objects"),
+              GIT_CONFIG_COUNT: "2",
+              GIT_CONFIG_KEY_0: "credential.helper",
+              GIT_CONFIG_VALUE_0: helper,
+              GIT_CONFIG_KEY_1: "protocol.ssh.allow",
+              GIT_CONFIG_VALUE_1: "never",
+            },
+            async () => {
+              await Promise.resolve()
+              expect(await read(["config", "--get", "credential.helper"])).toBe(helper)
+              expect(await read(["config", "--get", "protocol.ssh.allow"])).toBe("never")
+              expect(await read(["rev-parse", "--show-toplevel"])).toBe(root)
+            },
+          ),
+        ),
+      )
+      expect(await read(["config", "--get", "credential.helper"])).toBe("fixture-inherited")
+    },
+  )
+
   /**
    * @failure The shared reader loses no-message creation records, splits inside an ident, or silently skips malformed OIDs.
    * @level l1

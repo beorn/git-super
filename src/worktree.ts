@@ -47,7 +47,7 @@ import {
   nothingUnpublished,
   type NothingUnpublishedVerdict,
 } from "./nothing-unpublished.ts"
-import { cleanGitEnvironment, cleanGitRepositoryEnvironment, probeRepository } from "./git.ts"
+import { cleanGitEnvironment, cleanGitRepositoryEnvironment, probeRepository, withGitEnvironment } from "./git.ts"
 import { createLocalGitProcess, type GitProcess, type GitProcessResult } from "./process.ts"
 import {
   readReflogEntries,
@@ -1604,7 +1604,10 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
     // A retained removal copies the whole store population, so nothing is destroyed by it.
     const stores = retained
       ? []
-      : inspectModuleStores(path, gitDir, custody.excludedStores, custody.unclaimedExclusions).stores
+      : withGitEnvironment(
+          options.env ?? cleanGitRepositoryEnvironment(),
+          () => inspectModuleStores(path, gitDir, custody.excludedStores, custody.unclaimedExclusions).stores,
+        )
     const rehome = await prepareRemovalBorrowers(git, path, common, gitDir, custody, excludedSubmodules)
     return {
       gitDir,
@@ -2113,7 +2116,9 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         if (removeOptions.componentCustody === undefined && !retentionCopy) {
           const recoverableStarted = Date.now()
           try {
-            assertModuleRefsRecoverable(path, gitDir)
+            withGitEnvironment(options.env ?? cleanGitRepositoryEnvironment(), () =>
+              assertModuleRefsRecoverable(path, gitDir),
+            )
           } catch (error) {
             if (retentionSkip === undefined) throw error
             // #38198: every HEAD is published and the worktree is clean, but a module store still keeps refs that die
@@ -3369,7 +3374,11 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         try {
           if (retention === undefined) {
             // Keep the same value inspection; unresolved value preserves the registration and all its stores.
-            preserveModuleStoreValueBeforeDelete(inspectDestroyedModuleStores(directory).stores)
+            const stores = withGitEnvironment(
+              options.env ?? cleanGitRepositoryEnvironment(),
+              () => inspectDestroyedModuleStores(directory).stores,
+            )
+            preserveModuleStoreValueBeforeDelete(stores)
             await rehomeBorrowers(common, directory, join(directory, "modules"))
           } else {
             const identity = await inspectWorktree(git, repo, path)

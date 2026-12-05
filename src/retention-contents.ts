@@ -26,6 +26,7 @@ import { spawnSync } from "node:child_process"
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { isAbsolute, join, relative, sep } from "node:path"
 import { alternateEntries } from "./alternates.ts"
+import { cleanGitRepositoryEnvironment } from "./git.ts"
 import type { ManifestEntry } from "./worktree-removal.ts"
 import {
   assertStreamComplete,
@@ -74,18 +75,13 @@ export type GitStreamFactory = (args: readonly string[], options?: GitStreamOpti
 export const defaultGitStream: GitStreamFactory = (args, options = {}) =>
   gitLineStream(args, {
     ...options,
-    ...(options.env === undefined
-      ? {}
-      : {
-          env: {
-            PATH: process.env.PATH ?? "",
-            HOME: process.env.HOME ?? "",
-            GIT_CONFIG_NOSYSTEM: "1",
-            GIT_TERMINAL_PROMPT: "0",
-            GIT_OPTIONAL_LOCKS: "0",
-            ...options.env,
-          },
-        }),
+    env: {
+      ...cleanGitRepositoryEnvironment(),
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_OPTIONAL_LOCKS: "0",
+      ...options.env,
+    },
   })
 
 export interface ContentsBounds {
@@ -286,8 +282,7 @@ export function defaultGitRun(args: readonly string[], options: GitRunOptions = 
     killSignal: options.killSignal ?? "SIGKILL",
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     env: {
-      PATH: process.env.PATH ?? "",
-      HOME: process.env.HOME ?? "",
+      ...cleanGitRepositoryEnvironment(),
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_TERMINAL_PROMPT: "0",
       GIT_OPTIONAL_LOCKS: "0",

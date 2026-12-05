@@ -98,6 +98,33 @@ function refusal(run: () => unknown): string {
 }
 
 describe("slot module store custody", () => {
+  // Remote custody reads must use the worktree caller's transport policy, including
+  // synchronous module-store reads that do not pass through its GitProcess.
+  test.each(["inspect", "recover"] as const)(
+    "%s keeps the selected transport policy in synchronous module-store reads",
+    async (operation) => {
+      const slot = await linkedSlot(fixtureRoot("module-transport-policy"))
+      dropAlphaFromHead(slot.linked)
+      if (operation === "recover") renameSync(slot.linked, `${slot.linked}-moved`)
+      const guarded = createLocalGitWorktreeStore({
+        repo: slot.fixture.product,
+        env: {
+          ...process.env,
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "protocol.file.allow",
+          GIT_CONFIG_VALUE_0: "never",
+        },
+      })
+      const read = operation === "inspect" ? guarded.inspectRemoval(slot.linked) : guarded.recoverDestroyed(slot.linked)
+      await expect(read).rejects.toThrow("transport 'file' not allowed")
+      expect(existsSync(join(slot.modules, "packages/alpha"))).toBe(true)
+      expect(await slot.store.inspect(slot.linked)).toMatchObject({ registered: true })
+      // The selected policy is scoped to that call, not installed in global state.
+      // Without an explicit context the same local remote remains readable.
+      expect(moduleStoreValue(join(slot.modules, "packages/alpha")).valueCommits).toBe(0)
+    },
+  )
+
   test("an unreferenced store holding local work is measured", async () => {
     const slot = await linkedSlot(fixtureRoot("module-archive"))
     const tip = localCommit(slot.child)
