@@ -761,7 +761,7 @@ const worktreeRemove = commandNode<CommandContext, WorktreeRemoveParams, GitSupe
       }
       componentCustody = { primaryRoot: custody.primaryRoot, targetBranch: custody.targetBranch }
     }
-    assertLocalOnlyExcludesComponentCustody(input.localOnly === true, componentCustody)
+    assertLocalOnlyExcludesComponentCustody(input.localOnly === true || input.dryRun === true, componentCustody)
     return {
       path: input.path,
       retain: input.retain,

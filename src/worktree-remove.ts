@@ -80,7 +80,10 @@ export type SuperWorktreeRemoveResult = GitSuperResult &
 /** Retention and cleanliness are owned by the same store that performs native removal. */
 export async function superWorktreeRemove(options: SuperWorktreeRemoveOptions): Promise<SuperWorktreeRemoveResult> {
   // Refuse the contradiction before the first Git read: custody needs the remote local-only promises not to contact.
-  assertLocalOnlyExcludesComponentCustody(options.localOnly, options.componentCustody)
+  assertLocalOnlyExcludesComponentCustody(
+    options.localOnly === true || options.dryRun === true,
+    options.componentCustody,
+  )
   const repo = resolve(options.repo)
   const path = resolve(options.path)
   let proof: WorktreeRemovalProof | undefined

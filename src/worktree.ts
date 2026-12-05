@@ -220,17 +220,18 @@ async function planAdminRecovery(git: Git, repo: string, common: string, path: s
 export type ComponentCustodyPolicy = Readonly<{ primaryRoot: string; targetBranch: string }>
 
 /**
- * #40856: a local-only removal promises no network access, and the component-custody proof reads each component
+ * #40856: a local-only route promises no network access, and the component-custody proof reads each component
  * remote advertisement to compute freshness. Those cannot both be true, so the pair is refused by name before any
- * Git runs. A dry run never reaches the custody proof, so it keeps its preview.
+ * Git or lease. A dry run is a local-only route (a preview must not reach a remote), so it is refused too rather than
+ * silently dropping the custody request.
  */
 export function assertLocalOnlyExcludesComponentCustody(
-  localOnly: boolean | undefined,
+  localOnlyRoute: boolean,
   componentCustody: ComponentCustodyPolicy | undefined,
 ): void {
-  if (localOnly !== true || componentCustody === undefined) return
+  if (!localOnlyRoute || componentCustody === undefined) return
   throw new Error(
-    "worktree removal refused: local-only and component custody cannot be combined - custody freshness reads each component remote advertisement, which local-only promises never to contact; run the custody proof without a local-only route, or drop componentCustody. Nothing was read or changed.",
+    "worktree removal refused: a local-only route (--local-only, or a --dry-run, which implies it) cannot also ask for component custody - custody freshness reads each component remote advertisement, which a local-only route promises never to contact; run the custody proof without a local-only route, or drop componentCustody. Nothing was read or changed.",
   )
 }
 
@@ -2005,7 +2006,10 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       | Readonly<{ remainder: readonly string[]; compaction?: CompactionResult }>
       | Readonly<{ custodyRefusal: ComponentCustodyRefusal }>
     > {
-      assertLocalOnlyExcludesComponentCustody(removeOptions.localOnly, removeOptions.componentCustody)
+      assertLocalOnlyExcludesComponentCustody(
+        removeOptions.localOnly === true || removeOptions.dryRun === true,
+        removeOptions.componentCustody,
+      )
       const execution = { signal: options.signal, remainingMs: options.remainingMs }
       checkRemovalExecution(execution)
       await assertRemovalRoot(path)

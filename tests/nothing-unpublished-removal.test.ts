@@ -218,10 +218,33 @@ describe("worktree remove --retain makes no network access when the route is loc
           componentCustody: { primaryRoot: repo, targetBranch: "main" },
           retention: { root: join(root, "retained"), report: () => undefined },
         }),
-      ).rejects.toThrow(/local-only and component custody cannot be combined/)
+      ).rejects.toThrow(/cannot also ask for component custody/)
       expect(calls()).toEqual([])
       expect(existsSync(linked)).toBe(true)
       expect(git(repo, "worktree", "list", "--porcelain")).toContain(linked)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("refuses a dry run with component custody before any Git and keeps the worktree", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-40856-dry-run-custody-"))
+    try {
+      const { repo } = repoWithRemote(root)
+      const linked = join(root, "env")
+      git(repo, "worktree", "add", "-q", "-b", "dev", linked, "main")
+      const { env, calls } = recordingGitEnv(root)
+      const store = createLocalGitWorktreeStore({ repo, env })
+      // A preview implies local-only, so asking for the remote custody proof is the same contradiction.
+      await expect(
+        store.remove(linked, {
+          dryRun: true,
+          componentCustody: { primaryRoot: repo, targetBranch: "main" },
+          retention: { root: join(root, "retained"), report: () => undefined },
+        }),
+      ).rejects.toThrow(/cannot also ask for component custody/)
+      expect(calls()).toEqual([])
+      expect(existsSync(linked)).toBe(true)
     } finally {
       await rm(root, { recursive: true, force: true })
     }
