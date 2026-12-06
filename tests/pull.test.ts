@@ -923,6 +923,7 @@ describe("git super pull --ff-only", () => {
       "freeze-target-graph",
       "freeze-submodule packages/alpha",
       "freeze-submodule vendor/beta",
+      "fetch-transition-objects",
       "preflight-tree-transitions",
       "lock-wait",
       "lock-acquired",
@@ -2553,5 +2554,47 @@ describe("the pull report names the head it decided against", () => {
     // The two reports differ in the field a reader can act on, not only in the
     // state word they were already misreading.
     expect(settledRef.observed).not.toBe(behindRef.observed)
+  })
+})
+
+describe("a blob:none checkout with lazy fetch off", () => {
+  /**
+   * @failure Pull's tree transition needs the target's changed blobs; a blob:none checkout does not hold them, and with lazy fetch off (an auth policy forces it) read-tree refuses, so the shared-main updater stalls behind the first file-changing merge (hh 41033).
+   * @level l1
+   * @consumer git super pull --ff-only on a partial clone under an auth policy (the shared-main updater)
+   * @testonly none
+   */
+  test("fetches the target's missing blobs before its tree transition", async () => {
+    const root = mkdtempSync(join(tmpdir(), "git-super-pull-promisor-"))
+    roots.push(root)
+    const seed = join(root, "seed")
+    const remote = join(root, "remote.git")
+    const checkout = join(root, "checkout")
+    onTestFinished(() => {
+      vi.unstubAllEnvs()
+    })
+    // Setup fetches lazily (a filtered clone backfills its own checkout); only the pull runs under the policy.
+    vi.stubEnv("GIT_NO_LAZY_FETCH", "0")
+    git(root, "init", "-q", "-b", "main", seed)
+    writeFileSync(join(seed, "declared.yml"), "v1\n")
+    git(seed, "add", "declared.yml")
+    git(seed, "commit", "-qm", "declare")
+    git(root, "clone", "-q", "--bare", seed, remote)
+    git(remote, "config", "uploadpack.allowfilter", "true")
+    git(remote, "config", "uploadpack.allowanysha1inwant", "true")
+    git(root, "clone", "-q", "--filter=blob:none", pathToFileURL(remote).href, checkout)
+    writeFileSync(join(seed, "declared.yml"), "v2\n")
+    git(seed, "commit", "-qam", "change the declaration")
+    git(seed, "push", "-q", remote, "main")
+    const target = git(seed, "rev-parse", "HEAD")
+
+    // The production condition: an auth policy (the shared-main updater's App read path) forces lazy fetch off for
+    // every native call, over the caller's explicit "0".
+    vi.stubEnv("GIT_SUPER_AUTH_POLICY", JSON.stringify({ version: 1, helper: "!exit 99", mode: "refuse" }))
+    const result = await superPull({ repo: checkout, repository: "origin", refspecs: ["main"], ffOnly: true })
+
+    expect(result.state, JSON.stringify(result.detail)).toBe("updated")
+    expect(git(checkout, "rev-parse", "HEAD")).toBe(target)
+    expect(readFileSync(join(checkout, "declared.yml"), "utf8")).toBe("v2\n")
   })
 })

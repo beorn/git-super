@@ -344,6 +344,17 @@ async function planPull(
     excludedSubmodules,
     excludedCheckouts,
   )
+  phase("fetch-transition-objects")
+  for (const plan of repositories) {
+    if (plan.added !== undefined) continue
+    await fetchMissingTransitionObjects(
+      git,
+      plan.repository,
+      plan.path === "." ? repository : "origin",
+      plan.current,
+      plan.target,
+    )
+  }
   phase("preflight-tree-transitions")
   await proveRepositoryTransitions(git, repositories, excludedCheckouts)
   return {
@@ -612,6 +623,69 @@ async function freezeRepositoryGraph(
   }
   await walk(root, ".", current, target)
   return repositories
+}
+
+/**
+ * Fetch the objects a transition needs that this repository does not hold (hh 41033). A partial (promisor) clone keeps
+ * only what it has read, and under an auth policy every Git call runs with lazy fetch off (git-authentication), so
+ * read-tree would refuse rather than fetch. This is the one fetch that brings them, through the same authenticated
+ * process as pull's own fetch, shaped like Git's own promisor fetch. A clone that misses nothing fetches nothing.
+ */
+async function fetchMissingTransitionObjects(
+  git: GitProcess,
+  repository: string,
+  remote: string,
+  current: string,
+  target: string,
+): Promise<void> {
+  if (current === target) return
+  const missing = async (): Promise<string[]> => {
+    const listed = await required(
+      git,
+      repository,
+      ["rev-list", "--objects", "--missing=print", target, "--not", current],
+      "fetch-transition-objects",
+    )
+    return listed
+      .split("\n")
+      .filter((line) => line.startsWith("?"))
+      .map((line) => line.slice(1))
+  }
+  const wanted = await missing()
+  if (wanted.length === 0) return
+  const fetchArgs = [
+    "-c",
+    "fetch.negotiationAlgorithm=noop",
+    "fetch",
+    "--no-tags",
+    "--no-recurse-submodules",
+    "--no-write-fetch-head",
+    "--filter=blob:none",
+    "--stdin",
+    remote,
+  ]
+  const fetched = await git.run({ repo: repository, args: fetchArgs, stdin: `${wanted.join("\n")}\n` })
+  if (fetched.failure !== undefined || fetched.timedOut || fetched.stalled || fetched.code !== 0) {
+    throw operationError(repository, "fetch-transition-objects", fetchArgs, fetched)
+  }
+  const still = await missing()
+  if (still.length > 0) {
+    throw Object.assign(
+      new Error(`git super pull fetched the transition objects but ${still.length} are still missing`),
+      {
+        repository,
+        resultDetail: detail(
+          "transition-objects-missing",
+          "fetch-transition-objects",
+          `${remote} did not supply ${still.length} of the ${wanted.length} objects the transition to ${target} needs.`,
+          {
+            objectIds: still.slice(0, 20),
+            remedy: "Fetch the named objects from the remote, then rerun the same git super pull command.",
+          },
+        ),
+      },
+    )
+  }
 }
 
 async function proveRepositoryTransitions(
