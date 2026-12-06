@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `pull` fetches the blobs a partial clone's transition writes before checking it out, and only those: blobs of intermediate commits are left alone. Each repository entry in `--json` reports the count as `transitionObjects`.
+
 ## 0.10.0 — 2026-10-29
 
 - Depend on Flock 0.2.3 so published consumers get bounded lock acquisition and existing-only lease opens.

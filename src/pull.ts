@@ -17,6 +17,12 @@ import { shellQuote } from "./shell-command.ts"
 /** Added-checkout receipts expose the shared materializer's actual borrow partition. */
 type PullRepositoryResult = GitSuperRepositoryResult &
   Readonly<{
+    /**
+     * How many objects the fetch-transition-objects phase fetched into this repository before its tree transition
+     * (hh 41033, 41035): 0 when it held them all. Present on every repository the phase ran for; absent on an added
+     * gitlink, which has no checkout to transition.
+     */
+    transitionObjects?: number
     materialization?: Pick<
       SubmoduleMaterializationResult,
       "considered" | "borrowed" | "remoteFallbacks" | "unreferenced" | "timedOut" | "failure"
@@ -98,6 +104,8 @@ type PullRepositoryPlan = Readonly<{
    * initialized after its parent moves, when the path and its .gitmodules entry are in the parent's index (26972).
    */
   added?: Readonly<{ parent: string; path: string }>
+  /** The fetch-transition-objects count for this repository, once the phase ran for it. */
+  transitionObjects?: number
 }>
 
 const DEFAULT_GIT_TIMEOUT_MS = 90_000
@@ -345,18 +353,23 @@ async function planPull(
     excludedCheckouts,
   )
   phase("fetch-transition-objects")
+  const counted: PullRepositoryPlan[] = []
   for (const plan of repositories) {
-    if (plan.added !== undefined) continue
-    await fetchMissingTransitionObjects(
+    if (plan.added !== undefined) {
+      counted.push(plan)
+      continue
+    }
+    const transitionObjects = await fetchMissingTransitionObjects(
       git,
       plan.repository,
       plan.path === "." ? repository : "origin",
       plan.current,
       plan.target,
     )
+    counted.push({ ...plan, transitionObjects })
   }
   phase("preflight-tree-transitions")
-  await proveRepositoryTransitions(git, repositories, excludedCheckouts)
+  await proveRepositoryTransitions(git, counted, excludedCheckouts)
   return {
     root,
     repository,
@@ -364,7 +377,7 @@ async function planPull(
     ...(remoteRef === undefined ? {} : { remoteRef }),
     ...(observedRemoteTarget === undefined ? {} : { observedRemoteTarget }),
     ...(rootDetail === undefined ? {} : { detail: rootDetail }),
-    repositories,
+    repositories: counted,
     excludedSubmodules,
     declaredCheckouts,
     excludedCheckouts,
@@ -626,10 +639,16 @@ async function freezeRepositoryGraph(
 }
 
 /**
- * Fetch the objects a transition needs that this repository does not hold (hh 41033). A partial (promisor) clone keeps
- * only what it has read, and under an auth policy every Git call runs with lazy fetch off (git-authentication), so
- * read-tree would refuse rather than fetch. This is the one fetch that brings them, through the same authenticated
- * process as pull's own fetch, shaped like Git's own promisor fetch. A clone that misses nothing fetches nothing.
+ * Fetch the objects a transition needs that this repository does not hold (hh 41033), and return how many it fetched.
+ * A partial (promisor) clone keeps only what it has read, and under an auth policy every Git call runs with lazy fetch
+ * off (git-authentication), so read-tree would refuse rather than fetch. This is the one fetch that brings them,
+ * through the same authenticated process as pull's own fetch, shaped like Git's own promisor fetch. A clone that
+ * misses nothing fetches nothing and returns 0.
+ *
+ * The wanted set is the blobs the transition writes: `diff-tree -r current target`'s new side, gitlinks and deletions
+ * left out (41035). A range walk would also name blobs of intermediate commits that read-tree never reads. The
+ * missing check is `rev-list --no-walk --missing=print` over those ids, which reports a missing object without
+ * fetching it, whatever the lazy-fetch setting.
  */
 async function fetchMissingTransitionObjects(
   git: GitProcess,
@@ -637,22 +656,30 @@ async function fetchMissingTransitionObjects(
   remote: string,
   current: string,
   target: string,
-): Promise<void> {
-  if (current === target) return
+): Promise<number> {
+  if (current === target) return 0
+  const written = (
+    await required(git, repository, ["diff-tree", "-r", "--no-renames", current, target], "fetch-transition-objects")
+  )
+    .split("\n")
+    .map((line) => line.split(/\s+/u))
+    .filter(([, mode, , id]) => mode !== undefined && mode !== "160000" && id !== undefined && !/^0+$/u.test(id))
+    .map(([, , , id]) => id as string)
+  if (written.length === 0) return 0
+  const unique = [...new Set(written)]
+  const checkArgs = ["rev-list", "--objects", "--no-walk", "--missing=print", "--stdin"]
   const missing = async (): Promise<string[]> => {
-    const listed = await required(
-      git,
-      repository,
-      ["rev-list", "--objects", "--missing=print", target, "--not", current],
-      "fetch-transition-objects",
-    )
-    return listed
+    const listed = await git.run({ repo: repository, args: checkArgs, stdin: `${unique.join("\n")}\n` })
+    if (listed.failure !== undefined || listed.timedOut || listed.stalled || listed.code !== 0) {
+      throw operationError(repository, "fetch-transition-objects", checkArgs, listed)
+    }
+    return listed.stdout
       .split("\n")
       .filter((line) => line.startsWith("?"))
-      .map((line) => line.slice(1))
+      .map((line) => line.slice(1).trim())
   }
   const wanted = await missing()
-  if (wanted.length === 0) return
+  if (wanted.length === 0) return 0
   const fetchArgs = [
     "-c",
     "fetch.negotiationAlgorithm=noop",
@@ -686,6 +713,7 @@ async function fetchMissingTransitionObjects(
       },
     )
   }
+  return wanted.length
 }
 
 async function proveRepositoryTransitions(
@@ -824,11 +852,12 @@ function repositoryResult(
   repository: PullRepositoryPlan,
   state: "updated" | "unchanged" | "failed" | "not-run",
   failure?: GitResultDetail,
-): GitSuperRepositoryResult {
+): PullRepositoryResult {
   return {
     repository: repository.repository,
     state,
     ...(failure === undefined ? {} : { detail: failure }),
+    ...(repository.transitionObjects === undefined ? {} : { transitionObjects: repository.transitionObjects }),
     refs: [
       {
         source: repository.target,

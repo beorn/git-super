@@ -125,9 +125,10 @@ git super --repo /work/product pull --ff-only --dry-run
 
 1. Fetch and fix one exact root target.
 2. Work out every initialized submodule's target commit without checking anything out, and fetch only missing commits.
-3. Check every working-tree change before the first write.
-4. Under a shared lock, recheck the remote ref and every repository's HEAD.
-5. Fast-forward the root, then check out each changed submodule at its exact recorded commit. New submodules are initialized from the updated parent, reusing local stores where available.
+3. In a partial (`blob:none`) clone, fetch the blobs each transition writes that the repository lacks, in one explicit fetch: lazy fetch stays off under an auth policy, so the checkout step would otherwise refuse.
+4. Check every working-tree change before the first write.
+5. Under a shared lock, recheck the remote ref and every repository's HEAD.
+6. Fast-forward the root, then check out each changed submodule at its exact recorded commit. New submodules are initialized from the updated parent, reusing local stores where available.
 
 With no arguments, pull uses the current branch's upstream. With a repository and no refspec, that repository supplies the same upstream branch. A branch with no upstream is an error; pull does not fall back to `origin/main`. If the root already has the target, pull keeps the root and its submodule commits as they are and says so.
 
@@ -139,6 +140,8 @@ With no arguments, pull uses the current branch's upstream. With a repository an
 `--dry-run` fetches and checks but changes no checkout, index or branch. Its result describes the plan at that moment only.
 
 `--json` prints one `GitSuperResult` on success and on failure. Exit 0 is success; failed, partial and unknown results exit nonzero. Set `GIT_SUPER_PROGRESS=1` to print each phase to stderr as it starts.
+
+Each repository entry whose transition was checked carries `transitionObjects`: how many objects step 3 fetched into it, `0` when it already held them all. A submodule the target adds has no transition and no count.
 
 ## push
 

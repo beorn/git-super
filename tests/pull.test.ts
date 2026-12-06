@@ -753,6 +753,7 @@ describe("git super pull --ff-only", () => {
           refs: [{ destination: "HEAD", observed: before, source: target, state: "updated" }],
           repository: checkout,
           state: "updated",
+          transitionObjects: 0,
         },
       ],
       state: "updated",
@@ -870,16 +871,19 @@ describe("git super pull --ff-only", () => {
         repository: checkout,
         state: "updated",
         refs: [{ destination: "HEAD", observed: priorRoot, source: target, state: "updated" }],
+        transitionObjects: 0,
       },
       {
         repository: join(checkout, "packages/alpha"),
         state: "updated",
         refs: [{ destination: "HEAD", observed: priorAlpha, source: alphaTarget, state: "updated" }],
+        transitionObjects: 0,
       },
       {
         repository: join(checkout, "vendor/beta"),
         state: "updated",
         refs: [{ destination: "HEAD", observed: priorBeta, source: betaTarget, state: "updated" }],
+        transitionObjects: 0,
       },
     ])
   })
@@ -2583,10 +2587,14 @@ describe("a blob:none checkout with lazy fetch off", () => {
     git(remote, "config", "uploadpack.allowfilter", "true")
     git(remote, "config", "uploadpack.allowanysha1inwant", "true")
     git(root, "clone", "-q", "--filter=blob:none", pathToFileURL(remote).href, checkout)
+    // An intermediate commit whose blob the target overwrites: read-tree never reads it, so it is not fetched (41035).
     writeFileSync(join(seed, "declared.yml"), "v2\n")
+    git(seed, "commit", "-qam", "an intermediate declaration")
+    writeFileSync(join(seed, "declared.yml"), "v3\n")
     git(seed, "commit", "-qam", "change the declaration")
     git(seed, "push", "-q", remote, "main")
     const target = git(seed, "rev-parse", "HEAD")
+    const intermediate = git(seed, "rev-parse", "HEAD~1:declared.yml")
 
     // The production condition: an auth policy (the shared-main updater's App read path) forces lazy fetch off for
     // every native call, over the caller's explicit "0".
@@ -2595,6 +2603,45 @@ describe("a blob:none checkout with lazy fetch off", () => {
 
     expect(result.state, JSON.stringify(result.detail)).toBe("updated")
     expect(git(checkout, "rev-parse", "HEAD")).toBe(target)
-    expect(readFileSync(join(checkout, "declared.yml"), "utf8")).toBe("v2\n")
+    expect(readFileSync(join(checkout, "declared.yml"), "utf8")).toBe("v3\n")
+    // Only the blob the transition writes was fetched, never the intermediate v2 (41035)...
+    vi.stubEnv("GIT_NO_LAZY_FETCH", "1")
+    expect(git(checkout, "rev-list", "--objects", "--no-walk", "--missing=print", intermediate)).toBe(
+      `?${intermediate}`,
+    )
+    // ...and the count the updater persists says so.
+    expect(result.repositories[0]).toMatchObject({ repository: checkout, transitionObjects: 1 })
+  })
+
+  /**
+   * @failure A full clone holds every blob, so the phase fetches nothing; the count must say 0 rather than be absent, or a reader cannot tell "ran, fetched none" from "never ran" (hh 41035).
+   * @level l1
+   * @consumer the shared-main updater's persisted pull JSON
+   * @testonly none
+   */
+  test("counts 0 on a full clone", async () => {
+    const root = mkdtempSync(join(tmpdir(), "git-super-pull-full-"))
+    roots.push(root)
+    const seed = join(root, "seed")
+    const remote = join(root, "remote.git")
+    const checkout = join(root, "checkout")
+    onTestFinished(() => {
+      vi.unstubAllEnvs()
+    })
+    git(root, "init", "-q", "-b", "main", seed)
+    writeFileSync(join(seed, "declared.yml"), "v1\n")
+    git(seed, "add", "declared.yml")
+    git(seed, "commit", "-qm", "declare")
+    git(root, "clone", "-q", "--bare", seed, remote)
+    git(root, "clone", "-q", remote, checkout)
+    writeFileSync(join(seed, "declared.yml"), "v2\n")
+    git(seed, "commit", "-qam", "change the declaration")
+    git(seed, "push", "-q", remote, "main")
+
+    vi.stubEnv("GIT_SUPER_AUTH_POLICY", JSON.stringify({ version: 1, helper: "!exit 99", mode: "refuse" }))
+    const result = await superPull({ repo: checkout, repository: "origin", refspecs: ["main"], ffOnly: true })
+
+    expect(result.state, JSON.stringify(result.detail)).toBe("updated")
+    expect(result.repositories[0]).toMatchObject({ repository: checkout, transitionObjects: 0 })
   })
 })
