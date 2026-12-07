@@ -471,6 +471,41 @@ describe("retention contents scan — gate 4 (#27443(b))", () => {
     expect(result.detail).toContain("shared proof deadline")
   })
 
+  /**
+   * #41781 (@cto 23d69079 (ii)): on 12-06 every nightly entry was kept unknown with "yrd: Process timeoutMs must be a
+   * positive integer". The batch's clock is performance.now, so once the shared deadline is tighter than the component
+   * bound the timeout is a fraction, and yrd's process port refuses any timeout that is not a whole positive number.
+   * Every timeout a component query gets is a whole number of ms; a spent budget stays the named deadline verdict.
+   */
+  test("a shared deadline tighter than the component bound gives every Git child a whole-ms timeout (#41781)", async () => {
+    const { root } = repoWithCommit("git-super-contents-whole-ms-")
+    const timeouts: number[] = []
+    const refuse = (timeoutMs: number | undefined): void => {
+      if (timeoutMs === undefined) return
+      timeouts.push(timeoutMs)
+      if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new RangeError("yrd: Process timeoutMs must be a positive integer")
+    }
+    const run: GitRun = (args, options = {}) => {
+      refuse(options.timeoutMs)
+      return defaultGitRun(args, options)
+    }
+    const stream: GitStreamFactory = (args, options = {}) => {
+      refuse(options.timeoutMs)
+      return defaultGitStream(args, options)
+    }
+    let now = 1000.25
+    const result = await scan(root, componentEntries(".git"), {
+      run,
+      stream,
+      clock: () => (now += 0.5),
+      deadline: 61_000.7,
+    })
+    expect(result.detail ?? "").not.toContain("must be a positive integer")
+    expect(result.status).toBe("pass")
+    expect(timeouts.length).toBeGreaterThan(0)
+    for (const timeoutMs of timeouts) expect(Number.isSafeInteger(timeoutMs), String(timeoutMs)).toBe(true)
+  })
+
   test("a hung git child is killed at the requested timeout, never blocking the scan", async () => {
     const bin = tmp("git-super-contents-bin-")
     writeFileSync(join(bin, "git"), "#!/bin/sh\nexec sleep 5\n", { mode: 0o755 })
