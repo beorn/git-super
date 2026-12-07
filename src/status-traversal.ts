@@ -270,7 +270,18 @@ function expandableGitlink(row: RawDiffRow, path: string): RawDiffRow {
   throw new Error(`git super: ${path} changed from a file to a gitlink; no old commit exists to expand from`)
 }
 
-function* initializedCheckout(root: string, move: RawDiffRow, path: string, added: boolean): Traversal<string> {
+/**
+ * The checkout root of a gitlink the range expands, or undefined for a moved gitlink this checkout no longer has at
+ * all (no gitlink in its index, nothing on disk): a range read after the component's removal (hh #41780). A component
+ * this checkout still has but never initialized, and an added gitlink without a checkout (@cto 4ebe6b20), are refused
+ * by name.
+ */
+function* initializedCheckout(
+  root: string,
+  move: RawDiffRow,
+  path: string,
+  added: boolean,
+): Traversal<string | undefined> {
   const directory = join(root, move.path)
   const discovered = yield* queryGit(directory, ["rev-parse", "--show-toplevel"])
   const prefix = discovered.status === 0 ? yield* queryGit(directory, ["rev-parse", "--show-prefix"]) : undefined
@@ -279,6 +290,9 @@ function* initializedCheckout(root: string, move: RawDiffRow, path: string, adde
       ? probeRepository(discovered.stdout.trim(), prefix.stdout)
       : undefined
   if (probe === undefined || probe.kind === "absent") {
+    const staged = yield* queryGit(root, ["ls-files", "--stage", "--", `:(literal)${move.path}`])
+    const gone = staged.status === 0 && !staged.stdout.split("\n").some((line) => line.startsWith("160000 "))
+    if (!added && gone) return undefined
     throw new Error(
       `git super: ${path} is ${added ? "an added" : "a moved"} gitlink at ${move.newPin}; its checkout is not initialized`,
     )
@@ -384,6 +398,15 @@ export function* diffTraversal(options: RecursiveNameStatusOptions): Traversal<R
     const isDirtySubmodule = move.oldPin === move.newPin
     const nestedPrefix = prefixPath(options.prefix, move.path)
     const nestedRoot = yield* initializedCheckout(root, move, nestedPrefix, gitlink.oldPin === ZERO_OID)
+    if (nestedRoot === undefined) {
+      notCompared.push({
+        path: nestedPrefix,
+        reason: "absent",
+        message: "component not in this checkout, not compared",
+        objectIds: [move.newPin],
+      })
+      continue
+    }
     let targetComparison: ConsultedRepository["targetComparison"]
     let nestedTarget: RecursiveNameStatusOptions["targetContext"]
     const target = options.targetContext
