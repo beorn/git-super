@@ -4,6 +4,7 @@
  * @consumer GitSuper CLI and selected Git process callers
  * @reach fs-walk <fixture-only: temporary Git repositories and executables>
  * @testonly none
+ * @source-grep the child_process authentication boundary: every src/*.ts is read to prove no raw spawn bypasses native-git.ts, so a new callsite cannot quietly skip the auth boundary; value-level tests cannot see a future callsite
  */
 import { afterEach, describe, expect, onTestFailed, test, vi } from "vitest"
 import { createLogger } from "loggily"
