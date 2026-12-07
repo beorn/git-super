@@ -21,6 +21,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { afterEach, describe, expect, test } from "vitest"
 import {
+  BATCH_ESTATE_BOUNDS,
   canonicalEstateScan,
   DEFAULT_ESTATE_BOUNDS,
   estateDelta,
@@ -404,6 +405,31 @@ describe("retention estate scan — gate 3 (#27443(b))", async () => {
     const scan = await scanEstate([namespace], [], { maxAlternatesFiles: 0, scanMs: 180_000 })
     expect(scan.status).toBe("unknown")
     expect(scan.detail).toContain("cap 0")
+  })
+
+  // #41781 (@cto a0d40855): on 2026-12-07 the batch scan stopped at 900 s after 264,207 alternates files, so a backlog of
+  // 14,182 expired stores could never retire. The batch bound now allows an hour, and past it still refuses by name.
+  describe("the batch bound fits a scan past 900 s and still refuses by name past an hour (#41781)", () => {
+    const elapsed = (ms: number) => {
+      let calls = 0
+      return () => (calls++ === 0 ? 0 : ms)
+    }
+    const estate = () => {
+      const namespace = tmp("git-super-estate-batch-")
+      borrow(objectDir(namespace, "borrower"), objectDir(namespace, "lender"))
+      return namespace
+    }
+
+    test("a batch scan 900 s in, as today's was, still reads the estate", async () => {
+      const scan = await scanEstate([estate()], [], BATCH_ESTATE_BOUNDS, elapsed(900_001))
+      expect(scan.status).not.toBe("unknown")
+    })
+
+    test("a batch scan past an hour is an unknown verdict naming the bound", async () => {
+      const scan = await scanEstate([estate()], [], BATCH_ESTATE_BOUNDS, elapsed(3_600_001))
+      expect(scan.status).toBe("unknown")
+      expect(scan.detail).toContain("estate declaration scan exceeded 3600000 ms")
+    })
   })
 
   // #34270 (@chief 431033e5): the walk is a bounded pool. Only the overlap may change, never the node set, so the
