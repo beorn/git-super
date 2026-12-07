@@ -252,7 +252,8 @@ export async function nothingUnpublished(input: NothingUnpublishedInput): Promis
       return {
         state: "unknown",
         heads,
-        reason: "local-only: no remote was read, so publication cannot be proved from a snapshot this pass did not take; the copy is kept",
+        reason:
+          "local-only: no remote was read, so publication cannot be proved from a snapshot this pass did not take; the copy is kept",
       }
     }
     const proved = await provedBy(read, readHeads)
