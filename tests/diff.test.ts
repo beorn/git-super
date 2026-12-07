@@ -332,6 +332,53 @@ describe("superDiff", () => {
     }
   })
 
+  /**
+   * @failure A range that moves a component's pin cannot be read in a checkout the component was later removed from:
+   *   the diff exits 2 ("moved gitlink …; its checkout is not initialized"), so nightly-sop's landing replay in
+   *   /hh/dev-rev/<sha> failed three nights on vendor/terminfo.dev (hh #41780).
+   * @level l1
+   * @consumer tools/affected-tests.ts landing replay (nightly-sop test-quality)
+   * @testonly none
+   */
+  test("reports a moved component that is gone from this checkout, and still refuses one that is only uninitialized", async () => {
+    const fixture = mkdtempSync(join(tmpdir(), "git-super-moved-gone-"))
+    roots.push(fixture)
+    const dependency = join(fixture, "dependency")
+    const product = join(fixture, "product")
+    createRepository(dependency, "dependency.ts", "export const value = 1\n")
+    createRepository(product, "root.ts", "export const root = 1\n")
+    git(product, "-c", "protocol.file.allow=always", "submodule", "add", "-q", dependency, "vendor/dependency")
+    git(product, "commit", "-q", "-am", "add dependency")
+    writeFileSync(join(dependency, "dependency.ts"), "export const value = 2\n")
+    git(dependency, "commit", "-q", "-am", "change dependency")
+    git(join(product, "vendor/dependency"), "pull", "-q", "origin", "HEAD")
+    writeFileSync(join(product, "root.ts"), "export const root = 2\n")
+    git(product, "add", "root.ts", "vendor/dependency")
+    git(product, "commit", "-q", "-m", "move the dependency pin and change root")
+    const moved = git(product, "rev-parse", "HEAD")
+    const pin = git(product, "rev-parse", "HEAD:vendor/dependency")
+    const uninitialized = join(fixture, "uninitialized")
+    git(fixture, "clone", "-q", product, uninitialized)
+    git(product, "rm", "-q", "vendor/dependency")
+    git(product, "commit", "-q", "-m", "remove dependency")
+    const gone = join(fixture, "gone")
+    git(fixture, "clone", "-q", product, gone)
+
+    const result = superDiff({ repo: gone, refs: [`${moved}^..${moved}`] })
+
+    expect(result.paths).toEqual(["root.ts"])
+    expect(result.notCompared).toEqual([
+      expect.objectContaining({ path: "vendor/dependency", reason: "absent", objectIds: [pin] }),
+    ])
+    const stdout = outputSink()
+    const stderr = outputSink()
+    expect(await runCli(["--repo", gone, "--json", "diff", "--name-only", `${moved}^..${moved}`], stdout, stderr)).toBe(0)
+    expect(JSON.parse(stdout.output)).toMatchObject({ notCompared: result.notCompared })
+    expect(() => superDiff({ repo: uninitialized, refs: [`${moved}^..${moved}`] })).toThrow(
+      `vendor/dependency is a moved gitlink at ${pin}; its checkout is not initialized`,
+    )
+  })
+
   test("recursively expands a moved gitlink inside a moved submodule", () => {
     const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-nested-diff-"))
     roots.push(fixtureRoot)
