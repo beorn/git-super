@@ -11,6 +11,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -28,6 +29,7 @@ import { afterEach, describe, expect, it, type TestContext } from "vitest"
 import { runCli } from "../src/cli.ts"
 import { acquireExclusive } from "../src/exclusive.ts"
 import { acquireRemovalWriterLeases, retainedManifestOf, type WorktreeRemovalProof } from "../src/worktree-removal.ts"
+import { shellQuote } from "../src/shell-command.ts"
 import { createLocalGitWorktreeStore } from "../src/worktree.ts"
 import { tryAcquireFlock } from "@bearly/flock"
 
@@ -202,6 +204,149 @@ function referenceStoreHas(fixture: SuperFixture, pin: string): boolean {
 }
 
 describe("git super worktree add", () => {
+  it.each([
+    "outside",
+    "through a symlink",
+    "from a detached scratch",
+    "without a primary checkout",
+    "with a redirected primary store",
+  ])("refuses a private component add %s (#40874)", async (scenario) => {
+    const root = mkdtempSync(join(tmpdir(), "git-super-private-component-add-"))
+    roots.push(root)
+    const { product, pin, product_head } = createSuperproject(root)
+    const author = join(root, "author")
+    git(product, ["worktree", "add", "-q", "--detach", author, product_head])
+    git(author, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
+    const component = join(author, "vendor/dep")
+    const source = scenario === "from a detached scratch" ? join(root, "private-source") : component
+    if (source !== component) git(component, ["worktree", "add", "-q", "--detach", source, pin])
+    if (scenario === "through a symlink") symlinkSync(root, join(author, "outside"))
+    const path =
+      scenario === "through a symlink" ? join(author, "outside", "scratch") : join(root, "scratch with spaces")
+    const primaryAbsent = scenario === "without a primary checkout"
+    if (primaryAbsent) git(product, ["submodule", "deinit", "--", "vendor/dep"])
+    const redirected = scenario === "with a redirected primary store"
+    if (redirected) {
+      const store = git(join(product, "vendor/dep"), ["rev-parse", "--absolute-git-dir"])
+      renameSync(store, `${store}-moved`)
+      symlinkSync(`${store}-moved`, store)
+    }
+    const canonical =
+      primaryAbsent || redirected
+        ? "<canonical-component-checkout>"
+        : shellQuote(realpathSync(join(product, "vendor/dep")))
+    const hint = primaryAbsent || redirected ? " (the component's checkout under the shared dev repo)" : ""
+    const registrations = git(component, ["worktree", "list", "--porcelain"])
+    const stdout = outputSink()
+    const stderr = outputSink()
+
+    expect(await runCli(["--repo", source, "--json", "worktree", "add", path, "HEAD"], stdout, stderr)).toBe(2)
+    const detail = JSON.parse(stdout.output).detail
+    expect(detail).toMatchObject({
+      code: "private-component-worktree-outside-author-root",
+      message: expect.stringContaining(author),
+      remedy: `Use git super --repo ${canonical} worktree add ${shellQuote(path)} ${shellQuote(pin)}${hint}`,
+    })
+    expect(detail.message).toContain("whose private component store would be retired with it, losing this checkout.")
+    expect(existsSync(path)).toBe(false)
+    expect(git(component, ["worktree", "list", "--porcelain"])).toBe(registrations)
+  })
+
+  it("uses the checked inside destination if an alias changes while registration waits (#40874)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "git-super-private-component-alias-"))
+    roots.push(root)
+    const { product, pin, product_head } = createSuperproject(root)
+    const author = join(root, "author")
+    git(product, ["worktree", "add", "-q", "--detach", author, product_head])
+    git(author, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
+    const component = join(author, "vendor/dep")
+    const alias = join(author, "alias")
+    const inside = join(author, "inside")
+    mkdirSync(inside)
+    symlinkSync(inside, alias)
+    const common = git(component, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    const held = await acquireExclusive(join(common, "yrd-worktree-mutations"), { timeoutMs: 0 }, "alias fixture")
+    const stdout = outputSink()
+    const stderr = outputSink()
+    const requestedPath = join(alias, "scratch")
+    const invocation = runCli(["--repo", component, "--json", "worktree", "add", requestedPath, pin], stdout, stderr)
+    try {
+      for (let poll = 0; poll < 250 && stderr.output === ""; poll += 1) await Bun.sleep(20)
+      expect(stderr.output).toContain("waiting for writer lock")
+      unlinkSync(alias)
+      symlinkSync(root, alias)
+    } finally {
+      held.release()
+      await invocation
+    }
+    expect(await invocation).toBe(0)
+    expect(JSON.parse(stdout.output).path).toBe(requestedPath)
+    expect(git(join(inside, "scratch"), ["rev-parse", "HEAD"])).toBe(pin)
+    expect(existsSync(join(root, "scratch"))).toBe(false)
+  })
+
+  it("finds a nested primary checkout through an unmaterialized intermediate store (#40874)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "git-super-nested-canonical-add-"))
+    roots.push(root)
+    const { product: middle } = createSuperproject(root)
+    const product = join(root, "outer-product")
+    initRepository(product, "readme", "outer fixture")
+    git(product, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", middle, "vendor/middle"])
+    git(product, ["commit", "-qm", "add middle"])
+    git(product, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "-q"])
+
+    const author = join(root, "author")
+    git(product, ["worktree", "add", "-q", "--detach", author, "HEAD"])
+    git(author, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
+    const authorMiddle = join(author, "vendor/middle")
+    const middleStore = git(authorMiddle, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    const nestedAuthor = join(author, "nested-author")
+    git(authorMiddle, ["worktree", "add", "-q", "--detach", nestedAuthor, "HEAD"])
+    git(nestedAuthor, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
+    expect(existsSync(join(middleStore, "modules/vendor/dep"))).toBe(false)
+
+    const source = join(nestedAuthor, "vendor/dep")
+    const pin = git(source, ["rev-parse", "HEAD"])
+    const path = join(root, "scratch")
+    const canonical = realpathSync(join(product, "vendor/middle/vendor/dep"))
+    const stdout = outputSink()
+    expect(await runCli(["--repo", source, "--json", "worktree", "add", path, "HEAD"], stdout, outputSink())).toBe(2)
+    expect(JSON.parse(stdout.output).detail).toMatchObject({
+      code: "private-component-worktree-outside-author-root",
+      remedy: `Use git super --repo ${shellQuote(canonical)} worktree add ${shellQuote(path)} ${shellQuote(pin)}`,
+    })
+    expect(existsSync(path)).toBe(false)
+  })
+
+  it("admits inside and canonical component adds and keeps canonical scratch after author retirement (#40874)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "git-super-canonical-component-add-"))
+    roots.push(root)
+    const { product, pin, product_head } = createSuperproject(root)
+    const author = join(root, "author")
+    git(product, ["worktree", "add", "-q", "--detach", author, product_head])
+    git(author, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q"])
+    const component = join(author, "vendor/dep")
+    const inside = join(author, "inside-scratch")
+    expect(await runCli(["--repo", component, "worktree", "add", inside, pin], outputSink(), outputSink())).toBe(0)
+    expect(git(inside, ["rev-parse", "HEAD"])).toBe(pin)
+    git(component, ["worktree", "remove", inside])
+
+    const canonical = join(product, "vendor/dep")
+    const scratch = join(root, "canonical-scratch")
+    expect(await runCli(["--repo", canonical, "worktree", "add", scratch, pin], outputSink(), outputSink())).toBe(0)
+    expect(existsSync(scratch)).toBe(true)
+    expect(
+      await runCli(
+        ["--repo", product, "worktree", "remove", author, "--retain", join(root, "retained")],
+        outputSink(),
+        outputSink(),
+      ),
+    ).toBe(0)
+    expect(existsSync(author)).toBe(false)
+    expect(git(scratch, ["rev-parse", "HEAD"])).toBe(pin)
+    expect(git(scratch, ["rev-parse", "--git-common-dir"])).toBe(git(canonical, ["rev-parse", "--git-common-dir"]))
+  })
+
   /**
    * @failure The CLI hides the writer-lock holder while Yrd waits to materialize a tree (25274).
    * @level l1

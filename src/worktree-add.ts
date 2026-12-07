@@ -1,12 +1,15 @@
-import { lstat } from "node:fs/promises"
-import { resolve, join } from "node:path"
+import { lstat, readFile, realpath } from "node:fs/promises"
+import { basename, dirname, join, relative, resolve } from "node:path"
 import type { ConditionalLogger } from "loggily"
+import { isStrictlyInside } from "removely"
 import type { NotCompared } from "./diff.ts"
 import { readCommitPath } from "./commit-graph.ts"
 import { isSubmoduleExcluded, validateExcludedSubmodules } from "./git.ts"
 import { gitSuperResult, type GitResultDetail, type GitSuperResult } from "./result.ts"
+import { shellQuote } from "./shell-command.ts"
 import { materializeSubmodulesFromLocalWorktreeParallel } from "./submodules.ts"
 import { configureSparseCheckout } from "./sparse-checkout.ts"
+import { canonicalProspectivePath } from "./worktree-removal.ts"
 import { createLocalGitWorktreeStore, type GitWorktreeStore } from "./worktree.ts"
 
 /**
@@ -217,16 +220,69 @@ async function rollback(store: GitWorktreeStore, path: string): Promise<Readonly
   }
 }
 
+/** A private component store sits under the registration of its linked superproject. */
+async function privateComponentAuthor(
+  git: GitWorktreeStore["git"],
+  commonDir: string,
+): Promise<Readonly<{ path: string; canonicalStore: string }> | undefined> {
+  for (let directory = commonDir; dirname(directory) !== directory; directory = dirname(directory)) {
+    const admin = dirname(directory)
+    const registrations = dirname(admin)
+    if (basename(directory) !== "modules" || basename(registrations) !== "worktrees") continue
+
+    let commonPointer: string
+    try {
+      commonPointer = (await readFile(join(admin, "commondir"), "utf8")).trim()
+    } catch (error) {
+      // silent-fallback-allow: a directory named worktrees does not establish Git administration.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
+      throw error
+    }
+    if (commonPointer === "") throw new Error(`empty Git common-directory pointer in ${admin}/commondir`)
+    if ((await realpath(resolve(admin, commonPointer))) !== dirname(registrations)) continue
+
+    const pointer = (await readFile(join(admin, "gitdir"), "utf8")).trim()
+    const gitfile = resolve(admin, pointer)
+    if (basename(gitfile) !== ".git") throw new Error(`invalid author worktree backlink in ${admin}/gitdir`)
+    const author = await realpath(dirname(gitfile))
+    const ownerAdmin = await realpath(await git.text(author, ["rev-parse", "--absolute-git-dir"]))
+    if (ownerAdmin !== admin) throw new Error(`author worktree ${author} no longer points to ${admin}`)
+    // Module storage names need not match checkout paths. Keep the module's
+    // relative store address and let the primary store identify its checkout.
+    return { path: author, canonicalStore: join(dirname(registrations), "modules", relative(directory, commonDir)) }
+  }
+}
+
+async function canonicalComponentCheckout(git: GitWorktreeStore["git"], path: string): Promise<string | undefined> {
+  try {
+    let store = path
+    for (;;) {
+      // An enclosing author's component checkout may not have initialized this module.
+      // Follow the owner's registration instead of requiring the intermediate store.
+      const enclosing = await privateComponentAuthor(git, store)
+      if (enclosing === undefined) break
+      store = enclosing.canonicalStore
+    }
+    if ((await realpath(store)) !== store) return undefined
+    const checkout = await realpath(await git.text(store, ["rev-parse", "--path-format=absolute", "--show-toplevel"]))
+    const checkoutGitDir = await realpath(await git.text(checkout, ["rev-parse", "--absolute-git-dir"]))
+    return checkoutGitDir === store ? checkout : undefined
+  } catch {
+    // silent-fallback-allow: the refusal tells the caller to select the canonical component checkout explicitly.
+    return undefined
+  }
+}
+
 /**
  * Create a detached worktree and materialize every gitlink the commit records.
  *
- * Mechanics only: it chooses no path, no naming, no lease, and no lifetime. The
- * one policy it does hold is atomicity — either the worktree stands with all of
- * its submodules materialized, or it does not stand at all.
+ * The caller selects naming, lease and lifetime. Registration stays within an
+ * author-owned component store's lifetime and materialization is all-or-nothing.
  */
 export async function superWorktreeAdd(options: SuperWorktreeAddOptions): Promise<SuperWorktreeAddResult> {
   const repo = resolve(options.repo)
-  const path = resolve(options.path)
+  const requestedPath = resolve(options.path)
+  let path = requestedPath
   const reference = options.reference === undefined ? repo : resolve(options.reference)
   const env = options.env
   const store = createLocalGitWorktreeStore({
@@ -242,7 +298,7 @@ export async function superWorktreeAdd(options: SuperWorktreeAddOptions): Promis
     gitmodules?: boolean,
   ): SuperWorktreeAddResult => ({
     ...gitSuperResult([{ repository: repo, state, detail: failure, refs: [] }], failure),
-    path,
+    path: requestedPath,
     requested: options.commit,
     ...(commit === undefined ? {} : { commit }),
     ...(gitmodules === undefined ? {} : { gitmodules }),
@@ -324,6 +380,29 @@ export async function superWorktreeAdd(options: SuperWorktreeAddOptions): Promis
   const rootOmissions = byCheckout.get("")
 
   try {
+    const commonDir = await realpath(
+      await store.git.text(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+    )
+    const author = await privateComponentAuthor(store.git, commonDir)
+    if (author !== undefined) {
+      path = canonicalProspectivePath(requestedPath)
+      if (path !== author.path && !isStrictlyInside(path, author.path)) {
+        const commit = await store.git.commit(repo, frozenCommit)
+        const canonical = await canonicalComponentCheckout(store.git, author.canonicalStore)
+        const source = canonical === undefined ? "<canonical-component-checkout>" : shellQuote(canonical)
+        const hint = canonical === undefined ? " (the component's checkout under the shared dev repo)" : ""
+        return failed(
+          "failed",
+          detail(
+            "private-component-worktree-outside-author-root",
+            "add",
+            `Worktree ${requestedPath} is outside ${author.path}, whose private component store would be retired with it, losing this checkout.`,
+            `Use git super --repo ${source} worktree add ${shellQuote(requestedPath)} ${shellQuote(commit)}${hint}`,
+          ),
+          commit,
+        )
+      }
+    }
     await store.add({
       kind: "detached",
       path,
@@ -377,7 +456,7 @@ export async function superWorktreeAdd(options: SuperWorktreeAddOptions): Promis
           [{ repository: repo, state: "updated", refs: [] }],
           detail("worktree-added", "report", report),
         ),
-        path,
+        path: requestedPath,
         requested: options.commit,
         commit,
         gitmodules,
@@ -419,7 +498,7 @@ export async function superWorktreeAdd(options: SuperWorktreeAddOptions): Promis
         : `; ${String(excluded.length)} excluded, left empty and uninitialized (${excluded.map((entry) => entry.path).join(", ")})`)
     return {
       ...gitSuperResult([{ repository: repo, state: "updated", refs: [] }], detail("worktree-added", "report", report)),
-      path,
+      path: requestedPath,
       requested: options.commit,
       commit,
       gitmodules,
