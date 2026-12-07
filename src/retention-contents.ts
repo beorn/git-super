@@ -546,10 +546,7 @@ async function scanComponentGitDir(
   const remaining = (): number => {
     const left = Math.min(started + bounds.componentMs, deadline ?? Number.POSITIVE_INFINITY) - clock()
     if (left <= 0) throw new UnknownError(`${component}: the component bound or shared proof deadline is exhausted`)
-    // #41781 (@cto 23d69079 (ii)): the batch clock is performance.now, so `left` is fractional whenever the shared
-    // deadline binds; a process port takes whole milliseconds only (yrd refuses anything else). Rounding up never
-    // turns a live budget into 0, and a spent one has already stopped above with the named deadline verdict.
-    return Math.ceil(left)
+    return left
   }
   // Every synchronous root query carries the component's REMAINING budget, so a stalled
   // for-each-ref/rev-parse/ls-files yields `unknown` at the bound instead of blocking the scan

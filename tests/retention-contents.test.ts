@@ -30,6 +30,7 @@ import {
   type GitLineStream,
   type GitStreamOutcome,
 } from "../src/retention-stream.ts"
+import { componentHeads } from "../src/retention-custody.ts"
 import type { ManifestEntry } from "../src/worktree-removal.ts"
 
 const cleanup: string[] = []
@@ -472,18 +473,19 @@ describe("retention contents scan — gate 4 (#27443(b))", () => {
   })
 
   /**
-   * #41781 (@cto 23d69079 (ii)): on 12-06 every nightly entry was kept unknown with "yrd: Process timeoutMs must be a
-   * positive integer". The batch's clock is performance.now, so once the shared deadline is tighter than the component
-   * bound the timeout is a fraction, and yrd's process port refuses any timeout that is not a whole positive number.
-   * Every timeout a component query gets is a whole number of ms; a spent budget stays the named deadline verdict.
+   * #41781 (@cto edcbfc6d): on 12-06 every nightly entry was kept unknown with "yrd: Process timeoutMs must be a positive
+   * integer". The batch's clock is performance.now, so once the shared deadline is tighter than the component bound the
+   * timeout is a fraction. Converting it to whole ms is the process port's job (yrd's adaptProcessGit, one home); what a
+   * gate owes the port is a live budget: every timeout positive and finite, and a spent one stopped before the call.
    */
-  test("a shared deadline tighter than the component bound gives every Git child a whole-ms timeout (#41781)", async () => {
-    const { root } = repoWithCommit("git-super-contents-whole-ms-")
+  test("a shared deadline tighter than the component bound hands every Git child a positive, finite timeout (#41781)", async () => {
+    const { root } = repoWithCommit("git-super-contents-live-budget-")
     const timeouts: number[] = []
     const refuse = (timeoutMs: number | undefined): void => {
       if (timeoutMs === undefined) return
       timeouts.push(timeoutMs)
-      if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new RangeError("yrd: Process timeoutMs must be a positive integer")
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
+        throw new RangeError(`a spent or unbounded timeout reached the port: ${String(timeoutMs)}`)
     }
     const run: GitRun = (args, options = {}) => {
       refuse(options.timeoutMs)
@@ -500,10 +502,38 @@ describe("retention contents scan — gate 4 (#27443(b))", () => {
       clock: () => (now += 0.5),
       deadline: 61_000.7,
     })
-    expect(result.detail ?? "").not.toContain("must be a positive integer")
+    expect(result.detail ?? "").not.toContain("reached the port")
     expect(result.status).toBe("pass")
     expect(timeouts.length).toBeGreaterThan(0)
-    for (const timeoutMs of timeouts) expect(Number.isSafeInteger(timeoutMs), String(timeoutMs)).toBe(true)
+    expect(
+      timeouts.some((timeoutMs) => !Number.isInteger(timeoutMs)),
+      "the fractional case this pins",
+    ).toBe(true)
+  })
+
+  test("componentHeads under a fractional deadline hands the port live budgets, and a spent one starts no child (#41781)", async () => {
+    const { gitDir, head } = repoWithCommit("git-super-heads-live-budget-")
+    const timeouts: number[] = []
+    const run: GitRun = (args, options = {}) => {
+      if (options.timeoutMs !== undefined) {
+        timeouts.push(options.timeoutMs)
+        if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
+          throw new RangeError(`a spent or unbounded timeout reached the port: ${String(options.timeoutMs)}`)
+        }
+      }
+      return defaultGitRun(args, options)
+    }
+    let now = 1000.25
+    const census = await componentHeads(run, gitDir, 61_000.7, () => (now += 0.5))
+    expect(census.heads).toContain(head)
+    expect(timeouts.length).toBeGreaterThan(0)
+    expect(
+      timeouts.some((timeoutMs) => !Number.isInteger(timeoutMs)),
+      "the fractional case this pins",
+    ).toBe(true)
+    timeouts.length = 0
+    await expect(componentHeads(run, gitDir, 1000, () => 1000.5)).rejects.toThrow("shared proof deadline is exhausted")
+    expect(timeouts).toEqual([])
   })
 
   test("a hung git child is killed at the requested timeout, never blocking the scan", async () => {
