@@ -241,7 +241,7 @@ describe("git super worktree add", () => {
     const stderr = outputSink()
 
     expect(await runCli(["--repo", source, "--json", "worktree", "add", path, "HEAD"], stdout, stderr)).toBe(2)
-    const detail = JSON.parse(stdout.output).detail
+    const detail = (JSON.parse(stdout.output) as { detail: { message: string } }).detail
     expect(detail).toMatchObject({
       code: "private-component-worktree-outside-author-root",
       message: expect.stringContaining(author),
@@ -280,7 +280,7 @@ describe("git super worktree add", () => {
       await invocation
     }
     expect(await invocation).toBe(0)
-    expect(JSON.parse(stdout.output).path).toBe(requestedPath)
+    expect((JSON.parse(stdout.output) as { path: unknown }).path).toBe(requestedPath)
     expect(git(join(inside, "scratch"), ["rev-parse", "HEAD"])).toBe(pin)
     expect(existsSync(join(root, "scratch"))).toBe(false)
   })
@@ -311,7 +311,7 @@ describe("git super worktree add", () => {
     const canonical = realpathSync(join(product, "vendor/middle/vendor/dep"))
     const stdout = outputSink()
     expect(await runCli(["--repo", source, "--json", "worktree", "add", path, "HEAD"], stdout, outputSink())).toBe(2)
-    expect(JSON.parse(stdout.output).detail).toMatchObject({
+    expect((JSON.parse(stdout.output) as { detail: unknown }).detail).toMatchObject({
       code: "private-component-worktree-outside-author-root",
       remedy: `Use git super --repo ${shellQuote(canonical)} worktree add ${shellQuote(path)} ${shellQuote(pin)}`,
     })
