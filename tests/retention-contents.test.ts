@@ -257,7 +257,12 @@ describe("retention contents scan — gate 4 (#27443(b))", () => {
       calls.push([...args])
       return defaultGitRun(args, options)
     }
-    const result = await scan(root, componentEntries(".git"), { run })
+    // #41781: the index is streamed, so its read is seen on the stream.
+    const stream: GitStreamFactory = (args, options) => {
+      if (args.includes("ls-files")) calls.push([...args])
+      return gitLineStream(args, options)
+    }
+    const result = await scan(root, componentEntries(".git"), { run, stream })
     expect(result.status).toBe("pass")
     const reads = calls.filter((args) => args.includes(`--git-dir=${gitDir}`))
     expect(reads.map((args) => args.find((arg) => !arg.startsWith("--")))).toEqual(
@@ -662,7 +667,7 @@ describe("retention contents scan — gate 4 (#27443(b))", () => {
     },
   )
 
-  test("every synchronous component root query carries the remaining component budget", async () => {
+  test("every component root query, the streamed index included, carries the remaining component budget", async () => {
     const { root } = repoWithCommit("git-super-contents-")
     const seen: Array<{ args: string; timeoutMs: number | undefined }> = []
     const run: GitRun = (args, options) => {
@@ -671,7 +676,10 @@ describe("retention contents scan — gate 4 (#27443(b))", () => {
     }
     const result = await scan(root, componentEntries(".git"), {
       run,
-      stream: gitLineStream,
+      stream: (args, options) => {
+        if (args.includes("ls-files")) seen.push({ args: args.join(" "), timeoutMs: options?.timeoutMs })
+        return gitLineStream(args, options)
+      },
       bounds: { maxEffectiveOids: 4_000_000, componentMs: 120_000 },
     })
     expect(result.status).toBe("pass")
@@ -802,5 +810,48 @@ describe("retention contents roots — origin's mirrors are not roots (#31771)",
     const result = await completeScan(borrower, gitDir)
     expect(result.status).toBe("blocked")
     expect(result.components[0]!.missingRootsSample).toEqual([ghost])
+  })
+})
+
+describe("gate 4 never parses an incomplete read (#41781)", () => {
+  test("a root query that exited 0 with its runner's failure is unknown, naming the failure", async () => {
+    const { root } = repoWithCommit("git-super-contents-truncated-")
+    const failure = "capture truncated (stdout: 1934361 of 18711577 bytes dropped past the 16777216-byte capture limit)"
+    const run: GitRun = async (args, options) => {
+      const result = await defaultGitRun(args, options)
+      return args.includes("rev-parse") ? { ...result, failure } : result
+    }
+    const result = await scan(root, componentEntries(".git"), { run, stream: gitLineStream })
+    expect(result.status).toBe("unknown")
+    expect(result.detail).toContain(failure)
+  })
+
+  test("the index is streamed, so a large index is read whole rather than through a capture", async () => {
+    const { root } = repoWithCommit("git-super-contents-streamed-index-")
+    const captured: string[] = []
+    const run: GitRun = (args, options) => {
+      captured.push(args.join(" "))
+      return defaultGitRun(args, options)
+    }
+    let streamed = 0
+    const stream: GitStreamFactory = (args, options) => {
+      if (args.includes("ls-files")) streamed += 1
+      return gitLineStream(args, options)
+    }
+    const result = await scan(root, componentEntries(".git"), { run, stream })
+    expect(result.status).toBe("pass")
+    expect(streamed).toBe(1)
+    expect(captured.some((args) => args.includes("ls-files"))).toBe(false)
+  })
+
+  test("an index stream cut at its row cap is unknown, never a partial root set", async () => {
+    const { root } = repoWithCommit("git-super-contents-capped-index-")
+    const stream: GitStreamFactory = (args, options) =>
+      args.includes("ls-files")
+        ? lineStreamFrom([`100644 ${"a".repeat(40)} 0\tone.txt`], { capped: true })
+        : gitLineStream(args, options)
+    const result = await scan(root, componentEntries(".git"), { run: defaultGitRun, stream })
+    expect(result.status).toBe("unknown")
+    expect(result.detail).toMatch(/ls-files --stage in .* ran past/u)
   })
 })

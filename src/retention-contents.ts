@@ -55,6 +55,12 @@ export interface GitRunResult {
    * refusing to be read, so a later entry must not inherit it.
    */
   readonly sharedDeadlineCut?: boolean
+  /**
+   * #41781: set by a runner whose read is incomplete although git exited 0, such as yrd's adapter when its capture
+   * dropped the middle of stdout past the byte limit (the 2026-12-07 witness: an 18.7 MB `ls-files --stage` kept
+   * 16 MiB and gate 4 parsed the rest as the whole index). A scan never reads stdout that carries it.
+   */
+  readonly failure?: string
 }
 
 export interface GitRunOptions {
@@ -408,6 +414,7 @@ export function* readReflogEntries(path: string): Generator<ReflogEntry> {
 async function* rootOidLines(
   gitDir: string,
   run: GitRun,
+  stream: GitStreamFactory,
   options: {
     readonly completeMode: boolean
     readonly deadline: number | undefined
@@ -484,21 +491,32 @@ async function* rootOidLines(
     }
     for (const oid of found) yield `${oid}\tpseudo-ref ${name}`
   }
-  const index = await run([...at, "ls-files", "--stage"])
-  refuseSuccessfulStderr(index, `ls-files --stage in ${gitDir}`)
-  if (index.code === 0) {
-    for (const line of index.stdout.split("\n")) {
-      if (line === "") continue
-      const match = line.match(/^(\d{6}) ([0-9a-f]{40}) ([0-3])\t(.+)$/u)
-      if (match === null) throw new UnknownError(`malformed ls-files --stage row in ${gitDir}: ${line.slice(0, 120)}`)
-      const [, mode, oid] = match
-      // A mode-160000 index entry is a submodule commit ID stored by that child repository.
-      // It is not an object the superproject's own object database must carry.
-      if (mode !== "160000" && oid !== undefined && !ZERO_OID.test(oid)) yield `${oid}\tindex`
-    }
-  } else if (/index file smaller|bad index|unknown index|fatal: index/u.test(index.stderr)) {
-    throw new UnknownError(`unreadable index in ${gitDir}: ${index.stderr.trim()}`)
+  // #41781: streamed, not captured. A large component's index (terminfo.dev: 18.7 MB) runs past a captured read's
+  // byte limit, and a capture that drops its middle must never be parsed as the whole index.
+  const index = stream([...at, "ls-files", "--stage"], { maxLines: options.maxEffectiveOids })
+  for await (const line of index.lines) {
+    if (line === "") continue
+    const match = line.match(/^(\d{6}) ([0-9a-f]{40}) ([0-3])\t(.+)$/u)
+    if (match === null) throw new UnknownError(`malformed ls-files --stage row in ${gitDir}: ${line.slice(0, 120)}`)
+    const [, mode, oid] = match
+    // A mode-160000 index entry is a submodule commit ID stored by that child repository.
+    // It is not an object the superproject's own object database must carry.
+    if (mode !== "160000" && oid !== undefined && !ZERO_OID.test(oid)) yield `${oid}\tindex`
   }
+  const outcome = await index.outcome
+  if (outcome.code !== 0 && !outcome.timedOut && !outcome.capped) {
+    if (/index file smaller|bad index|unknown index|fatal: index/u.test(outcome.stderr)) {
+      throw new UnknownError(`unreadable index in ${gitDir}: ${outcome.stderr.trim()}`)
+    }
+    // No index to read (a store without one): it records no roots.
+    return
+  }
+  assertStreamComplete(outcome, {
+    timedOut: `ls-files --stage in ${gitDir} hit the component bound`,
+    capped: `ls-files --stage in ${gitDir} ran past ${String(options.maxEffectiveOids)} rows`,
+    failed: `ls-files --stage in ${gitDir} exited ${String(outcome.code)}`,
+    warned: `ls-files --stage in ${gitDir} exited 0 with unexpected stderr: ${outcome.stderr.trim()}`,
+  })
 }
 
 function reflogFiles(dir: string, found: string[] = []): string[] {
@@ -553,14 +571,24 @@ async function scanComponentGitDir(
   // (the streamed object lists are bounded the same way, below).
   const proofEnv =
     sourceMode === "complete-commit" ? { GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" } : undefined
-  const componentRun: GitRun = async (args, runOptions = {}) =>
-    run(sourceMode === "complete-commit" ? ["--no-replace-objects", ...args] : args, {
+  const componentRun: GitRun = async (args, runOptions = {}) => {
+    const result = await run(sourceMode === "complete-commit" ? ["--no-replace-objects", ...args] : args, {
       ...runOptions,
       timeoutMs: Math.min(runOptions.timeoutMs ?? Number.POSITIVE_INFINITY, remaining()),
       ...(proofEnv === undefined ? {} : { env: { ...runOptions.env, ...proofEnv } }),
     })
+    // #41781: an incomplete read is unknown, never parsed (the runner's own word for it, exit code aside).
+    if (result.failure !== undefined) throw new UnknownError(`${component}: git ${args.join(" ")}: ${result.failure}`)
+    return result
+  }
+  const componentStream: GitStreamFactory = (args, streamOptions = {}) =>
+    stream(sourceMode === "complete-commit" ? ["--no-replace-objects", ...args] : args, {
+      ...streamOptions,
+      timeoutMs: Math.min(streamOptions.timeoutMs ?? Number.POSITIVE_INFINITY, remaining()),
+      ...(proofEnv === undefined ? {} : { env: { ...streamOptions.env, ...proofEnv } }),
+    })
   const rootsRef = await externalSortToSidecar(
-    rootOidLines(gitDir, componentRun, {
+    rootOidLines(gitDir, componentRun, componentStream, {
       completeMode: sourceMode === "complete-commit",
       deadline,
       clock,
