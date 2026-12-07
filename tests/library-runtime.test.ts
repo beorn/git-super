@@ -7,6 +7,7 @@
  */
 import { afterEach, expect, test, vi } from "vitest"
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -107,6 +108,19 @@ test("library names a missing Git and refuses executable recursion", () => {
   expect(() => nativeGitExecutable()).toThrow("native Git executable 'git' was not found on PATH")
   symlinkSync(join(import.meta.dirname, "../bin/git-super"), join(root, "git"))
   expect(() => nativeGitExecutable()).toThrow("native Git resolves to git-super itself")
+})
+
+test("library still resolves Git after the tree it was loaded from is deleted (41585)", async () => {
+  // `bun worktree remove` run from inside a slot loads git-super from that slot, then deinitializes and deletes it.
+  // The copy sits inside the package so its bare imports resolve exactly as the slot's copy did.
+  const copy = mkdtempSync(join(import.meta.dirname, ".loaded-then-deleted-"))
+  roots.push(copy)
+  cpSync(join(import.meta.dirname, "../src"), join(copy, "src"), { recursive: true })
+  cpSync(join(import.meta.dirname, "../bin"), join(copy, "bin"), { recursive: true })
+  const loaded = (await import(join(copy, "src/process.ts"))) as typeof import("../src/process.ts")
+  rmSync(copy, { recursive: true, force: true })
+  const executable = loaded.nativeGitExecutable()
+  expect(execFileSync(executable, ["--version"], { encoding: "utf8" })).toMatch(/^git version /u)
 })
 
 // Node must refuse delegation while Bun must remain eligible; process.test.ts owns fd3/native exec lifetime.

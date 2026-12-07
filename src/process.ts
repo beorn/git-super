@@ -74,10 +74,25 @@ export function nativeGitExecutable(path = process.env.PATH ?? ""): string {
     }
   }
   if (executable === undefined) throw new Error("git-super: native Git executable 'git' was not found on PATH")
-  if (realpathSync(executable) === realpathSync(fileURLToPath(new URL("../bin/git-super", import.meta.url)))) {
-    throw new Error(`git-super: native Git resolves to git-super itself: ${executable}`)
-  }
+  if (resolvesToSelf(executable)) throw new Error(`git-super: native Git resolves to git-super itself: ${executable}`)
   return executable
+}
+
+/**
+ * Whether an existing executable is this git-super's own CLI. The tree this module was loaded from can be gone:
+ * `bun worktree remove` run from inside a slot loads git-super from that slot, then deinitializes and deletes it, and
+ * every later Git call still lands here (41585). An executable that exists cannot be a CLI that no longer does.
+ */
+function resolvesToSelf(executable: string): boolean {
+  const self = fileURLToPath(new URL("../bin/git-super", import.meta.url))
+  let selfReal: string
+  try {
+    selfReal = realpathSync(self)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
+    throw new Error(`git-super: cannot inspect its own CLI ${self}`, { cause: error })
+  }
+  return realpathSync(executable) === selfReal
 }
 
 /** Raw transport shared by local graph policy and native CLI delegation. */
