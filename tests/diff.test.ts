@@ -372,7 +372,9 @@ describe("superDiff", () => {
     ])
     const stdout = outputSink()
     const stderr = outputSink()
-    expect(await runCli(["--repo", gone, "--json", "diff", "--name-only", `${moved}^..${moved}`], stdout, stderr)).toBe(0)
+    expect(await runCli(["--repo", gone, "--json", "diff", "--name-only", `${moved}^..${moved}`], stdout, stderr)).toBe(
+      0,
+    )
     expect(JSON.parse(stdout.output)).toMatchObject({ notCompared: result.notCompared })
     expect(() => superDiff({ repo: uninitialized, refs: [`${moved}^..${moved}`] })).toThrow(
       `vendor/dependency is a moved gitlink at ${pin}; its checkout is not initialized`,
