@@ -1932,7 +1932,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         /**
          * Directories left out of a component's fresh checkout (sparse, set before its first checkout), keyed by the
          * component's root-relative path; the same rule `worktree add --omit` applies. hh#37605: landing trees omit
-         * vendor/terminfo.dev's 6.2 GB of content.
+         * a 6.2 GB content component.
          */
         checkoutOmissions?: ReadonlyMap<string, readonly string[]>
       }> = {},

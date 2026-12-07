@@ -896,7 +896,7 @@ interface DurableRefRecord {
 
 /**
  * #34920 (@cto 34920-ranking-and-bare-r2 §2, the gate 4 class): a store that still records `core.worktree` for a
- * checkout that is gone dies on chdir to that missing path ("cannot chdir", live: .git/modules/vendor/brain8). Gate 5
+ * checkout that is gone dies on chdir to that missing path ("cannot chdir", seen live on a component store). Gate 5
  * reads such a store with `--work-tree=<gitDir>`, not gate 4's `--bare`: `fsck --full` runs `refs verify`,
  * `multi-pack-index verify` and `commit-graph verify` as children, which do not inherit `--bare` but do inherit the
  * GIT_WORK_TREE that `--work-tree` exports. It is a command context only: nothing here writes a worktree, no config is

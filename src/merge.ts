@@ -4178,7 +4178,7 @@ async function readLocalSubmoduleMain(
   // uninitialized gitlink is an empty directory there, so Git discovery answers
   // with the superproject: the refresh fetch then force-updated the ROOT's
   // refs/remotes/origin/main to the child's main (shared main, 2026-10-02 13:15
-  // and 14:54, vendor/brain8). Refuse as gitlink-store-absent instead. A child
+  // and 14:54, one component). Refuse as gitlink-store-absent instead. A child
   // read through an alternate store (a checkout-free parent, 26996) keeps
   // reaching its own nested-store repair.
   if (alternate === undefined) await discoverRepository(git, submodule, "read-submodule-main", true)

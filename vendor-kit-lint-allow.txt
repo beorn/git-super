@@ -1,0 +1,2 @@
+# vendor-kit lint allowlist: a line containing an entry (before the #) is not a hit.
+vendor/tool # README and docs/commands.md show a generic superproject layout as the example, not a km mount path
