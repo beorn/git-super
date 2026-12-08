@@ -36,6 +36,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { lstat as lstatAsync, realpath as realpathAsync } from "node:fs/promises"
+import { setTimeout as sleep } from "node:timers/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { acquireFlockWithTimeout, type FlockHandle } from "@bearly/flock"
 import { reapStaleWriterLease } from "./exclusive.ts"
@@ -72,6 +73,12 @@ export type RetentionBatchOptions = Readonly<{
   apply?: boolean
   /** A lease window closes before its hold would pass this; default 60 s (@cto dc77f630 condition 2). */
   holdBudgetMs?: number
+  /**
+   * #41781: how long the window's first lease set may wait for an outside owner's writer lease that another writer
+   * holds (Yrd's queue takes its repo's lease for each worktree removal); default {@link DEFAULT_MUTATION_LOCK_WAIT_MS},
+   * the wait the common lease already gets.
+   */
+  leaseWaitMs?: number
   /**
    * #35047: the whole batch's proof budget, from the call. An entry not started by then, or a custody walk still
    * running at it, is kept with the cause named, and the batch reports `stopped` instead of running past its caller's
@@ -1340,7 +1347,7 @@ export async function retireRetainedBatch(
     if (commonLease === null) {
       return result(windows, `lease-held: common lease ${commonPath} is held; nothing more deleted`)
     }
-    const heldFrom = monotonic()
+    let heldFrom = monotonic()
     // #35062: the held window builds its own witness index from fresh reads, never the preliminary one, so a ref
     // that moved or an object that went bad after the preliminary pass keeps its entry.
     const heldIndex = new CustodyIndexScope(join(options.artifactDir, "common", "custody-index", "held"))
@@ -1369,14 +1376,43 @@ export async function retireRetainedBatch(
       // Acquire outside owners BEFORE checking the delta; otherwise a leased writer could change an alternate
       // after that check and before its lease is acquired. Hold the first entry's leases through its deletion too.
       const first = candidates[next] as string
-      ownerLeases.push(
-        acquireRemovalWriterLeases(first, undefined, {
-          existingOnly: true,
-          additionalGitDirs: presentOwners,
-          skip: [commonPath],
-          onReapedLease: reportReapedLease,
-        }),
-      )
+      // #41781: Yrd's queue holds an outside owner's writer lease (its repo, for each worktree removal) for seconds at a
+      // time, and one try here stopped every scheduled drain that met it. A held owner lease releases the common lease
+      // too, so this side never waits while holding a lock the queue may need; both are retaken after a backoff, up to
+      // the wait the common lease gets. Past that, the refusal names the held lease as before.
+      const waitStarted = monotonic()
+      const waitUntil = waitStarted + (options.leaseWaitMs ?? DEFAULT_MUTATION_LOCK_WAIT_MS)
+      let waits = 0
+      for (let delay = 250; ; delay = Math.min(delay * 2, 5_000)) {
+        try {
+          ownerLeases.push(
+            acquireRemovalWriterLeases(first, undefined, {
+              existingOnly: true,
+              additionalGitDirs: presentOwners,
+              skip: [commonPath],
+              onReapedLease: reportReapedLease,
+            }),
+          )
+          break
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          if (!/writer lease \S+ is held;/u.test(message) || monotonic() + delay >= waitUntil) throw error
+          waits += 1
+          commonLease?.release()
+          commonLease = null
+          await sleep(delay)
+          commonLease = takeCommonLease(false)
+          if (commonLease === null) {
+            throw new Error(`common lease ${commonPath} is held after waiting for an owner lease`)
+          }
+        }
+      }
+      if (waits > 0) {
+        report(
+          `retention: waited ${String(Math.round(monotonic() - waitStarted))} ms (${String(waits)} retr${waits === 1 ? "y" : "ies"}) for a held owner writer lease before the window`,
+        )
+      }
+      heldFrom = monotonic()
       // #33010 (@cto 2026-11-25): scoped by reference — only a changed or new alternates file that names an entry
       // this window still deletes ends the batch, so unrelated churn (a queue worktree, a build clone) is counted
       // and ignored instead of stopping every store on the host.
@@ -1532,7 +1568,7 @@ export async function retireRetainedBatch(
       stopped = `retirement stopped: ${error instanceof Error ? error.message : String(error)}; nothing more deleted`
     } finally {
       for (const lease of ownerLeases.reverse()) lease.release()
-      commonLease.release()
+      commonLease?.release()
     }
     windows.push({
       entries: windowEntries,

@@ -1634,6 +1634,45 @@ describe("retention retirement batch (#33010)", async () => {
     }
   })
 
+  // #41781: Yrd's queue holds an outside owner's writer lease (its repo, per worktree removal) for seconds at a time.
+  // One try at the window's start stopped every scheduled drain that met it; the window now waits, bounded, and past
+  // the wait still stops with the held lease named and nothing deleted.
+  it("waits for a briefly held outside owner lease, then retires", async () => {
+    const lock = join(common, "modules", "vendor", "dep", "yrd-worktree-mutations", "writer.lock")
+    const held = tryAcquireFlock(lock, { create: false })
+    expect(held?.held).toBe(true)
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      held?.release()
+    }
+    const timer = setTimeout(release, 300)
+    const lines: string[] = []
+    try {
+      const applied = await retireRetainedBatch(options({ apply: true, report: (line) => lines.push(String(line)) }))
+      expect(applied.stopped, JSON.stringify(applied.rows)).toBeUndefined()
+      expect(applied.rows.map((row) => row.outcome)).toEqual(["retired", "retired", "retired"])
+      expect(readdirSync(root)).toHaveLength(0)
+      expect(lines.some((line) => /waited \d+ ms \(\d+ retr(y|ies)\) for a held owner writer lease/u.test(line))).toBe(
+        true,
+      )
+    } finally {
+      clearTimeout(timer)
+      release()
+    }
+  })
+
+  it("stops naming the held outside owner lease once the wait is spent, deleting nothing", async () => {
+    const lock = join(common, "modules", "vendor", "dep", "yrd-worktree-mutations", "writer.lock")
+    using held = tryAcquireFlock(lock, { create: false })
+    expect(held?.held).toBe(true)
+    const applied = await retireRetainedBatch(options({ apply: true, leaseWaitMs: 600 }))
+    expect(applied.stopped).toContain(`writer lease ${lock} is held`)
+    expect(applied.rows.every((row) => row.outcome === "kept")).toBe(true)
+    expect(readdirSync(root)).toHaveLength(3)
+  })
+
   // The control the deletion above must not lose: a live owner with no lease that BORROWS FROM a candidate keeps it,
   // through the directed survivor check rather than any traversal of the store graph.
   it("a live owner with no lease keeps the entry it borrows from, named as a survivor", async () => {
