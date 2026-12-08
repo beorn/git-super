@@ -30,6 +30,7 @@ import {
   type GitLineStream,
   type GitStreamOutcome,
 } from "../src/retention-stream.ts"
+import { componentHeads } from "../src/retention-custody.ts"
 import type { ManifestEntry } from "../src/worktree-removal.ts"
 
 const cleanup: string[] = []
@@ -256,7 +257,12 @@ describe("retention contents scan — gate 4 (#27443(b))", () => {
       calls.push([...args])
       return defaultGitRun(args, options)
     }
-    const result = await scan(root, componentEntries(".git"), { run })
+    // #41781: the index is streamed, so its read is seen on the stream.
+    const stream: GitStreamFactory = (args, options) => {
+      if (args.includes("ls-files")) calls.push([...args])
+      return gitLineStream(args, options)
+    }
+    const result = await scan(root, componentEntries(".git"), { run, stream })
     expect(result.status).toBe("pass")
     const reads = calls.filter((args) => args.includes(`--git-dir=${gitDir}`))
     expect(reads.map((args) => args.find((arg) => !arg.startsWith("--")))).toEqual(
@@ -471,6 +477,70 @@ describe("retention contents scan — gate 4 (#27443(b))", () => {
     expect(result.detail).toContain("shared proof deadline")
   })
 
+  /**
+   * #41781 (@cto edcbfc6d): on 12-06 every nightly entry was kept unknown with "yrd: Process timeoutMs must be a positive
+   * integer". The batch's clock is performance.now, so once the shared deadline is tighter than the component bound the
+   * timeout is a fraction. Converting it to whole ms is the process port's job (yrd's adaptProcessGit, one home); what a
+   * gate owes the port is a live budget: every timeout positive and finite, and a spent one stopped before the call.
+   */
+  test("a shared deadline tighter than the component bound hands every Git child a positive, finite timeout (#41781)", async () => {
+    const { root } = repoWithCommit("git-super-contents-live-budget-")
+    const timeouts: number[] = []
+    const refuse = (timeoutMs: number | undefined): void => {
+      if (timeoutMs === undefined) return
+      timeouts.push(timeoutMs)
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
+        throw new RangeError(`a spent or unbounded timeout reached the port: ${String(timeoutMs)}`)
+    }
+    const run: GitRun = (args, options = {}) => {
+      refuse(options.timeoutMs)
+      return defaultGitRun(args, options)
+    }
+    const stream: GitStreamFactory = (args, options = {}) => {
+      refuse(options.timeoutMs)
+      return defaultGitStream(args, options)
+    }
+    let now = 1000.25
+    const result = await scan(root, componentEntries(".git"), {
+      run,
+      stream,
+      clock: () => (now += 0.5),
+      deadline: 61_000.7,
+    })
+    expect(result.detail ?? "").not.toContain("reached the port")
+    expect(result.status).toBe("pass")
+    expect(timeouts.length).toBeGreaterThan(0)
+    expect(
+      timeouts.some((timeoutMs) => !Number.isInteger(timeoutMs)),
+      "the fractional case this pins",
+    ).toBe(true)
+  })
+
+  test("componentHeads under a fractional deadline hands the port live budgets, and a spent one starts no child (#41781)", async () => {
+    const { gitDir, head } = repoWithCommit("git-super-heads-live-budget-")
+    const timeouts: number[] = []
+    const run: GitRun = (args, options = {}) => {
+      if (options.timeoutMs !== undefined) {
+        timeouts.push(options.timeoutMs)
+        if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
+          throw new RangeError(`a spent or unbounded timeout reached the port: ${String(options.timeoutMs)}`)
+        }
+      }
+      return defaultGitRun(args, options)
+    }
+    let now = 1000.25
+    const census = await componentHeads(run, gitDir, 61_000.7, () => (now += 0.5))
+    expect(census.heads).toContain(head)
+    expect(timeouts.length).toBeGreaterThan(0)
+    expect(
+      timeouts.some((timeoutMs) => !Number.isInteger(timeoutMs)),
+      "the fractional case this pins",
+    ).toBe(true)
+    timeouts.length = 0
+    await expect(componentHeads(run, gitDir, 1000, () => 1000.5)).rejects.toThrow("shared proof deadline is exhausted")
+    expect(timeouts).toEqual([])
+  })
+
   test("a hung git child is killed at the requested timeout, never blocking the scan", async () => {
     const bin = tmp("git-super-contents-bin-")
     writeFileSync(join(bin, "git"), "#!/bin/sh\nexec sleep 5\n", { mode: 0o755 })
@@ -597,7 +667,7 @@ describe("retention contents scan — gate 4 (#27443(b))", () => {
     },
   )
 
-  test("every synchronous component root query carries the remaining component budget", async () => {
+  test("every component root query, the streamed index included, carries the remaining component budget", async () => {
     const { root } = repoWithCommit("git-super-contents-")
     const seen: Array<{ args: string; timeoutMs: number | undefined }> = []
     const run: GitRun = (args, options) => {
@@ -606,7 +676,10 @@ describe("retention contents scan — gate 4 (#27443(b))", () => {
     }
     const result = await scan(root, componentEntries(".git"), {
       run,
-      stream: gitLineStream,
+      stream: (args, options) => {
+        if (args.includes("ls-files")) seen.push({ args: args.join(" "), timeoutMs: options?.timeoutMs })
+        return gitLineStream(args, options)
+      },
       bounds: { maxEffectiveOids: 4_000_000, componentMs: 120_000 },
     })
     expect(result.status).toBe("pass")
@@ -737,5 +810,48 @@ describe("retention contents roots — origin's mirrors are not roots (#31771)",
     const result = await completeScan(borrower, gitDir)
     expect(result.status).toBe("blocked")
     expect(result.components[0]!.missingRootsSample).toEqual([ghost])
+  })
+})
+
+describe("gate 4 never parses an incomplete read (#41781)", () => {
+  test("a root query that exited 0 with its runner's failure is unknown, naming the failure", async () => {
+    const { root } = repoWithCommit("git-super-contents-truncated-")
+    const failure = "capture truncated (stdout: 1934361 of 18711577 bytes dropped past the 16777216-byte capture limit)"
+    const run: GitRun = async (args, options) => {
+      const result = await defaultGitRun(args, options)
+      return args.includes("rev-parse") ? { ...result, failure } : result
+    }
+    const result = await scan(root, componentEntries(".git"), { run, stream: gitLineStream })
+    expect(result.status).toBe("unknown")
+    expect(result.detail).toContain(failure)
+  })
+
+  test("the index is streamed, so a large index is read whole rather than through a capture", async () => {
+    const { root } = repoWithCommit("git-super-contents-streamed-index-")
+    const captured: string[] = []
+    const run: GitRun = (args, options) => {
+      captured.push(args.join(" "))
+      return defaultGitRun(args, options)
+    }
+    let streamed = 0
+    const stream: GitStreamFactory = (args, options) => {
+      if (args.includes("ls-files")) streamed += 1
+      return gitLineStream(args, options)
+    }
+    const result = await scan(root, componentEntries(".git"), { run, stream })
+    expect(result.status).toBe("pass")
+    expect(streamed).toBe(1)
+    expect(captured.some((args) => args.includes("ls-files"))).toBe(false)
+  })
+
+  test("an index stream cut at its row cap is unknown, never a partial root set", async () => {
+    const { root } = repoWithCommit("git-super-contents-capped-index-")
+    const stream: GitStreamFactory = (args, options) =>
+      args.includes("ls-files")
+        ? lineStreamFrom([`100644 ${"a".repeat(40)} 0\tone.txt`], { capped: true })
+        : gitLineStream(args, options)
+    const result = await scan(root, componentEntries(".git"), { run: defaultGitRun, stream })
+    expect(result.status).toBe("unknown")
+    expect(result.detail).toMatch(/ls-files --stage in .* ran past/u)
   })
 })

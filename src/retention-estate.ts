@@ -43,8 +43,11 @@ export const DEFAULT_ESTATE_BOUNDS: EstateScanBounds = { maxAlternatesFiles: 60_
 /**
  * The raised bounds for the ONE scan a retirement batch reuses (#33010, @cto dc77f630 condition 5); an ordinary
  * verify keeps {@link DEFAULT_ESTATE_BOUNDS}. Measured 2026-11-10 on the live estate: 149,443 alternates files, 469-496 s.
+ * #41781 (@cto a0d40855): on 2026-12-07 the scan stopped at 900 s after 264,207 alternates files, with 14,182 of the
+ * 14,344 retained stores expired. Those stores are most of the estate, and a batch that cannot scan retires none, so
+ * the estate only grew. An hour and 1M files clear that backlog once; the nightly run must then fit well under 900 s.
  */
-export const BATCH_ESTATE_BOUNDS: EstateScanBounds = { maxAlternatesFiles: 300_000, scanMs: 900_000 }
+export const BATCH_ESTATE_BOUNDS: EstateScanBounds = { maxAlternatesFiles: 1_000_000, scanMs: 3_600_000 }
 
 /**
  * What one scan saw, so a lease-held {@link estateDelta} can prove the estate's SET unchanged without a second walk
