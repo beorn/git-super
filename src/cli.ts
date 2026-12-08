@@ -1087,6 +1087,10 @@ async function runInvocation(
           usage = "git super worktree retention retire-batch: --proof-deadline-seconds does not apply with --rank-only"
           return
         }
+        if (options.batchDeadlineSeconds !== undefined) {
+          usage = "git super worktree retention retire-batch: --batch-deadline-seconds does not apply with --rank-only"
+          return
+        }
         if (options.apply === true) {
           usage = "git super worktree retention retire-batch: --rank-only deletes nothing and refuses --apply"
           return
@@ -1144,6 +1148,12 @@ async function runInvocation(
           json: globals.json === true,
           nul: false,
         }
+        return
+      }
+      // #41781 (@cto e2295af1): only the chunked path has a batch deadline; the one-pass batch used to drop it unread.
+      if (options.batchDeadlineSeconds !== undefined) {
+        usage =
+          "git super worktree retention retire-batch: --batch-deadline-seconds needs chunked mode (--chunk-size or --cursor-file); neither was given"
         return
       }
       captured = {

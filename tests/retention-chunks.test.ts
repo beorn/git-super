@@ -368,3 +368,28 @@ describe("an outside borrower keeps its lender on the cheap gate (#33010, @cto 5
     120_000,
   )
 })
+
+it("refuses a batch deadline outside chunked mode by name instead of dropping it (#41781)", async () => {
+  const entry = join(root, readdirSync(root)[0] ?? "")
+  const scope = [
+    "--root",
+    root,
+    "--common",
+    common,
+    "--artifact-dir",
+    join(fixtureRoot, "refused"),
+    "--namespace",
+    fixtureRoot,
+  ]
+  for (const extra of [[], ["--rank-only"]]) {
+    const err: string[] = []
+    const args = ["worktree", "retention", "retire-batch", ...extra, ...scope, "--batch-deadline-seconds", "60", entry]
+    expect(await runCli(args, sink(), { write: (value: string) => void err.push(value) })).not.toBe(0)
+    expect(err.join("")).toContain(
+      extra.length === 0
+        ? "--batch-deadline-seconds needs chunked mode"
+        : "--batch-deadline-seconds does not apply with --rank-only",
+    )
+  }
+  expect(existsSync(join(fixtureRoot, "refused"))).toBe(false)
+})
