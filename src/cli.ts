@@ -1596,6 +1596,11 @@ async function writeResult(
       )
     }
   }
+  // #41781 (@cto 27f7d9a5): a scan past half the budget warns by name in every output mode.
+  if (captured.node === retentionChunks) {
+    const warning = (result as RetentionChunkResult).estateScan?.warning
+    if (warning !== undefined) stderr.write(`${warning}\n`)
+  }
   if (captured.json) {
     stdout.write(stableJson(result))
   } else if (captured.node === nodes.diff) {

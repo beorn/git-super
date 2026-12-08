@@ -192,6 +192,30 @@ describe("chunked retained retirement (#34127)", () => {
       )
       expect(result.rows.map((row) => row.outcome)).toEqual(["would-retire", "would-retire", "would-retire"])
       expect(result.chunks[0]?.preliminaryEntryTimings?.[result.rows[0]?.entry ?? ""]?.sliceMs).toBe(15_000)
+      // #41781 (@cto 27f7d9a5): a scan past half the budget is named, with its files, before it starves the proofs.
+      expect(result.estateScan).toMatchObject({ ms: 40_000, budgetMs: 55_000 })
+      expect(result.estateScan?.warning).toMatch(
+        /^estate scan used 40 of 55 s \(\d+ alternates files\), more than half the batch budget$/,
+      )
+    } finally {
+      vi.mocked(scanEstate).mockImplementation(estate.scanEstate)
+    }
+  })
+
+  it("a scan inside half the budget reports its share and warns of nothing (#41781)", async () => {
+    const clock = { now: 0 }
+    const estate = await vi.importActual<typeof import("../src/retention-estate.ts")>("../src/retention-estate.ts")
+    vi.mocked(scanEstate).mockImplementation(async (...args) => {
+      const snapshot = await estate.scanEstate(...args)
+      clock.now += 20_000
+      return snapshot
+    })
+    try {
+      const result = await retireRetainedBatchInChunks(
+        options({ apply: false, deadlineMs: 55_000, monotonic: () => clock.now }),
+      )
+      expect(result.estateScan).toMatchObject({ ms: 20_000, budgetMs: 55_000 })
+      expect(result.estateScan?.warning).toBeUndefined()
     } finally {
       vi.mocked(scanEstate).mockImplementation(estate.scanEstate)
     }

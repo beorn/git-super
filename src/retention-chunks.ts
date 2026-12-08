@@ -83,7 +83,30 @@ export type RetentionChunkResult = Readonly<{
   bytesUnreadable?: number
   /** #34127: the `.retired/<date>` verdicts, from the first chunk, which alone ages; absent when no age limit was set. */
   retiredAged?: RetentionBatchResult["retiredAged"]
+  /**
+   * #41781 (@cto 27f7d9a5): the shared estate scan against the run's budget. `warning` names a scan that used more than
+   * half of it, so the estate's growth shows before it starves every proof again. Absent when no chunk ran.
+   */
+  estateScan?: EstateScanBudget
 }>
+
+export type EstateScanBudget = Readonly<{ ms: number; alternatesFiles: number; budgetMs?: number; warning?: string }>
+
+/** The first chunk's scan is the run's shared scan; later chunks project it. */
+export function estateScanBudget(scan: RetentionBatchResult["scan"], budgetMs: number | undefined): EstateScanBudget {
+  const used = { ms: scan.ms, alternatesFiles: scan.alternatesFiles }
+  if (budgetMs === undefined) return used
+  const over = scan.ms * 2 > budgetMs
+  return {
+    ...used,
+    budgetMs,
+    ...(over
+      ? {
+          warning: `estate scan used ${String(Math.round(scan.ms / 1000))} of ${String(Math.round(budgetMs / 1000))} s (${String(scan.alternatesFiles)} alternates files), more than half the batch budget`,
+        }
+      : {}),
+  }
+}
 
 const DEFAULT_CHUNK_SIZE = 50
 /** One chunk is never given less than this: below it no proof can finish and the run would spin without progress. */
@@ -317,5 +340,6 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
     ...(bytesUnreadable === 0 ? {} : { bytesUnreadable }),
     ...(stopped === undefined ? {} : { stopped }),
     ...(chunks[0]?.retiredAged === undefined ? {} : { retiredAged: chunks[0].retiredAged }),
+    ...(chunks[0] === undefined ? {} : { estateScan: estateScanBudget(chunks[0].scan, options.deadlineMs) }),
   }
 }
