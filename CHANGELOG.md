@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.11.0 — 2026-12-08
 
-- `pull` fetches the blobs a partial clone's transition writes before checking it out, and only those: blobs of intermediate commits are left alone. Each repository entry in `--json` reports the count as `transitionObjects`.
+A summary of the 315 commits since 0.10.0, grouped by area. No breaking change is intended; report one if you find it.
+
+- **Retention and retired-store custody.** Retained worktree stores retire in chunked batches that resume from a cursor, share one estate scan and one witness index per phase, give each entry a fair share of the proof budget, and report each gate's time and the phase a starved batch was in (`--batch-deadline-seconds` is refused outside chunked mode). Gate 5 custody is proved by mirror-head ancestry instead of a store-wide fsck; a corrupt witness store is excluded by name; a store holding a stash or a note never skips its copy; `.retired/<date>` ages out inside the batch. A dry-run batch retirement command and selected Git ports are exposed through the CLI.
+- **Worktree and module stores.** Removal names a store whose work is all on its remote and says what each `--retain` produced; the release receipt counts matching GitSuper pins among the compared refs. Conditional removal runs under native writer leases; directories can be omitted before a fresh checkout (`store.materializeSubmodules` takes `checkoutOmissions`); `worktreeHomeRoot` is exported as `./worktree-home`.
+- **Retire and manifests.** `retire --discard` removes exactly the un-witnessed loss a disposition names; a retained manifest records each repository's HEAD and the caller's opaque attribution.
+- **pull.** A partial clone's transition fetches only the blobs it writes before checkout; each repository entry in `--json` reports the count as `transitionObjects`.
+- **Carrier, merge, projection, status.** A gitlink carrier can write named root files beside its pins; merge begins offline replay of frozen inputs; projection borrows protected inputs without creating lender pins; status exposes supplied-runner inspection.
+- **Process and locks.** One chunk-fed framer serves the spawn and supervised paths; `BUSY_PREFIX` is exported for callers that only have stderr.
+- Many fixes across retention, worktree, custody, status, auth and merge; component custody is proved by head ancestry before any patch stream, and remote target observations are scoped by ref name.
 
 ## 0.10.0 — 2026-10-29
 
