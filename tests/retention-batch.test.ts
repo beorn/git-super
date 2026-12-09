@@ -1727,10 +1727,13 @@ describe("retention retirement batch (#33010)", async () => {
       released = true
       held?.release()
     }
-    const timer = setTimeout(release, 300)
+    // The lease frees when the batch first waits on it, not on a wall-clock timer: under load a 300 ms timer fired
+    // before the batch reached the lease, so it never waited and the test read as a failure (#42533, @cto 92a82d3c).
     const lines: string[] = []
     try {
-      const applied = await retireRetainedBatch(options({ apply: true, report: (line) => lines.push(String(line)) }))
+      const applied = await retireRetainedBatch(
+        options({ apply: true, report: (line) => lines.push(String(line)), onLeaseWait: release }),
+      )
       expect(applied.stopped, JSON.stringify(applied.rows)).toBeUndefined()
       expect(applied.rows.map((row) => row.outcome)).toEqual(["retired", "retired", "retired"])
       expect(readdirSync(root)).toHaveLength(0)
@@ -1738,7 +1741,6 @@ describe("retention retirement batch (#33010)", async () => {
         true,
       )
     } finally {
-      clearTimeout(timer)
       release()
     }
   })
@@ -1783,7 +1785,10 @@ describe("retention retirement batch (#33010)", async () => {
       writeFileSync(join(module, "objects", "info", "alternates"), `${join(owner, "objects")}\n`, { flag: "a" })
       let errors = ""
       const stderr = { write: (value: string) => void (errors += value) } as unknown as Parameters<typeof runCli>[2]
-      expect(await runCli(["--repo", product, "worktree", "remove", lending, "--retain", root], sink(), stderr), errors).toBe(0)
+      expect(
+        await runCli(["--repo", product, "worktree", "remove", lending, "--retain", root], sink(), stderr),
+        errors,
+      ).toBe(0)
       borrower = join(root, readdirSync(root).find((name) => !before.has(name)) as string)
       const manifest = JSON.parse(readFileSync(join(borrower, "manifest.json"), "utf8")) as { retainUntil: string }
       clock = new Date(Date.parse(manifest.retainUntil) + 1000)
@@ -1856,8 +1861,9 @@ describe("retention retirement batch (#33010)", async () => {
   // with the reason, and only it: the rest still retire.
   it("an entry whose census ties it to an owner that vanishes mid-run is kept with the reason, and the rest retire", async () => {
     const tied = join(root, (readdirSync(root).sort() as [string])[0])
-    const { applied, owner, lines } = await vanishingOwnerRun(false, (vanishing) => (entry) =>
-      entry === tied ? [join(vanishing, "objects")] : [],
+    const { applied, owner, lines } = await vanishingOwnerRun(
+      false,
+      (vanishing) => (entry) => (entry === tied ? [join(vanishing, "objects")] : []),
     )
     expect(applied.stopped, JSON.stringify(applied.rows)).toBeUndefined()
     const row = applied.rows.find((candidate) => candidate.entry === tied)
@@ -1871,7 +1877,9 @@ describe("retention retirement batch (#33010)", async () => {
     ])
     expect(readdirSync(root).map((name) => join(root, name))).toEqual([tied])
     expect(applied.windows[0]?.vanishedMidRun).toEqual([{ owner, path: owner, entries: [tied] }])
-    expect(lines.some((line) => line.includes(`vanished during the run (${owner}); kept 1 entry tied to it: ${tied}`))).toBe(true)
+    expect(
+      lines.some((line) => line.includes(`vanished during the run (${owner}); kept 1 entry tied to it: ${tied}`)),
+    ).toBe(true)
   })
 
   // The control the deletion above must not lose: a live owner with no lease that BORROWS FROM a candidate keeps it,

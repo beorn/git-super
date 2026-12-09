@@ -712,7 +712,8 @@ async function listEstateEntries(
           })
           continue
         }
-        if (line === FD_NO_SEARCH_PATH_LINE && roots.every((root) => errors.some((error) => error.path === root))) continue
+        if (line === FD_NO_SEARCH_PATH_LINE && roots.every((root) => errors.some((error) => error.path === root)))
+          continue
         const match = FD_ERROR_LINE.exec(line)
         if (match === null) {
           settle({

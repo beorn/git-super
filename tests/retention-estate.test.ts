@@ -314,7 +314,13 @@ describe("retention estate scan — gate 3 (#27443(b))", async () => {
       const vanishing = (): string =>
         fdThatFirst(`rm -rf '${doomed}'`, `[fd error]: ${doomed}: No such file or directory (os error 2)`)
       const record = newEstateWalkRecord()
-      const recorded = await scanEstate([namespace], [], { ...DEFAULT_ESTATE_BOUNDS, fd: vanishing() }, Date.now, record)
+      const recorded = await scanEstate(
+        [namespace],
+        [],
+        { ...DEFAULT_ESTATE_BOUNDS, fd: vanishing() },
+        Date.now,
+        record,
+      )
       expect(recorded.status).toBe("pass")
       expect(recorded.detail).toContain("vanished during the walk")
       mkdirSync(join(doomed, "inner"), { recursive: true })
@@ -664,7 +670,9 @@ describe("estate walk listed by fd (#42533)", () => {
     store(join(root, "repo"))
     const scan = await scanEstate([root], [], { ...BATCH_ESTATE_BOUNDS, fd: join(root, "no-such-fd") })
     expect(scan.status).toBe("unknown")
-    expect(scan.detail).toContain(`the estate walk lists directories with fd, and ${join(root, "no-such-fd")} could not run`)
+    expect(scan.detail).toContain(
+      `the estate walk lists directories with fd, and ${join(root, "no-such-fd")} could not run`,
+    )
   })
 
   test.each([
