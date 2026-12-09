@@ -92,6 +92,11 @@ export function gitAuthenticationEnvironment(source: NodeJS.ProcessEnv, helper?:
     // The selected pack sink measures acquired object bytes; it carries no
     // authentication headers and must survive Gitomic/native recompilation.
     ...(source.GIT_TRACE_PACKFILE === undefined ? {} : { GIT_TRACE_PACKFILE: source.GIT_TRACE_PACKFILE }),
+    // The caller's own trace2 capture (Yrd's round count, hh #42237): where git writes its event log and which
+    // variables it records there. Neither carries a credential or picks one; dropping them with the other GIT_*
+    // variables left every authenticated round's capture empty, and its zeros read as "no remote time".
+    ...(source.GIT_TRACE2_EVENT === undefined ? {} : { GIT_TRACE2_EVENT: source.GIT_TRACE2_EVENT }),
+    ...(source.GIT_TRACE2_ENV_VARS === undefined ? {} : { GIT_TRACE2_ENV_VARS: source.GIT_TRACE2_ENV_VARS }),
     GIT_SUPER_AUTH_POLICY: JSON.stringify(policy),
     GIT_SSH_COMMAND: "false",
     // A repository may enable ext/custom helpers; none may escape to ambient credentials.
