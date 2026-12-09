@@ -20,8 +20,12 @@ import {
 } from "./retention-certificate.ts"
 import {
   defaultGitRun,
+  scanContentRoots,
   scanContents,
   type ComponentContents,
+  type ComponentIdentity,
+  type ComponentRoots,
+  type ContentRootsScan,
   type ContentsBounds,
   type ContentsScan,
   type GitRun,
@@ -150,7 +154,7 @@ export type RetentionVerifyResult = Readonly<{
   gates: readonly RetentionGateResult[]
   reasons: readonly string[]
   estate?: EstateScan | undefined
-  contents?: readonly ComponentContents[] | undefined
+  contents?: readonly (ComponentContents | ComponentRoots)[] | undefined
   witnesses?: readonly WitnessIdentity[] | undefined
   /**
    * 37792 (@cto 1a773179): present when gate 5 proved every component redundant against one timestamped live remote
@@ -480,7 +484,7 @@ type EvaluationContext =
  */
 async function componentHeadCensus(
   copyRoot: string,
-  components: readonly ComponentContents[],
+  components: readonly ComponentIdentity[],
   options: RetentionVerifyOptions,
   refObservations: RefObservations,
 ): Promise<
@@ -532,7 +536,7 @@ export const REDUNDANCY_READ_CONCURRENCY = 8
  */
 export async function redundancyCensus(
   copyRoot: string,
-  components: readonly ComponentContents[],
+  components: readonly ComponentIdentity[],
   options: Pick<RetentionVerifyOptions, "gitRun" | "deadline" | "monotonic" | "custodyRunScope">,
   refObservations: RefObservations,
 ): Promise<
@@ -666,7 +670,7 @@ async function evaluateRetainedEntry(
     manifestSha256?: string | undefined
     artifactDir?: string | undefined
     estate?: EstateScan | undefined
-    contents?: readonly ComponentContents[] | undefined
+    contents?: readonly (ComponentContents | ComponentRoots)[] | undefined
     witnesses?: readonly WitnessIdentity[] | undefined
     redundancy?: RetentionVerifyResult["redundancy"]
     custody?: RetentionVerifyResult["custody"]
@@ -1350,7 +1354,7 @@ async function evaluateRetainedEntry(
     )
     return finish()
   }
-  const contents: ContentsScan = await scanContents(expectedCopyRoot, proof.entries, [entryReal], {
+  const contentsOptions = {
     sidecarDir,
     ...(options.gitRun === undefined ? {} : { run: options.gitRun }),
     ...(options.gitStream === undefined ? {} : { stream: options.gitStream }),
@@ -1362,7 +1366,15 @@ async function evaluateRetainedEntry(
     // then reuses that complete raw list instead of paying a second whole-store listing per component.
     refObservations,
     clock: monotonic,
-  })
+  }
+  // #42533 (@cto 4210a511): when gate 5 may take the redundancy fast path, the full object ledger decides nothing
+  // there (84 of 84 live certificates took it), so gate 4 checks only that every root is present. The ledger is built
+  // below only if gate 5 falls to the witness walk, which reads the at-risk set.
+  const fastPathPossible = options.discard === undefined && options.remoteRedundancy !== false
+  const contents: ContentsScan | ContentRootsScan = fastPathPossible
+    ? await scanContentRoots(expectedCopyRoot, proof.entries, [entryReal], contentsOptions)
+    : await scanContents(expectedCopyRoot, proof.entries, [entryReal], contentsOptions)
+  let certificateComponents: readonly (ComponentContents | ComponentRoots)[] = contents.components
   result.contents = contents.components
   if (contents.status !== "pass") {
     push(
@@ -1399,6 +1411,8 @@ async function evaluateRetainedEntry(
   // advertisement reaches: the durable copy is then the remote itself, and no witness store has to reproduce it.
   // Only an entry whose EVERY component proves redundant takes this path; one unproven component keeps the witness
   // walk for the whole entry, and `redundancyNote` names what the fast path could not prove.
+  // A census that throws fails this pass before any certificate is written, so it never reaches delete: only a
+  // `redundant` answer takes the fast path, and every other answer keeps the witness walk.
   const redundantCustody =
     options.discard !== undefined
       ? ({ status: "unproven", detail: "a discard disposition was supplied, so the witness walk decides" } as const)
@@ -1421,8 +1435,33 @@ async function evaluateRetainedEntry(
   } else {
     // 37792 (@cto 78e96f64 part 1): the heads each component's store holds, so the existing 37455-A ancestry proof runs
     // on this route too. A component whose heads cannot be read keeps the witness proof and is named, never dropped.
-    const headsCensus = await componentHeadCensus(expectedCopyRoot, contents.components, options, refObservations)
-    const custody = await scanCustody(expectedCopyRoot, contents.components, witnessStores, removalSet, {
+    // #42533: the witness walk reads the at-risk set, so the object ledger is built here when gate 4 skipped it.
+    const ledger: ContentsScan = contents.components.every((component) => component.ledger === "built")
+      ? {
+          status: contents.status,
+          detail: contents.detail,
+          components: contents.components as readonly ComponentContents[],
+        }
+      : await scanContents(expectedCopyRoot, proof.entries, [entryReal], contentsOptions)
+    if (ledger.status !== "pass") {
+      const detail = `the object ledger the witness walk reads could not be built: ${ledger.detail}`
+      push(
+        ledger.status === "blocked"
+          ? refusal("positive-custody", detail, {
+              path: expectedCopyRoot,
+              remedy: "A named root OID is missing from the entry's own store; keep the entry.",
+            })
+          : incomplete("positive-custody", detail, {
+              path: expectedCopyRoot,
+              remedy: "Complete the per-component object ledger; an unproven contents set preserves the entry.",
+            }),
+      )
+      return finish()
+    }
+    certificateComponents = ledger.components
+    result.contents = ledger.components
+    const headsCensus = await componentHeadCensus(expectedCopyRoot, ledger.components, options, refObservations)
+    const custody = await scanCustody(expectedCopyRoot, ledger.components, witnessStores, removalSet, {
       sidecarDir,
       // 38234 (@cto b0d99f29): `removalSet` is the whole batch when this proof is a batch member, but only a witness
       // that borrows into THIS entry's own removal refuses the entry; a borrow into another member's store is a
@@ -1588,18 +1627,30 @@ async function evaluateRetainedEntry(
     ...(result.audit === undefined ? {} : { audit: result.audit }),
     ...(result.wrapperRecords === undefined ? {} : { wrapperRecords: result.wrapperRecords }),
     metadataBundleDigest,
-    components: contents.components.map((component) => ({
-      component: component.component,
-      effective: component.effective,
-      independent: component.independent,
-      atRisk: component.atRisk,
-      atRiskDigest: component.atRiskSidecar.sha256,
-      atRiskSidecar: component.atRiskSidecar.path,
-      missingRoots: component.missingRoots,
-      ...(component.missingRootsSidecar === undefined
-        ? {}
-        : { missingRootsSidecar: component.missingRootsSidecar.path }),
-    })),
+    // #42533 (@cto 4210a511): a fast-path pass built no ledger, so it prints none: counts of an unread ledger would
+    // read as "nothing at risk". Both forms carry the missing roots and the roots digest the held pass compares.
+    components: certificateComponents.map((component) =>
+      component.ledger === "not-built"
+        ? {
+            component: component.component,
+            ledger: "not built: redundancy proved on the fast path",
+            missingRoots: component.missingRoots,
+            rootsDigest: component.rootsDigest,
+          }
+        : {
+            component: component.component,
+            effective: component.effective,
+            independent: component.independent,
+            atRisk: component.atRisk,
+            atRiskDigest: component.atRiskSidecar.sha256,
+            atRiskSidecar: component.atRiskSidecar.path,
+            missingRoots: component.missingRoots,
+            ...(component.missingRootsSidecar === undefined
+              ? {}
+              : { missingRootsSidecar: component.missingRootsSidecar.path }),
+            rootsDigest: component.rootsDigest,
+          },
+    ),
     estate: certificateEstate(estate),
     witnesses: result.witnesses ?? [],
     witnessCount: custodyFacts.witnessCount,

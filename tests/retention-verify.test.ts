@@ -33,6 +33,7 @@ import { alternateEntries } from "../src/alternates.ts"
 import type { GitSuperResult } from "../src/result.ts"
 import {
   defaultGitRun,
+  defaultGitStream,
   refObservationKey,
   scanContents,
   type ComponentContents,
@@ -1365,6 +1366,102 @@ describe("retention verify gates 1-6", async () => {
       verdict: "candidate",
       redundancy: [expect.objectContaining({ component: "vendor/dep" })],
     })
+  })
+
+  /** The fast-path fixture above: the component store answers fetched refs only, so its HEAD is the one tip proved. */
+  function fastPathRun(): typeof defaultGitRun {
+    const gitDir = join(base.entry, "modules", "vendor", "dep")
+    const head = git(base.entry, [`--git-dir=${gitDir}`, "rev-parse", "HEAD"])
+    return (args, options) => {
+      const result = defaultGitRun(args, options)
+      if (!args.includes("for-each-ref") || !args.includes("refs/") || result.code !== 0) return result
+      return { ...result, stdout: `refs/remotes/origin/main\t${head}\tcommit\n` }
+    }
+  }
+
+  // #42533 (@cto 4210a511): every live certificate (84 of 84) took the redundancy fast path, where the full object
+  // ledger decided nothing. Gate 4 there checks only the roots, the certificate says the ledger was not built instead
+  // of printing counts that read as "nothing at risk", and the roots' digest joins the facts the held pass compares.
+  it("checks only the roots on the fast path and says the ledger was not built", async () => {
+    const streamed: string[][] = []
+    const stream: typeof defaultGitStream = (args, options) => {
+      streamed.push([...args])
+      return defaultGitStream(args, options)
+    }
+    const result = await verifyRetainedEntry({
+      entry: base.entry,
+      root: base.root,
+      namespaceRoots: [fixtureRoot as string],
+      artifactDir: base.artifactDir,
+      allowTemporaryArtifactDir: true,
+      clock: eligible(),
+      gitRun: fastPathRun(),
+      gitStream: stream,
+    })
+    expect(result.verdict, JSON.stringify(result.gates)).toBe("candidate")
+    expect(streamed.filter((args) => args.includes("--batch-all-objects"))).toEqual([])
+    const certificate = JSON.parse(readFileSync(result.certificate?.path as string, "utf8")) as { components: unknown }
+    expect(certificate.components).toEqual([
+      {
+        component: "vendor/dep",
+        ledger: "not built: redundancy proved on the fast path",
+        missingRoots: 0,
+        rootsDigest: expect.stringMatching(/^[0-9a-f]{64}$/u),
+      },
+    ])
+  })
+
+  it("builds the full ledger when gate 5 falls to the witness walk", async () => {
+    const result = await verifyRetainedEntry({
+      entry: base.entry,
+      root: base.root,
+      namespaceRoots: [fixtureRoot as string],
+      artifactDir: base.artifactDir,
+      allowTemporaryArtifactDir: true,
+      clock: eligible(),
+      gitRun: fastPathRun(),
+      remoteRedundancy: false,
+    })
+    const certificate = JSON.parse(readFileSync(result.certificate?.path as string, "utf8")) as {
+      components: Array<Record<string, unknown>>
+    }
+    expect(certificate.components[0]).toMatchObject({
+      component: "vendor/dep",
+      effective: expect.any(Number),
+      independent: expect.any(Number),
+      atRisk: expect.any(Number),
+      missingRoots: 0,
+      rootsDigest: expect.stringMatching(/^[0-9a-f]{64}$/u),
+    })
+    expect(certificate.components[0]?.ledger).toBeUndefined()
+  })
+
+  it("compares an untouched entry equal, and shifts it when a commit and a ref are written between the passes", async () => {
+    const pass = (artifactDir: string, commonArtifactDir?: string) =>
+      verifyRetainedEntry({
+        entry: base.entry,
+        root: base.root,
+        namespaceRoots: [fixtureRoot as string],
+        artifactDir,
+        ...(commonArtifactDir === undefined ? {} : { commonArtifactDir }),
+        allowTemporaryArtifactDir: true,
+        clock: eligible(),
+        gitRun: fastPathRun(),
+      })
+    const first = await pass(base.artifactDir)
+    expect(first.verdict).toBe("candidate")
+    const untouched = await pass(join(base.artifactDir, "held"), first.certificate!.commonArtifactDir)
+    expect(proofFacts(untouched).facts).toBe(proofFacts(first).facts)
+    // An agent commits into the copy being retired: a new commit and a branch naming it, with its reflog.
+    const gitDir = join(base.entry, "modules", "vendor", "dep")
+    const at = [`--git-dir=${gitDir}`, `--work-tree=${gitDir}`]
+    const tree = git(base.entry, [...at, "rev-parse", "HEAD^{tree}"])
+    const commit = git(base.entry, [...at, "commit-tree", tree, "-p", "HEAD", "-m", "late work"])
+    git(base.entry, [...at, "update-ref", "--create-reflog", "-m", "late work", "refs/heads/late", commit])
+    const shifted = await pass(join(base.artifactDir, "held-late"), first.certificate!.commonArtifactDir)
+    // Gate 2's manifest digest already sees new files in the copied store, so the late work keeps the entry before
+    // gate 4 runs; the roots digest is the second guard, proved at the scan in retention-contents.test.ts.
+    expect(shifted.verdict).not.toBe("candidate")
   })
 
   // 37854 (@cto turn46-ref-observations): contents and the head census root the SAME ref list, so one verified copy
