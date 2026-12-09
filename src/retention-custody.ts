@@ -368,6 +368,11 @@ export class CustodyRunScope {
    */
   readonly remoteSnapshots = new Map<string, RemoteSnapshot>()
   /**
+   * #42533: a remote read still in flight, so components proved concurrently that share a remote wait on the one read
+   * rather than each running `ls-remote`: the one-read-per-remote-per-pass rule above, kept under concurrency.
+   */
+  readonly remoteReads = new Map<string, Promise<RemoteSnapshot>>()
+  /**
    * #42533: each candidate witness path's canonical store and whether it is a Git object directory. These are facts
    * of the store, not of the entry (93f4ba37), and every entry of a batch asked them of the whole estate again:
    * ~284k realpath + isObjectDir checks per entry, 91 s of CPU on hab1. A path seen vanished stays vanished for the
@@ -2175,13 +2180,15 @@ export async function componentHeads(
  * is never consulted, because a frozen ref says what was fetched once, not what survives now.
  */
 export type RemoteSnapshot =
-  | Readonly<{ status: "read"; takenAt: string; refs: ReadonlyMap<string, string> }>
+  | Readonly<{ status: "read"; takenAt: string; readMs: number; refs: ReadonlyMap<string, string> }>
   | Readonly<{ status: "failed"; detail: string }>
 
 /** The exact receipt of one component's redundancy proof: the snapshot it was asked of, and what reached each tip. */
 export type RemoteRedundancyProof = Readonly<{
   readonly remote: string
   readonly snapshotAt: string
+  /** #42533 (@cto a62754b1): how long that `ls-remote` took, so each receipt names its own read. */
+  readonly snapshotMs: number
   /** How many refs the advertisement carried; recorded so a reader knows the snapshot's size, never inferred. */
   readonly advertisedRefs: number
   /** Every non-remote ref and the advertised ref that reaches its tip. Empty when the copy holds no local ref. */
@@ -2229,7 +2236,29 @@ async function liveRemoteSnapshot(
   const key = remoteUrlIdentity(gitDir, remote)
   const cached = scope?.remoteSnapshots.get(key)
   if (cached !== undefined) return cached
+  const pending = scope?.remoteReads.get(key)
+  if (pending !== undefined) return pending
+  const read = readRemoteSnapshot(gitDir, remote, run, budget, clock)
+  scope?.remoteReads.set(key, read)
+  try {
+    const snapshot = await read
+    scope?.remoteSnapshots.set(key, snapshot)
+    return snapshot
+  } finally {
+    scope?.remoteReads.delete(key)
+  }
+}
+
+async function readRemoteSnapshot(
+  gitDir: string,
+  remote: string,
+  run: GitRun,
+  budget: () => Readonly<{ timeoutMs?: number }>,
+  clock: () => number,
+): Promise<RemoteSnapshot> {
+  const startedAt = clock()
   const listed = await run([`--git-dir=${gitDir}`, "ls-remote", "--refs", remote], budget())
+  const readMs = clock() - startedAt
   let snapshot: RemoteSnapshot
   if (listed.timedOut === true) {
     snapshot = { status: "failed", detail: `ls-remote ${remote} was cut by the shared proof deadline` }
@@ -2252,13 +2281,12 @@ async function liveRemoteSnapshot(
     }
     snapshot =
       invalid === undefined
-        ? { status: "read", takenAt: new Date(clock()).toISOString(), refs }
+        ? { status: "read", takenAt: new Date(clock()).toISOString(), readMs, refs }
         : {
             status: "failed",
             detail: `ls-remote ${remote} answered an invalid or duplicate ref ${JSON.stringify(invalid.slice(0, 120))}`,
           }
   }
-  scope?.remoteSnapshots.set(key, snapshot)
   return snapshot
 }
 
@@ -2501,7 +2529,13 @@ export async function proveRemoteRedundancy(
     }
     return {
       status: "redundant",
-      proof: { remote, snapshotAt: snapshot.takenAt, advertisedRefs: advertised.length, reached },
+      proof: {
+        remote,
+        snapshotAt: snapshot.takenAt,
+        snapshotMs: snapshot.readMs,
+        advertisedRefs: advertised.length,
+        reached,
+      },
     }
   } catch (error) {
     return unproven(`${label}: ${error instanceof Error ? error.message : String(error)}`)

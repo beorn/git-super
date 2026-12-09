@@ -1296,7 +1296,13 @@ describe("retention verify gates 1-6", async () => {
     certificate.redundancy = [
       {
         component: "vendor/dep",
-        proof: { remote: "origin", snapshotAt: "2026-11-23T00:00:00.000Z", advertisedRefs: 99, reached: [] },
+        proof: {
+          remote: "origin",
+          snapshotAt: "2026-11-23T00:00:00.000Z",
+          snapshotMs: 1234,
+          advertisedRefs: 99,
+          reached: [],
+        },
       },
     ]
     const moved = join(base.artifactDir, "retirement-certificate-moved.json")

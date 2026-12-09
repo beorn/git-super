@@ -13,6 +13,7 @@ import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import { defaultGitRun, type ComponentContents, type GitRun, type RefObservations } from "../src/retention-contents.ts"
 import { CustodyRunScope, proveRemoteRedundancy } from "../src/retention-custody.ts"
+import { REDUNDANCY_READ_CONCURRENCY, redundancyCensus } from "../src/retention-verify.ts"
 
 const environment: NodeJS.ProcessEnv = {
   ...process.env,
@@ -55,9 +56,9 @@ function storeFor(
   return { root, remote, store, first, second }
 }
 
-function componentAt(gitDir: string): ComponentContents {
+function componentAt(gitDir: string, component = "vendor/dep"): ComponentContents {
   return {
-    component: "vendor/dep",
+    component,
     gitDir,
     effective: 0,
     independent: 0,
@@ -267,5 +268,95 @@ describe("retention redundancy against a live remote snapshot (#37792)", () => {
       expect.arrayContaining([{ ref: "refs/heads/main", tip: fixture.first, remoteRef: "refs/remotes/upstream/main" }]),
     )
     expect(outcome.proof.advertisedRefs).toBeGreaterThan(64)
+  })
+})
+
+/**
+ * #42533 (@cto a62754b1): one entry's components are proved concurrently, at most REDUNDANCY_READ_CONCURRENCY at a time.
+ * Measured on a live entry, gate 5 was 17 strictly serial `ls-remote` reads, 56.5 s first to last. The same reads and
+ * the same proof, only overlapped; one component that is not proven refuses the whole entry by name.
+ */
+describe("redundancy census across an entry's components (#42533)", () => {
+  /** A runner that holds every `ls-remote` for `delayMs` and records how many were in flight at once and when each ended. */
+  function slowRemotes(delayMs: number, fail?: (args: readonly string[]) => boolean) {
+    const state = { inFlight: 0, maxInFlight: 0, reads: 0, ends: [] as number[] }
+    const run: GitRun = async (args, options) => {
+      if (!args.includes("ls-remote")) return defaultGitRun(args, options)
+      state.reads += 1
+      state.inFlight += 1
+      state.maxInFlight = Math.max(state.maxInFlight, state.inFlight)
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+      state.inFlight -= 1
+      state.ends.push(performance.now())
+      if (fail?.(args) === true) return { code: 128, stdout: "", stderr: "fatal: remote hung up" }
+      return defaultGitRun(args, options)
+    }
+    return { run, state }
+  }
+
+  function entryOf(count: number) {
+    return Array.from({ length: count }, (_, index) => {
+      const fixture = storeFor(`census-${String(index)}`)
+      return { fixture, component: componentAt(join(fixture.store, ".git"), `vendor/dep-${String(index)}`) }
+    })
+  }
+
+  it("overlaps two components' remote reads and still proves each against its own read", async () => {
+    const entry = entryOf(2)
+    const { run, state } = slowRemotes(300)
+    const outcome = await redundancyCensus(
+      entry[0]!.fixture.root,
+      entry.map((one) => one.component),
+      { gitRun: run },
+      new Map(),
+    )
+    const returnedAt = performance.now()
+    expect(outcome.status, JSON.stringify(outcome)).toBe("redundant")
+    if (outcome.status !== "redundant") return
+    expect(state.maxInFlight).toBe(2)
+    // Every read ended before the census answered, so a delete that waits on the answer never runs beside a read.
+    expect(state.ends).toHaveLength(2)
+    for (const end of state.ends) expect(end).toBeLessThanOrEqual(returnedAt)
+    // Each receipt names its own read: the component's remote, when it was read, how long it took, and what proved.
+    expect(outcome.proofs.map((proof) => proof.component)).toEqual(["vendor/dep-0", "vendor/dep-1"])
+    for (const [index, { proof }] of outcome.proofs.entries()) {
+      expect(proof.remote).toBe("origin")
+      expect(proof.snapshotMs).toBeGreaterThanOrEqual(300)
+      expect(proof.reached).toEqual([
+        { ref: "refs/heads/main", tip: entry[index]!.fixture.second, remoteRef: "refs/heads/main" },
+      ])
+    }
+  })
+
+  it(`keeps at most ${String(REDUNDANCY_READ_CONCURRENCY)} components in flight`, async () => {
+    expect(REDUNDANCY_READ_CONCURRENCY).toBe(8)
+    const entry = entryOf(REDUNDANCY_READ_CONCURRENCY + 3)
+    const { run, state } = slowRemotes(150)
+    const outcome = await redundancyCensus(
+      entry[0]!.fixture.root,
+      entry.map((one) => one.component),
+      { gitRun: run },
+      new Map(),
+    )
+    expect(outcome.status).toBe("redundant")
+    expect(state.reads).toBe(REDUNDANCY_READ_CONCURRENCY + 3)
+    expect(state.maxInFlight).toBe(REDUNDANCY_READ_CONCURRENCY)
+  })
+
+  it("refuses the whole entry, naming the component, when one component's read fails", async () => {
+    const entry = entryOf(3)
+    const failing = join(entry[2]!.fixture.store, ".git")
+    const { run, state } = slowRemotes(50, (args) => args.includes(`--git-dir=${failing}`))
+    const outcome = await redundancyCensus(
+      entry[0]!.fixture.root,
+      entry.map((one) => one.component),
+      { gitRun: run },
+      new Map(),
+    )
+    expect(outcome.status).toBe("unproven")
+    if (outcome.status !== "unproven") return
+    expect(outcome.detail).toContain("vendor/dep-2")
+    expect(outcome.detail).toContain("remote hung up")
+    expect(state.inFlight).toBe(0)
   })
 })

@@ -54,6 +54,7 @@ import {
   type RetentionAttribution,
   type StoreCustody,
 } from "./worktree-removal.ts"
+import { mapInOrder } from "./map-in-order.ts"
 import { retentionDiscardDigest, retentionDiscardMismatch, type RetentionDiscard } from "./retention-discard.ts"
 import {
   describeVerdict,
@@ -521,15 +522,18 @@ async function componentHeadCensus(
   }
 }
 
+/** #42533 (@cto a62754b1): how many of one entry's components gate 5 proves at once. */
+export const REDUNDANCY_READ_CONCURRENCY = 8
+
 /**
  * 37792 (@cto 1a773179): prove EVERY component's copy redundant against one timestamped live remote snapshot per
  * remote. The proofs come back only when every component proved; one unproven component returns `unproven` with that
  * component's reason, and the entry then keeps exactly the witness walk it had before.
  */
-async function redundancyCensus(
+export async function redundancyCensus(
   copyRoot: string,
   components: readonly ComponentContents[],
-  options: RetentionVerifyOptions,
+  options: Pick<RetentionVerifyOptions, "gitRun" | "deadline" | "monotonic" | "custodyRunScope">,
   refObservations: RefObservations,
 ): Promise<
   | Readonly<{
@@ -544,9 +548,11 @@ async function redundancyCensus(
   const deadline = options.deadline ?? Number.POSITIVE_INFINITY
   const clock = options.monotonic ?? Date.now
   const remaining = (): number => deadline - clock()
-  const proofs: Array<Readonly<{ component: string; proof: RemoteRedundancyProof }>> = []
-  for (const component of components) {
-    const outcome = await proveRemoteRedundancy({
+  // #42533 (@cto a62754b1): the components' proofs are independent (each its own store and remote), so they run
+  // REDUNDANCY_READ_CONCURRENCY at a time. Every proof finishes before this returns, so no read overlaps a delete;
+  // all or refuse: the first component in entry order that is not proven refuses the entry, and no partial set passes.
+  const outcomes = await mapInOrder(components, REDUNDANCY_READ_CONCURRENCY, (component) =>
+    proveRemoteRedundancy({
       copyRoot,
       component,
       run,
@@ -554,9 +560,12 @@ async function redundancyCensus(
       observations: refObservations,
       ...(options.custodyRunScope === undefined ? {} : { scope: options.custodyRunScope }),
       clock,
-    })
+    }),
+  )
+  const proofs: Array<Readonly<{ component: string; proof: RemoteRedundancyProof }>> = []
+  for (const [index, outcome] of outcomes.entries()) {
     if (outcome.status !== "redundant") return { status: "unproven", detail: outcome.detail }
-    proofs.push({ component: component.component, proof: outcome.proof })
+    proofs.push({ component: (components[index] as ComponentContents).component, proof: outcome.proof })
   }
   return {
     status: "redundant",
@@ -564,7 +573,7 @@ async function redundancyCensus(
     detail: `every non-remote ref tip reached by one timestamped live remote advertisement per component (${proofs
       .map(
         (entry) =>
-          `${entry.component}: ${entry.proof.remote} at ${entry.proof.snapshotAt}, ${String(entry.proof.reached.length)} ref tip(s) of ${String(entry.proof.advertisedRefs)} advertised`,
+          `${entry.component}: ${entry.proof.remote} at ${entry.proof.snapshotAt} (read in ${String(Math.round(entry.proof.snapshotMs))} ms), ${String(entry.proof.reached.length)} ref tip(s) of ${String(entry.proof.advertisedRefs)} advertised`,
       )
       .join("; ")}); no witness store was read`,
   }
