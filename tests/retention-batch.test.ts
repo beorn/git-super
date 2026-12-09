@@ -1753,8 +1753,13 @@ describe("retention retirement batch (#33010)", async () => {
     const lock = join(common, "modules", "vendor", "dep", "yrd-worktree-mutations", "writer.lock")
     using held = tryAcquireFlock(lock, { create: false })
     expect(held?.held).toBe(true)
-    const applied = await retireRetainedBatch(options({ apply: true, leaseWaitMs: 600 }))
+    // The batch says it is waiting when the wait starts (b89907b); without a sink that line reached console.warn.
+    const lines: string[] = []
+    const applied = await retireRetainedBatch(
+      options({ apply: true, leaseWaitMs: 600, report: (line) => lines.push(String(line)) }),
+    )
     expect(applied.stopped).toContain(`writer lease ${lock} is held`)
+    expect(lines.filter((line) => line.includes(`owner writer lease ${lock} is held; waiting`))).toHaveLength(1)
     expect(applied.rows.every((row) => row.outcome === "kept")).toBe(true)
     expect(readdirSync(root)).toHaveLength(3)
   })
