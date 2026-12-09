@@ -1727,10 +1727,16 @@ describe("retention retirement batch (#33010)", async () => {
       released = true
       held?.release()
     }
-    const timer = setTimeout(release, 300)
+    // Released on the batch's own word that a try was refused and it is waiting, never on a wall-clock timer: under
+    // host load 55-114 the scan before the window outlasted a 300 ms timer, so the lease was free before the first
+    // try and nothing waited.
     const lines: string[] = []
+    const report = (line: unknown): void => {
+      lines.push(String(line))
+      if (String(line).includes(`owner writer lease ${lock} is held; waiting`)) release()
+    }
     try {
-      const applied = await retireRetainedBatch(options({ apply: true, report: (line) => lines.push(String(line)) }))
+      const applied = await retireRetainedBatch(options({ apply: true, report }))
       expect(applied.stopped, JSON.stringify(applied.rows)).toBeUndefined()
       expect(applied.rows.map((row) => row.outcome)).toEqual(["retired", "retired", "retired"])
       expect(readdirSync(root)).toHaveLength(0)
@@ -1738,7 +1744,6 @@ describe("retention retirement batch (#33010)", async () => {
         true,
       )
     } finally {
-      clearTimeout(timer)
       release()
     }
   })
