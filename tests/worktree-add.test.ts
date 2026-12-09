@@ -32,6 +32,7 @@ import { acquireRemovalWriterLeases, retainedManifestOf, type WorktreeRemovalPro
 import { shellQuote } from "../src/shell-command.ts"
 import { createLocalGitWorktreeStore } from "../src/worktree.ts"
 import { tryAcquireFlock } from "@bearly/flock"
+import { retainRoot, retainedEntries } from "./fixture.ts"
 
 const roots: string[] = []
 
@@ -337,7 +338,7 @@ describe("git super worktree add", () => {
     expect(existsSync(scratch)).toBe(true)
     expect(
       await runCli(
-        ["--repo", product, "worktree", "remove", author, "--retain", join(root, "retained")],
+        ["--repo", product, "worktree", "remove", author, "--retain", retainRoot(root)],
         outputSink(),
         outputSink(),
       ),
@@ -400,7 +401,7 @@ describe("git super worktree add", () => {
       roots.push(fixtureRoot)
       const fixture = createSuperproject(fixtureRoot)
       const worktree = join(fixtureRoot, "candidate")
-      const retained = join(fixtureRoot, "retained")
+      const retained = retainRoot(fixtureRoot)
       expect(
         await runCli(["--repo", fixture.product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink()),
       ).toBe(0)
@@ -444,7 +445,7 @@ describe("git super worktree add", () => {
       roots.push(fixtureRoot)
       const fixture = createSuperproject(fixtureRoot)
       const worktree = join(fixtureRoot, "candidate")
-      const retained = join(fixtureRoot, "retained")
+      const retained = retainRoot(fixtureRoot)
       expect(
         await runCli(["--repo", fixture.product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink()),
       ).toBe(0)
@@ -492,7 +493,7 @@ describe("git super worktree add", () => {
         expect(out.output).toContain(String(holder.pid))
         expect(out.output).toContain("body note (not authority): live child note")
         expect(existsSync(worktree)).toBe(true)
-        expect(existsSync(retained)).toBe(false)
+        expect(retainedEntries(retained)).toEqual([])
         if (heldAt === "second") {
           const reclaimed = tryAcquireFlock(childLock)
           expect(reclaimed).not.toBeNull()
@@ -516,7 +517,7 @@ describe("git super worktree add", () => {
     roots.push(fixtureRoot)
     const fixture = createSuperproject(fixtureRoot)
     const worktree = join(fixtureRoot, "candidate")
-    const retained = join(fixtureRoot, "retained")
+    const retained = retainRoot(fixtureRoot)
     expect(
       await runCli(["--repo", fixture.product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink()),
     ).toBe(0)
@@ -570,7 +571,7 @@ describe("git super worktree add", () => {
     roots.push(fixtureRoot)
     const fixture = createSuperproject(fixtureRoot)
     const worktree = join(fixtureRoot, "candidate")
-    const retained = join(fixtureRoot, "retained")
+    const retained = retainRoot(fixtureRoot)
     expect(
       await runCli(["--repo", fixture.product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink()),
     ).toBe(0)
@@ -623,7 +624,7 @@ describe("git super worktree add", () => {
       expect(released).not.toBeNull()
       released?.release()
       expect(existsSync(worktree)).toBe(true)
-      expect(existsSync(retained)).toBe(false)
+      expect(retainedEntries(retained)).toEqual([])
       expect(git(fixture.product, ["worktree", "list", "--porcelain"])).toContain(worktree)
     } finally {
       holder?.kill()
@@ -694,7 +695,7 @@ describe("git super worktree add", () => {
       roots.push(fixtureRoot)
       const fixture = createSuperproject(fixtureRoot)
       const worktree = join(fixtureRoot, "candidate")
-      const retained = join(fixtureRoot, "retained")
+      const retained = retainRoot(fixtureRoot)
       expect(
         await runCli(["--repo", fixture.product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink()),
       ).toBe(0)
@@ -729,7 +730,7 @@ describe("git super worktree add", () => {
     roots.push(fixtureRoot)
     const fixture = createSuperproject(fixtureRoot)
     const worktree = join(fixtureRoot, "candidate")
-    const retained = join(fixtureRoot, "retained")
+    const retained = retainRoot(fixtureRoot)
     expect(
       await runCli(["--repo", fixture.product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink()),
     ).toBe(0)
@@ -820,9 +821,7 @@ describe("git super worktree add", () => {
       const fixture = createSuperproject(fixtureRoot)
       const worktree = join(fixtureRoot, "candidate")
       const retained =
-        donorKind === "cross-device"
-          ? mkdtempSync(join("/dev/shm", "git-super-retained-"))
-          : join(fixtureRoot, "retained")
+        donorKind === "cross-device" ? mkdtempSync(join("/dev/shm", "git-super-retained-")) : retainRoot(fixtureRoot)
       if (donorKind === "cross-device") roots.push(retained)
       const out = outputSink()
       const err = outputSink()
@@ -948,7 +947,7 @@ describe("git super worktree add", () => {
       expect(locked.output).toContain("held by test")
       git(fixture.product, ["worktree", "unlock", worktree])
 
-      for (const unsafe of [join(worktree, "backup"), join(source, "backup")]) {
+      for (const unsafe of [retainRoot(worktree, "backup"), retainRoot(source, "backup")]) {
         const failure = outputSink()
         expect(
           await runCli(
@@ -1049,7 +1048,7 @@ describe("git super worktree add", () => {
     const own = readFileSync(loose(objects))
     expect(own.equals(readFileSync(loose(donorObjects)))).toBe(false)
 
-    const retained = join(fixtureRoot, "retained")
+    const retained = retainRoot(fixtureRoot)
     const out = outputSink()
     expect(
       await runCli(
@@ -1086,7 +1085,7 @@ describe("git super worktree add", () => {
     writeFileSync(blob, "only the donor holds this object\n")
     const id = git(join(lender, "vendor/dep"), ["hash-object", "-w", blob])
     const donorObject = `${id.slice(0, 2)}/${id.slice(2)}`
-    const retained = join(fixtureRoot, "retained")
+    const retained = retainRoot(fixtureRoot)
     const late = join(source, "refs/heads/late-writer")
     let wrote = false
     const store = createLocalGitWorktreeStore({
@@ -1139,16 +1138,7 @@ describe("git super worktree add", () => {
     const out = outputSink()
     expect(
       await runCli(
-        [
-          "--repo",
-          fixture.product,
-          "--json",
-          "worktree",
-          "remove",
-          worktree,
-          "--retain",
-          join(fixtureRoot, "retained"),
-        ],
+        ["--repo", fixture.product, "--json", "worktree", "remove", worktree, "--retain", retainRoot(fixtureRoot)],
         out,
         outputSink(),
       ),
@@ -1191,16 +1181,7 @@ describe("git super worktree add", () => {
     const retry = outputSink()
     expect(
       await runCli(
-        [
-          "--repo",
-          fixture.product,
-          "--json",
-          "worktree",
-          "remove",
-          worktree,
-          "--retain",
-          join(fixtureRoot, "retained"),
-        ],
+        ["--repo", fixture.product, "--json", "worktree", "remove", worktree, "--retain", retainRoot(fixtureRoot)],
         retry,
         outputSink(),
       ),
@@ -1536,7 +1517,7 @@ describe("git super worktree remove routing (24622)", () => {
     roots.push(fixtureRoot)
     const fixture = createSuperproject(fixtureRoot)
     const worktree = join(fixtureRoot, "candidate")
-    const retained = join(fixtureRoot, "retained")
+    const retained = retainRoot(fixtureRoot)
     expect(
       await runCli(["--repo", fixture.product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink()),
     ).toBe(0)

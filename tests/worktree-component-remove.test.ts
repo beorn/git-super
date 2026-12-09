@@ -23,7 +23,14 @@ import { createLocalGitProcess } from "../src/process.ts"
 import { gitLineStream, MAX_LINE_LENGTH, type GitStreamOutcome } from "../src/retention-stream.ts"
 import type { GitRun } from "../src/retention-contents.ts"
 import { superWorktreeRemove } from "../src/worktree-remove.ts"
-import { addNestedAlphaSubmodule, canonicalTmpdir, createProductFixture, createRepository, git } from "./fixture.ts"
+import {
+  addNestedAlphaSubmodule,
+  canonicalTmpdir,
+  createProductFixture,
+  createRepository,
+  git,
+  retainRoot,
+} from "./fixture.ts"
 
 // These fixtures exercise Git custody and cleanup independently of the host's process census.
 vi.mock("removely", async (original) => ({
@@ -160,7 +167,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const result = await superWorktreeRemove({
         repo: fixture.product,
         path: componentWt,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
       })
 
       expect(result.state, result.detail?.message ?? JSON.stringify(result)).toBe("updated")
@@ -184,7 +191,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const result = await superWorktreeRemove({
         repo: fixture.product,
         path: componentWt,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
       })
 
       expect(result.state).toBe("failed")
@@ -209,7 +216,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const result = await superWorktreeRemove({
         repo: fixture.product,
         path: outsider,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
       })
 
       expect(result.state).toBe("failed")
@@ -233,7 +240,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const result = await superWorktreeRemove({
         repo: product,
         path: target,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         componentCustody: { primaryRoot: product, targetBranch: "main" },
       })
 
@@ -283,7 +290,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const result = await superWorktreeRemove({
         repo: product,
         path: target,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         componentCustody: { primaryRoot: product, targetBranch: "main" },
       })
 
@@ -338,7 +345,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const result = await superWorktreeRemove({
         repo: product,
         path: target,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         componentCustody: { primaryRoot: product, targetBranch: "main" },
       })
 
@@ -441,7 +448,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const result = await superWorktreeRemove({
         repo: product,
         path: target,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         componentCustody: { primaryRoot: product, targetBranch: "main" },
       })
       expect(result.state, result.detail?.message ?? JSON.stringify(result)).toBe("updated")
@@ -548,7 +555,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         },
       })
       removal = store.remove(target, {
-        retention: { root: join(root, "retained"), report: () => undefined },
+        retention: { root: retainRoot(root), report: () => undefined },
         componentCustody: { primaryRoot: product, targetBranch: "main" },
       })
       await Promise.race([
@@ -638,7 +645,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         const fixture = createProductFixture(root)
         const product = fixture.product
         const target = join(root, "target")
-        const retainedRoot = join(root, "retained")
+        const retainedRoot = retainRoot(root)
         const concurrentTarget = !componentCustody && mode === "unchanged" ? join(root, "concurrent-target") : undefined
         const donor = mode === "linked-donor" ? join(root, "linked-donor") : undefined
         let donorObjects = ""
@@ -766,7 +773,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         if (concurrentTarget !== undefined) {
           let concurrentReports = 0
           await store.remove(concurrentTarget, {
-            retention: { root: join(root, "concurrent-retained"), report: () => concurrentReports++ },
+            retention: { root: retainRoot(root, "concurrent-retained"), report: () => concurrentReports++ },
           })
           expect(concurrentReports).toBe(1)
           expect(existsSync(concurrentTarget)).toBe(false)
@@ -837,7 +844,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const fixture = createProductFixture(root)
       const product = fixture.product
       const target = join(root, "target")
-      const retainedRoot = join(root, "retained")
+      const retainedRoot = retainRoot(root)
       const published = join(root, "published")
       git(product, "worktree", "add", "--detach", target)
       git(target, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
@@ -938,7 +945,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const result = await superWorktreeRemove({
         repo: product,
         path: target,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         componentCustody: { primaryRoot: product, targetBranch: "main" },
       })
 
@@ -972,7 +979,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         repo: product,
         gitProcess: createLocalGitProcess(),
       }).remove(target, {
-        retention: { root: join(root, "retained"), report: () => undefined },
+        retention: { root: retainRoot(root), report: () => undefined },
         componentCustody: { primaryRoot: primary, targetBranch: "main" },
       })
 
@@ -1034,7 +1041,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       })
 
       const outcome = await store.remove(target, {
-        retention: { root: join(root, "retained"), report: () => undefined },
+        retention: { root: retainRoot(root), report: () => undefined },
         componentCustody: { primaryRoot: product, targetBranch: "main" },
       })
 
@@ -1076,7 +1083,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         repo: fixture.product,
         gitProcess: createLocalGitProcess(),
       }).remove(target, {
-        retention: { root: join(root, "retained"), report: () => undefined },
+        retention: { root: retainRoot(root), report: () => undefined },
         componentCustody: { primaryRoot: fixture.product, targetBranch: "main" },
       })
 
@@ -1155,7 +1162,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       })
 
       const outcome = await store.remove(target, {
-        retention: { root: join(root, "retained"), report: () => undefined },
+        retention: { root: retainRoot(root), report: () => undefined },
         componentCustody: { primaryRoot: fixture.product, targetBranch: "main" },
       })
 
@@ -1210,7 +1217,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         repo: fixture.product,
         gitProcess: createLocalGitProcess(),
       }).remove(target, {
-        retention: { root: join(root, "retained"), report: () => undefined },
+        retention: { root: retainRoot(root), report: () => undefined },
         componentCustody: { primaryRoot: fixture.product, targetBranch: "main" },
       })
 
@@ -1249,7 +1256,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
           repo: fixture.product,
           gitProcess: createLocalGitProcess(),
         }).remove(target, {
-          retention: { root: join(root, "retained"), report: () => undefined },
+          retention: { root: retainRoot(root), report: () => undefined },
           componentCustody: { primaryRoot: fixture.product, targetBranch: "main" },
         })
 
@@ -1281,7 +1288,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const result = await superWorktreeRemove({
         repo: product,
         path: target,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         componentCustody: { primaryRoot: product, targetBranch: "release" },
       })
 
@@ -1306,7 +1313,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const store = createGitWorktreeStore({ repo: product, gitProcess: { run: local.run } })
 
       const outcome = await store.remove(target, {
-        retention: { root: join(root, "retained"), report: () => undefined },
+        retention: { root: retainRoot(root), report: () => undefined },
         componentCustody: { primaryRoot: product, targetBranch: "main" },
       })
 
@@ -1375,7 +1382,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       })
 
       const outcome = await store.remove(target, {
-        retention: { root: join(root, "retained"), report: () => undefined },
+        retention: { root: retainRoot(root), report: () => undefined },
         componentCustody: { primaryRoot: fixture.product, targetBranch: "main" },
       })
 
@@ -1431,7 +1438,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const result = await superWorktreeRemove({
         repo: fixture.product,
         path: lender,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         noRehome: true,
       })
 
@@ -1633,7 +1640,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const result = await superWorktreeRemove({
         repo: product,
         path: target,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         componentCustody: { primaryRoot: product, targetBranch: "main" },
       })
 
@@ -1697,7 +1704,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       const result = await superWorktreeRemove({
         repo: product,
         path: target,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         componentCustody: policy,
       })
 
@@ -1793,7 +1800,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         repo: product,
         gitProcess: createLocalGitProcess(),
       }).remove(target, {
-        retention: { root: join(root, "retained"), report: () => undefined },
+        retention: { root: retainRoot(root), report: () => undefined },
         componentCustody: { primaryRoot: product, targetBranch: "release" },
       })
       expect(baselineOutcome).toMatchObject({
@@ -1828,7 +1835,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       })
 
       const outcome = await store.remove(target, {
-        retention: { root: join(root, "retained"), report: () => undefined },
+        retention: { root: retainRoot(root), report: () => undefined },
         componentCustody: { primaryRoot: product, targetBranch: "release" },
       })
 

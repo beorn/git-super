@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { expect } from "vitest"
 import { spawnSync } from "node:child_process"
@@ -13,6 +13,18 @@ export { canonicalTmpdir, createOwnedTmpRoot, ownedRootsInProcess, releaseOwnedT
  * Passed as `-c`, it reaches every child the command starts, so a clone or fetch inside a submodule update is covered.
  */
 export const NO_BACKGROUND_MAINTENANCE = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"] as const
+
+/** #42853: git-super refuses a retain root that does not exist, so a fixture creates the root it names. */
+export function retainRoot(parent: string, name = "retained"): string {
+  const root = join(parent, name)
+  mkdirSync(root, { recursive: true })
+  return root
+}
+
+/** What a removal retained into a root: its entries, or none when the root is absent. */
+export function retainedEntries(root: string): string[] {
+  return existsSync(root) ? readdirSync(root) : []
+}
 
 export function git(cwd: string, ...args: string[]): string {
   const result = spawnSync("git", [...NO_BACKGROUND_MAINTENANCE, "-C", cwd, ...args], {

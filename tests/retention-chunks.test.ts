@@ -30,6 +30,7 @@ import { runCli } from "../src/cli.ts"
 import { retireRetainedBatchInChunks, type RetentionChunkOptions } from "../src/retention-chunks.ts"
 import { retireRetainedBatch } from "../src/retention-batch.ts"
 import { scanEstate } from "../src/retention-estate.ts"
+import { retainRoot } from "./fixture.ts"
 
 vi.mock("../src/retention-batch.ts", async (importOriginal) => {
   const batch = await importOriginal<typeof import("../src/retention-batch.ts")>()
@@ -76,7 +77,7 @@ beforeAll(async () => {
   git(product, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", dependency, "vendor/dep"])
   git(product, ["commit", "-q", "-m", "add vendor/dep"])
   common = join(product, ".git")
-  root = join(fixtureRoot, "retained")
+  root = retainRoot(fixtureRoot)
   for (const name of ["one", "two", "three"]) {
     const worktree = join(fixtureRoot, name)
     expect(await runCli(["--repo", product, "worktree", "add", worktree, "HEAD"], sink(), sink())).toBe(0)

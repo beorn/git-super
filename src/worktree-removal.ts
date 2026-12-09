@@ -1538,6 +1538,21 @@ function present(path: string): boolean {
   }
 }
 
+/**
+ * #42853: a retain root is named, never invented. A path that still holds an unexpanded glob character, or that does
+ * not exist, is refused before anything is read or written: creating it silently made a second, unswept store
+ * (`hh-dev*main/retained-modules`, 6.5 GB). The store's owner creates it; yrd reports its own.
+ */
+export function assertRetainRoot(root: string): void {
+  const remedy = "pass the store yrd reports (yrd env retained --json)"
+  if (/[*?[]/u.test(root)) {
+    throw new Error(
+      `retain root ${root} holds an unexpanded glob character (* ? [): name the store exactly, or ${remedy}`,
+    )
+  }
+  if (!existsSync(root)) throw new Error(`retain root ${root} does not exist: create it, or ${remedy}`)
+}
+
 /** Resolve the existing ancestor before a prospective directory creates any bytes. */
 export function canonicalProspectivePath(path: string): string {
   const requested = resolve(path)
@@ -2255,6 +2270,7 @@ async function prepareResolvedWorktreeModules(context: {
   // Check metadata locks before copying. The modules subtree includes every store,
   // even one left by an earlier gitlink that the current tree no longer records.
   const metadata = await manifest(gitDir, custody, true, false, execution)
+  assertRetainRoot(retention.root)
   const requestedRoot = resolve(retention.root)
   // Resolve existing ancestors before creating anything, so a symlink cannot put
   // the only retained copy back inside either native deletion path.
@@ -2287,7 +2303,6 @@ async function prepareResolvedWorktreeModules(context: {
         )
       : false
   if (typeof linkedDependency === "string") throw new Error(linkedDependency)
-  mkdirSync(canonical, { recursive: true })
   onRetainedPath?.(canonical)
   const retainedRoot = mkdtempSync(join(canonical, `${basename(gitDir)}-`))
   const preparationPath = join(retainedRoot, "preparation.json")

@@ -42,6 +42,8 @@ import {
   createRepository,
   NO_BACKGROUND_MAINTENANCE,
   releaseOwnedTmpRoot,
+  retainRoot,
+  retainedEntries,
 } from "./fixture.ts"
 import { runCli } from "../src/cli.ts"
 import { discoverRepository } from "../src/push.ts"
@@ -174,9 +176,9 @@ describe("createGitWorktreeStore", () => {
         signal: controller.signal,
         remainingMs: () => (controller.signal.aborted ? 0 : 30_000),
       })
-      await expect(
-        bounded.remove(target, { retention: { root: join(root, "retained"), report: () => {} } }),
-      ).rejects.toThrow("metadata work cutoff")
+      await expect(bounded.remove(target, { retention: { root: retainRoot(root), report: () => {} } })).rejects.toThrow(
+        "metadata work cutoff",
+      )
       expect(interrupted).toBe(true)
       expect(afterCutoff).toEqual([])
       expect(readFileSync(join(target, "tracked.txt"), "utf8")).toBe("keep target\n")
@@ -743,7 +745,7 @@ describe("createGitWorktreeStore", () => {
       createRepository(repo, "root.txt", "root\n")
       const store = createLocalGitWorktreeStore({ repo })
       const checkout = join(root, "checkout")
-      const retained = join(root, "retained")
+      const retained = retainRoot(root)
       const taskRef = "refs/heads/task/retained-checkout"
       const head = git(repo, ["rev-parse", "HEAD"]).trim()
       git(repo, ["update-ref", taskRef, head])
@@ -754,7 +756,7 @@ describe("createGitWorktreeStore", () => {
       const common = git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim()
       const pointer = await readFile(join(checkout, ".git"), "utf8")
       const index = await readFile(join(admin, "index"))
-      await mkdir(retained)
+      await mkdir(retained, { recursive: true })
       await writeFile(join(retained, "manifest.json"), JSON.stringify({ path: checkout, head }))
       await rm(headFile)
       await rm(commonFile)
@@ -864,7 +866,7 @@ describe("createGitWorktreeStore", () => {
       await rename(linked, `${linked}-moved`)
       let retainedChild: string | undefined
       await store.recoverDestroyed(linked, "recover destroyed checkout with a removable donor", {
-        root: join(root, "retained"),
+        root: retainRoot(root),
         report(proof: WorktreeRemovalProof) {
           retainedChild = join(proof.retained!, relative(join(admin, "modules"), moduleDir))
         },
@@ -954,7 +956,7 @@ describe("createGitWorktreeStore", () => {
       await rename(linked, `${linked}-moved`)
       const proofs: WorktreeRemovalProof[] = []
       const retention = {
-        root: join(root, "retained"),
+        root: retainRoot(root),
         report(proof: WorktreeRemovalProof) {
           expect(existsSync(admin)).toBe(true)
           expect(
@@ -1542,7 +1544,7 @@ describe("createGitWorktreeStore", () => {
           "remove",
           linked,
           "--retain",
-          join(root, "retained"),
+          retainRoot(root),
           "--exclude-submodule",
           excluded,
           "--exclude-submodule",
@@ -1626,7 +1628,7 @@ describe("createGitWorktreeStore", () => {
       const options = {
         excludedSubmodules: [excluded],
         retention: {
-          root: join(root, "retained"),
+          root: retainRoot(root),
           report: (proof: WorktreeRemovalProof) => {
             proofs.push(proof)
           },
@@ -1716,7 +1718,7 @@ describe("createGitWorktreeStore", () => {
         expect(readdirSync(privateCheckout)).toEqual([])
         const lease = join(privateStore, "yrd-worktree-mutations", "writer.lock")
         expect(existsSync(lease)).toBe(false)
-        const retained = join(root, "retained")
+        const retained = retainRoot(root)
         const options = {
           excludedSubmodules: [excluded],
           ...(retain ? { retention: { root: retained, report: () => {} } } : {}),
@@ -1734,7 +1736,7 @@ describe("createGitWorktreeStore", () => {
         expect(readdirSync(privateCheckout)).toEqual([])
         expect(existsSync(privateStore)).toBe(true)
         expect(existsSync(lease)).toBe(false)
-        expect(existsSync(retained)).toBe(false)
+        expect(retainedEntries(retained)).toEqual([])
         expect(git(fixture.product, ["worktree", "list", "--porcelain"])).toContain(linked)
       } finally {
         await rm(root, { recursive: true, force: true })
@@ -1765,7 +1767,7 @@ describe("createGitWorktreeStore", () => {
         const indexBefore = await readFile(join(borrower.moduleDir, "index"))
         const proofs: WorktreeRemovalProof[] = []
         await store.remove(borrower.linked, {
-          retention: { root: join(root, "retained"), report: (proof) => proofs.push(proof) },
+          retention: { root: retainRoot(root), report: (proof) => proofs.push(proof) },
         })
         expect(existsSync(borrower.linked)).toBe(false)
         expect(git(fixture.product, ["worktree", "list", "--porcelain"])).not.toContain(borrower.linked)
@@ -1814,7 +1816,7 @@ describe("createGitWorktreeStore", () => {
       const targetBefore = objectStoreSnapshot(owner.objects)
       await writeFile(join(borrower.linked, "packages/alpha/keep.txt"), "keep this change\n")
       await expect(
-        store.remove(borrower.linked, { retention: { root: join(root, "retained"), report: () => {} } }),
+        store.remove(borrower.linked, { retention: { root: retainRoot(root), report: () => {} } }),
       ).rejects.toThrow("packages/alpha/keep.txt")
       expect(await readFile(join(borrower.linked, "packages/alpha/keep.txt"), "utf8")).toBe("keep this change\n")
       expect(git(fixture.product, ["worktree", "list", "--porcelain"])).toContain(borrower.linked)
@@ -1861,7 +1863,7 @@ describe("createGitWorktreeStore", () => {
         const proofs: WorktreeRemovalProof[] = []
         const failure = await store
           .remove(borrower.linked, {
-            retention: { root: join(root, "retained"), report: (proof) => proofs.push(proof) },
+            retention: { root: retainRoot(root), report: (proof) => proofs.push(proof) },
           })
           .then(
             () => undefined,
@@ -1979,7 +1981,7 @@ describe("createGitWorktreeStore", () => {
         const nativePositive = shape === "enclosing-primary" || shape === "deleted-owner"
         if (nativePositive) await writeFile(join(borrower.objects, "info/alternates"), target + "\n")
         const retention = {
-          root: join(root, "retained"),
+          root: retainRoot(root),
           report: async (proof: WorktreeRemovalProof) => {
             if (nativePositive && proof.path === borrower.linked) {
               // Do not replace native normalized alternates with source bytes.
@@ -2055,7 +2057,7 @@ describe("createGitWorktreeStore", () => {
       else await writeFile(join(borrower.objects, "info/alternates"), (intermediate?.objects ?? owner.objects) + "\n")
       const proofs: WorktreeRemovalProof[] = []
       const retention = {
-        root: join(root, "retained"),
+        root: retainRoot(root),
         report: async (proof: WorktreeRemovalProof) => {
           await historicalRetainedBorrower(proof, fixture.product)
           proofs.push(proof)
@@ -2108,7 +2110,7 @@ describe("createGitWorktreeStore", () => {
       await linkObjects(borrower.moduleDir, owner.objects)
       const proofs: WorktreeRemovalProof[] = []
       const retention = {
-        root: join(root, "retained"),
+        root: retainRoot(root),
         report: async (proof: WorktreeRemovalProof) => {
           await historicalRetainedBorrower(proof, fixture.product)
           proofs.push(proof)
@@ -2189,7 +2191,7 @@ describe("createGitWorktreeStore", () => {
       const alternate = join(owner.objects, "info/alternates")
       await writeFile(alternate, "")
       await linkObjects(borrower.moduleDir, owner.objects)
-      const retainedRoot = join(root, "retained")
+      const retainedRoot = retainRoot(root)
       await store.remove(borrower.linked, {
         retention: {
           root: retainedRoot,
@@ -2256,8 +2258,8 @@ describe("createGitWorktreeStore", () => {
     const root = await mkdtemp(join(canonicalTmpdir(), "git-super-enroll-manifest-io-"))
     try {
       const fixture = createProductFixture(root)
-      const retainedRoot = join(root, "retained")
-      await mkdir(retainedRoot)
+      const retainedRoot = retainRoot(root)
+      await mkdir(retainedRoot, { recursive: true })
       const store = createLocalGitWorktreeStore({ repo: fixture.product })
       const owner = await addAlphaWorktree(store, root, "owner")
       const borrower = await addAlphaWorktree(store, root, "borrower")
@@ -2360,7 +2362,7 @@ describe("createGitWorktreeStore", () => {
         }
         const proofs: WorktreeRemovalProof[] = []
         const retention = {
-          root: join(root, "retained"),
+          root: retainRoot(root),
           report: async (proof: WorktreeRemovalProof) => {
             await historicalRetainedBorrower(proof, fixture.product)
             proofs.push(proof)
@@ -2435,7 +2437,7 @@ describe("createGitWorktreeStore", () => {
       await writeFile(join(borrower.objects, "info/alternates"), owner.objects + "\n")
       const proofs: WorktreeRemovalProof[] = []
       const retention = {
-        root: join(root, "retained"),
+        root: retainRoot(root),
         report: async (proof: WorktreeRemovalProof) => {
           await historicalRetainedBorrower(proof, fixture.product)
           proofs.push(proof)
@@ -2557,7 +2559,7 @@ describe("createGitWorktreeStore", () => {
       await writeFile(join(source.objects, "info/alternates"), declaration)
       const proofs: WorktreeRemovalProof[] = []
       await store.remove(source.linked, {
-        retention: { root: join(root, "retained"), report: (proof) => proofs.push(proof) },
+        retention: { root: retainRoot(root), report: (proof) => proofs.push(proof) },
       })
       expect(existsSync(source.linked)).toBe(false)
       expect(proofs).toHaveLength(1)
@@ -2583,7 +2585,7 @@ describe("createGitWorktreeStore", () => {
         const store = createLocalGitWorktreeStore({ repo: fixture.product })
         const source = await addAlphaWorktree(store, root, "source")
         const liveBorrower = await addAlphaWorktree(store, root, "live-borrower")
-        const retainedRoot = join(root, "retained")
+        const retainedRoot = retainRoot(root)
         let declared = source.objects
         if (shape === "volatile-alias") {
           const commonPath = git(fixture.product, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim()
@@ -2652,7 +2654,7 @@ describe("createGitWorktreeStore", () => {
       await expect(
         store.remove(borrower.linked, {
           retention: {
-            root: join(root, "retained"),
+            root: retainRoot(root),
             report: (proof) => {
               retained = proof.retained
               throw new Error("fixture report crash")
@@ -2662,7 +2664,7 @@ describe("createGitWorktreeStore", () => {
       ).rejects.toThrow("fixture report crash")
       expect(existsSync(borrower.linked)).toBe(true)
       expect(retained).not.toBeNull()
-      await store.remove(owner.linked, { retention: { root: join(root, "retained"), report: () => {} } })
+      await store.remove(owner.linked, { retention: { root: retainRoot(root), report: () => {} } })
       expect(existsSync(owner.objects)).toBe(false)
       const copied = join(retained!, "packages/alpha")
       expect(git(root, ["--git-dir", copied, "--work-tree", root, "fsck", "--full"])).not.toContain("missing")
@@ -2692,7 +2694,7 @@ describe("createGitWorktreeStore", () => {
         const targetBefore = objectStoreSnapshot(owner.objects)
         const proofs: WorktreeRemovalProof[] = []
         const retention = {
-          root: join(root, "retained"),
+          root: retainRoot(root),
           report: async (proof: WorktreeRemovalProof) => {
             await historicalRetainedBorrower(proof, fixture.product)
             proofs.push(proof)
@@ -2769,7 +2771,7 @@ describe("createGitWorktreeStore", () => {
       await linkObjects(borrower.moduleDir, owner.objects)
       const proofs: WorktreeRemovalProof[] = []
       const retention = {
-        root: join(root, "retained"),
+        root: retainRoot(root),
         report: async (proof: WorktreeRemovalProof) => {
           await historicalRetainedBorrower(proof, fixture.product)
           proofs.push(proof)
@@ -2816,7 +2818,7 @@ describe("createGitWorktreeStore", () => {
       const nextTargetBefore = objectStoreSnapshot(nextOwner.objects)
       const proofs: WorktreeRemovalProof[] = []
       const retention = {
-        root: join(root, "retained"),
+        root: retainRoot(root),
         report: async (proof: WorktreeRemovalProof) => {
           await historicalRetainedBorrower(proof, fixture.product)
           proofs.push(proof)
@@ -2873,7 +2875,7 @@ describe("createGitWorktreeStore", () => {
       for (const borrower of borrowers) await linkObjects(borrower.moduleDir, owner.objects)
       const proofs: WorktreeRemovalProof[] = []
       const retention = {
-        root: join(root, "retained"),
+        root: retainRoot(root),
         report: async (proof: WorktreeRemovalProof) => {
           await historicalRetainedBorrower(proof, fixture.product)
           proofs.push(proof)
@@ -2942,7 +2944,7 @@ describe("createGitWorktreeStore", () => {
         } else {
           await writeFile(join(child, ".git"), `gitdir: ${join(root, "missing-alpha-gitdir")}\n`)
         }
-        const retention = { root: join(root, "retained"), report: () => {} }
+        const retention = { root: retainRoot(root), report: () => {} }
         // Clean-root refusal prevents root dirt from masking a missing uncertainty guard.
         await expect(store.remove(linked.linked, { retention })).rejects.toThrow(child)
         expect(existsSync(linked.linked)).toBe(true)
@@ -3009,7 +3011,7 @@ describe("createGitWorktreeStore", () => {
       expect(out.output).toBe("")
       expect(err.output).toContain("packages/alpha: not checked out")
       expect(err.output).toContain("vendor/beta: not checked out")
-      await store.remove(linked, { retention: { root: join(root, "retained"), report: () => {} } })
+      await store.remove(linked, { retention: { root: retainRoot(root), report: () => {} } })
       expect(existsSync(linked)).toBe(false)
       expect(git(fixture.product, ["worktree", "list", "--porcelain"])).not.toContain(linked)
 
@@ -3033,7 +3035,7 @@ describe("createGitWorktreeStore", () => {
         }
         await expect(
           store.remove(dirty, {
-            retention: { root: join(root, "retained"), report: () => {} },
+            retention: { root: retainRoot(root), report: () => {} },
           }),
           dirt,
         ).rejects.toThrow(/dirty|not empty/u)
@@ -3288,7 +3290,7 @@ describe("createGitWorktreeStore", () => {
       const repo = join(root, "owner")
       const lender = join(root, "lender")
       const borrower = join(root, "borrower")
-      const retainedDir = join(root, "retained")
+      const retainedDir = retainRoot(root)
 
       git(root, ["init", "-q", "--bare", "-b", "main", subRemote])
       const subWork = join(root, "sub-work")
@@ -3350,7 +3352,7 @@ describe("createGitWorktreeStore", () => {
           expect(result).toMatchObject({ state: "unchanged", reason: "borrowed", borrowers: [borrower] })
           expect(existsSync(lender)).toBe(true)
           expect(await readFile(altFile, "utf8")).toBe(loan)
-          expect(existsSync(retainedDir)).toBe(false)
+          expect(retainedEntries(retainedDir)).toEqual([])
           return
         }
 
@@ -3381,7 +3383,7 @@ describe("createGitWorktreeStore", () => {
     const repo = join(root, "owner")
     const lender = join(root, "lender")
     const borrower = join(root, "borrower")
-    const retainedDir = join(root, "retained")
+    const retainedDir = retainRoot(root)
 
     git(root, ["init", "-q", "--bare", "-b", "main", subRemote])
     const subWork = join(root, "sub-work")
@@ -3598,14 +3600,12 @@ describe("createGitWorktreeStore", () => {
       const stale = new Date(Date.now() - 90 * 60_000)
       await utimes(barrier, stale, stale)
 
-      const refusal = await store
-        .remove(linked, { retention: { root: join(root, "retained"), report: () => {} } })
-        .then(
-          () => {
-            throw new Error("removal accepted a stale lock barrier")
-          },
-          (error: unknown) => (error instanceof Error ? error.message : String(error)),
-        )
+      const refusal = await store.remove(linked, { retention: { root: retainRoot(root), report: () => {} } }).then(
+        () => {
+          throw new Error("removal accepted a stale lock barrier")
+        },
+        (error: unknown) => (error instanceof Error ? error.message : String(error)),
+      )
       expect(refusal).toContain(barrier)
       expect(refusal).toContain("resolve its holder")
       expect(refusal).toMatch(/age 1h3\dm \(mtime /)

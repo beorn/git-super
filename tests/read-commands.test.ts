@@ -44,6 +44,7 @@ import {
   createRepository,
   createProductFixture,
   git,
+  retainRoot,
 } from "./fixture.ts"
 
 const roots: string[] = []
@@ -72,7 +73,7 @@ async function retainedCliFixture(): Promise<{
   roots.push(scratch)
   const fixture = createProductFixture(scratch)
   const checkout = join(scratch, "checkout")
-  const root = join(scratch, "retained")
+  const root = retainRoot(scratch)
   const stderr = outputSink()
   expect(
     await runCli(["--repo", fixture.product, "worktree", "add", checkout, "HEAD"], outputSink(), stderr),
