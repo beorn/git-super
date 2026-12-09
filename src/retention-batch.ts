@@ -102,6 +102,14 @@ export type RetentionBatchOptions = Readonly<{
   /** Test seam: runs between the scan and the first lease window, as a writer with no lease would. */
   afterScan?: () => void
   /**
+   * Test seam (#42533, @cto 95111154): more paths in an entry's census, as a scanned alternate or custody witness would
+   * add them. A sealed copy cannot be made to borrow from an outside owner, so a case that needs an entry tied to an
+   * owner that then vanishes names the tie here. Absent, the census is the scan's and the proof's alone.
+   */
+  censusExtra?: (entry: string) => readonly string[]
+  /** Test seam (#42533): runs each time the window backs off from a held owner writer lease, before it sleeps. */
+  onLeaseWait?: () => void
+  /**
    * 37792 (@cto 2026-11-22 9f716dad): the two readers a measurement harness wraps - the same hooks a custody scan
    * takes - so an owned harness can record each child's argv, start, result and duration without a production flag.
    * Absent, the batch uses the shipped readers exactly as before.
@@ -1336,6 +1344,10 @@ export async function retireRetainedBatch(
     })
   }
   let next = 0
+  const census = (entry: string, proof: RetentionVerifyResult, lenders: ReadonlyMap<string, readonly string[]>) => [
+    ...connectedOwnerPaths(entry, passScan, lenders, proof),
+    ...(options.censusExtra?.(entry) ?? []),
+  ]
   if (candidates.length > 0) {
     const missingLeases = new Set(leaseMissing)
     const leasedOwners = liveOwners.filter((owner) => !missingLeases.has(owner))
@@ -1411,7 +1423,7 @@ export async function retireRetainedBatch(
       const skipped = candidates.filter((entry) => {
         const proof = preliminary.get(entry)
         if (kept.has(entry) || proof === undefined) return false
-        return [...connectedOwnerPaths(entry, passScan, lendersByBorrower, proof)].some((tied) => within(owner, tied))
+        return census(entry, proof, lendersByBorrower).some((tied) => within(owner, tied))
       })
       const reason = `skipped: outside owner ${owner} vanished during the run (${path}); this entry's census ties it to that owner, so it is kept for a fresh scan`
       for (const entry of skipped) kept.set(entry, reason)
@@ -1457,6 +1469,7 @@ export async function retireRetainedBatch(
             )
           }
           waits += 1
+          options.onLeaseWait?.()
           commonLease?.release()
           commonLease = null
           await sleep(delay)
@@ -1517,7 +1530,7 @@ export async function retireRetainedBatch(
           const pre = preliminary.get(entry) as RetentionVerifyResult
           // The shared census keeps classifications. Only the current entry keeps a digest and absence proof.
           const entryColdProofs = new Map<string, ColdOwnerProof>()
-          for (const owner of connectedOwnerPaths(entry, passScan, lendersByBorrower, pre)) {
+          for (const owner of census(entry, pre, lendersByBorrower)) {
             const source = coldOwnerSource(owner, root, common)
             if (
               source === undefined ||

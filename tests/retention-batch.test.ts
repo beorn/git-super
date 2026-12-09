@@ -1753,8 +1753,13 @@ describe("retention retirement batch (#33010)", async () => {
     const lock = join(common, "modules", "vendor", "dep", "yrd-worktree-mutations", "writer.lock")
     using held = tryAcquireFlock(lock, { create: false })
     expect(held?.held).toBe(true)
-    const applied = await retireRetainedBatch(options({ apply: true, leaseWaitMs: 600 }))
+    // The batch says it is waiting when the wait starts (b89907b); without a sink that line reached console.warn.
+    const lines: string[] = []
+    const applied = await retireRetainedBatch(
+      options({ apply: true, leaseWaitMs: 600, report: (line) => lines.push(String(line)) }),
+    )
     expect(applied.stopped).toContain(`writer lease ${lock} is held`)
+    expect(lines.filter((line) => line.includes(`owner writer lease ${lock} is held; waiting`))).toHaveLength(1)
     expect(applied.rows.every((row) => row.outcome === "kept")).toBe(true)
     expect(readdirSync(root)).toHaveLength(3)
   })
@@ -1763,7 +1768,10 @@ describe("retention retirement batch (#33010)", async () => {
    * removal does: the Git directory goes, then the lease frees. Without `lend` the owner is a stand-alone repository.
    * With it, the owner is a live product worktree's module (as /hh/dev/.git/worktrees/41773/modules/ag was), and one
    * more entry is sealed by the real retention writer from a worktree whose module borrows from it. */
-  async function vanishingOwnerRun(lend = false): Promise<{
+  async function vanishingOwnerRun(
+    lend = false,
+    tie?: (owner: string) => (entry: string) => readonly string[],
+  ): Promise<{
     applied: Awaited<ReturnType<typeof retireRetainedBatch>>
     owner: string
     lines: string[]
@@ -1786,7 +1794,10 @@ describe("retention retirement batch (#33010)", async () => {
       writeFileSync(join(module, "objects", "info", "alternates"), `${join(owner, "objects")}\n`, { flag: "a" })
       let errors = ""
       const stderr = { write: (value: string) => void (errors += value) } as unknown as Parameters<typeof runCli>[2]
-      expect(await runCli(["--repo", product, "worktree", "remove", lending, "--retain", root], sink(), stderr), errors).toBe(0)
+      expect(
+        await runCli(["--repo", product, "worktree", "remove", lending, "--retain", root], sink(), stderr),
+        errors,
+      ).toBe(0)
       borrower = join(root, readdirSync(root).find((name) => !before.has(name)) as string)
       const manifest = JSON.parse(readFileSync(join(borrower, "manifest.json"), "utf8")) as { retainUntil: string }
       clock = new Date(Date.parse(manifest.retainUntil) + 1000)
@@ -1798,18 +1809,29 @@ describe("retention retirement batch (#33010)", async () => {
     const removeOwner = (): void => {
       for (const path of gone) rmSync(path, { recursive: true, force: true })
     }
-    const timer = setTimeout(() => {
+    // The queue removes the worktree while it holds that lease: the owner goes, then the lease frees, at the moment the
+    // window is waiting on it. A timer cannot place that moment; under load the scan alone outran 300 ms, the owner was
+    // gone before the window, and the run took the before-the-window path instead.
+    let waited = false
+    const onLeaseWait = (): void => {
+      if (waited) return
+      waited = true
       removeOwner()
       held?.release()
-    }, 300)
+    }
     const lines: string[] = []
     try {
       const applied = await retireRetainedBatch(
-        options({ apply: true, clock, report: (line) => lines.push(String(line)) }),
+        options({
+          apply: true,
+          clock,
+          report: (line) => lines.push(String(line)),
+          onLeaseWait,
+          ...(tie === undefined ? {} : { censusExtra: tie(owner) }),
+        }),
       )
       return { applied, owner, lines, ...(borrower === undefined ? {} : { borrower }) }
     } finally {
-      clearTimeout(timer)
       held?.release()
       removeOwner()
     }
@@ -1842,6 +1864,31 @@ describe("retention retirement batch (#33010)", async () => {
     expect(readdirSync(root)).toHaveLength(0)
     expect(applied.windows[0]?.vanishedMidRun).toEqual([{ owner, path: owner, entries: [] }])
     expect(lines.some((line) => line.includes(`outside owner ${owner} vanished during the run`))).toBe(true)
+  })
+
+  // @cto 95111154: the other half of the rule. An entry whose census DOES tie it to the vanished owner is kept, named
+  // with the reason, and only it: the rest still retire.
+  it("an entry whose census ties it to an owner that vanishes mid-run is kept with the reason, and the rest retire", async () => {
+    const tied = join(root, (readdirSync(root).sort() as [string])[0])
+    const { applied, owner, lines } = await vanishingOwnerRun(
+      false,
+      (vanishing) => (entry) => (entry === tied ? [join(vanishing, "objects")] : []),
+    )
+    expect(applied.stopped, JSON.stringify(applied.rows)).toBeUndefined()
+    const row = applied.rows.find((candidate) => candidate.entry === tied)
+    expect(row?.outcome, JSON.stringify(applied.rows)).toBe("kept")
+    expect(row?.reason).toBe(
+      `skipped: outside owner ${owner} vanished during the run (${owner}); this entry's census ties it to that owner, so it is kept for a fresh scan`,
+    )
+    expect(applied.rows.filter((candidate) => candidate.entry !== tied).map((candidate) => candidate.outcome)).toEqual([
+      "retired",
+      "retired",
+    ])
+    expect(readdirSync(root).map((name) => join(root, name))).toEqual([tied])
+    expect(applied.windows[0]?.vanishedMidRun).toEqual([{ owner, path: owner, entries: [tied] }])
+    expect(
+      lines.some((line) => line.includes(`vanished during the run (${owner}); kept 1 entry tied to it: ${tied}`)),
+    ).toBe(true)
   })
 
   // The control the deletion above must not lose: a live owner with no lease that BORROWS FROM a candidate keeps it,

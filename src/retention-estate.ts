@@ -12,6 +12,7 @@
  * lender fact, and it must not end the inventory for every other entry. Exclusion is per line: the same file's
  * resolvable lines still count. Any other unreadable or non-directory target still ends the pass as `unknown`.
  */
+import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
 import {
@@ -22,7 +23,7 @@ import {
   stat as statAsync,
 } from "node:fs/promises"
 import { cpus } from "node:os"
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { alternateEntries } from "./alternates.ts"
 
 export interface EstateScanBounds {
@@ -36,6 +37,8 @@ export interface EstateScanBounds {
    * walk the scan used before #34270 — the node set is identical either way.
    */
   readonly workers?: number
+  /** Test seam: the fd binary the walk lists directories with (#42533); production runs `fd` from PATH. */
+  readonly fd?: string
 }
 
 export const DEFAULT_ESTATE_BOUNDS: EstateScanBounds = { maxAlternatesFiles: 60_000, scanMs: 180_000 }
@@ -452,123 +455,130 @@ export async function scanEstate(
     }
   }
 
-  // The walk is I/O bound and the estate is millions of directories (#34270: a 240 s capped one-thread walk still had
-  // 1,286 directories left, and the completed scan records 10,409,624 of them under `/hh` + `/home/hh` at ~10.4 k
-  // readdir/s, so the serial floor alone is many minutes before a single alternates file opens).
-  // A bounded pool visits the SAME nodes: same roots, same push rule, same store/registry handling, same `unknown`
-  // policy, same record — only the overlap changes. Every collected set is sorted below, so the bytes this produces do
-  // not depend on scheduling.
-  // Ordinary directories have one lexical parent. Only explicitly queued roots can overlap another walk.
+  // The walk lists directories through fd (#42533, @cto eaf8f3cd). On hab1 a JS readdir pool took 457-874 s over 17.8M
+  // directories; fd lists the same tree about 7x faster per directory. fd REPLACES that pool, it does not sit beside it.
+  // It returns only the entries the walk acts on, every `objects` entry and every borrower registry, and each is handled
+  // as the pool handled it. The walk applies no depth bound and prunes nothing but those two names. It includes hidden
+  // entries and ignores every ignore file. It never follows a symlinked directory, and it crosses mount points.
+  // `--prune` stops fd at a match, so an `objects` directory that is not a store is listed again from inside, as the
+  // pool descended into it. Every collected set is sorted below, so the bytes this produces do not depend on scheduling.
   const queuedRoots = new Set(roots)
-  const pending: string[] = [...queuedRoots]
-  let inFlight = 0
+  const workers = Math.max(1, bounds.workers ?? Math.min(16, Math.max(2, cpus().length)))
+  const listedEntries = new Set<string>()
   let walkFailure: EstateScan | undefined
+  const exceeded = (): EstateScan =>
+    unknown(`estate declaration scan exceeded ${bounds.scanMs} ms after ${alternatesFiles} alternates file(s)`)
 
-  const visit = async (current: string): Promise<void> => {
-    let entries
-    try {
-      entries = await readdir(current, { withFileTypes: true })
-    } catch (error) {
-      // A recorded walk tolerates a vanished child. It lends nothing at that path and the held delta checks known
-      // stores and discovers new ones within its bounded search (#33010).
-      if (record !== undefined && !queuedRoots.has(current)) {
-        const code = (error as NodeJS.ErrnoException).code
-        let vanished = code === "ENOENT"
-        if (code === "ENOTDIR" && !removalRoots.some((root) => within(root, current) || within(current, root))) {
-          // A queued scratch directory can become a regular file. Confirm the leaf without following links.
-          try {
-            vanished = (await lstatAsync(current)).isFile()
-          } catch (replacementError) {
-            walkFailure ??= unknown(
-              `cannot confirm replacement for ${current} after ENOTDIR: ${replacementError instanceof Error ? replacementError.message : String(replacementError)}`,
-            )
-            return
-          }
-        }
-        if (vanished) {
-          vanishedDuringWalk += 1
-          return
-        }
-      }
-      walkFailure ??= unknown(`cannot read ${current}: ${error instanceof Error ? error.message : String(error)}`)
-      return
-    }
-    for (const entry of entries) {
-      const path = join(current, entry.name)
-      if (entry.isSymbolicLink()) {
-        if (entry.name !== "objects") {
-          if (entry.isDirectory() && !queuedRoots.has(path)) pending.push(path)
-          continue
-        }
-        let target: string
+  // One fd error is one directory the walk could not read. A recorded walk tolerates a vanished child: it lends nothing
+  // at that path, and the held delta checks known stores and discovers new ones within its bounded search (#33010).
+  const placeError = async (failure: EstateWalkError): Promise<void> => {
+    if (record !== undefined && !queuedRoots.has(failure.path)) {
+      let vanished = failure.errno === ENOENT_ERRNO
+      if (
+        failure.errno === ENOTDIR_ERRNO &&
+        !removalRoots.some((root) => within(root, failure.path) || within(failure.path, root))
+      ) {
         try {
-          target = await realpathAsync(path)
-          if (!(await statAsync(target)).isDirectory()) throw new Error("target is not a directory")
-        } catch (error) {
+          vanished = (await lstatAsync(failure.path)).isFile()
+        } catch (replacementError) {
           walkFailure ??= unknown(
-            `objects link ${path} has an unavailable or redirected target: ${error instanceof Error ? error.message : String(error)}`,
+            `cannot confirm replacement for ${failure.path} after ENOTDIR: ${replacementError instanceof Error ? replacementError.message : String(replacementError)}`,
           )
           return
         }
-        record?.objectLinks.set(path, target)
-        borrowers.push({ borrower: path, target })
-        const nested = await processStore(target)
-        if (nested !== undefined) {
-          walkFailure ??= nested
-          return
-        }
-        continue
       }
-      if (!entry.isDirectory()) continue
-      if (entry.name === "objects" && (await isObjectDirAsync(path))) {
-        const nested = await processStore(path)
-        if (nested !== undefined) {
-          walkFailure ??= nested
-          return
-        }
-        continue
+      if (vanished) {
+        vanishedDuringWalk += 1
+        return
       }
-      if (entry.name === "git-super-retained-borrowers") {
-        await readRegistry(path)
-        continue
-      }
-      if (!queuedRoots.has(path)) pending.push(path)
     }
+    walkFailure ??= unknown(`cannot read ${failure.path}: ${failure.message}`)
   }
 
-  // One worker retires only when the queue is empty AND nothing is in flight: a directory another worker is still
-  // reading can push more work, so an early exit would silently scan part of the estate.
-  const walker = async (): Promise<void> => {
-    for (;;) {
-      if (walkFailure !== undefined) return
-      if (clock() - started > bounds.scanMs) {
+  const nextRoots: string[] = []
+  const handle = async (path: string): Promise<void> => {
+    let entry
+    try {
+      entry = await lstatAsync(path)
+    } catch (error) {
+      if (record !== undefined && absent(error)) {
+        vanishedDuringWalk += 1
+        return
+      }
+      throw error
+    }
+    if (basename(path) === "git-super-retained-borrowers") {
+      if (entry.isDirectory()) await readRegistry(path)
+      return
+    }
+    if (entry.isSymbolicLink()) {
+      let target: string
+      try {
+        target = await realpathAsync(path)
+        if (!(await statAsync(target)).isDirectory()) throw new Error("target is not a directory")
+      } catch (error) {
         walkFailure ??= unknown(
-          `estate declaration scan exceeded ${bounds.scanMs} ms after ${alternatesFiles} alternates file(s)`,
+          `objects link ${path} has an unavailable or redirected target: ${error instanceof Error ? error.message : String(error)}`,
         )
         return
       }
-      const current = pending.pop()
-      if (current === undefined) {
-        if (inFlight === 0) return
-        await new Promise<void>((resolve) => {
-          setImmediate(resolve)
-        })
-        continue
-      }
-      inFlight += 1
-      try {
-        await visit(current)
-      } catch (error) {
-        // A read that fails outside visit's own try blocks (an `objects` probe on ELOOP or EACCES is one) is a verdict,
-        // not a crash (@cto 7a5c26cd B2): the serial walk answered `unknown` naming the directory, and so does this one.
-        walkFailure ??= unknown(`cannot read ${current}: ${error instanceof Error ? error.message : String(error)}`)
-      } finally {
-        inFlight -= 1
+      record?.objectLinks.set(path, target)
+      borrowers.push({ borrower: path, target })
+      const nested = await processStore(target)
+      if (nested !== undefined) walkFailure ??= nested
+      return
+    }
+    if (!entry.isDirectory()) return
+    if (await isObjectDirAsync(path)) {
+      const nested = await processStore(path)
+      if (nested !== undefined) walkFailure ??= nested
+      return
+    }
+    nextRoots.push(path)
+  }
+
+  // Roots nest (the batch scans /hh/var/wt and the retained root inside /hh/var), and fd walks every root it is
+  // given: only the outermost go to fd, as the pool never re-read a queued root it met inside another. Every root
+  // still counts as queued for the error policy above.
+  let walkRoots = [...queuedRoots].filter(
+    (root) => ![...queuedRoots].some((other) => other !== root && within(other, root)),
+  )
+  while (walkRoots.length > 0 && walkFailure === undefined) {
+    const remainingMs = bounds.scanMs - (clock() - started)
+    if (remainingMs <= 0) return exceeded()
+    const listing = await listEstateEntries(walkRoots, workers, remainingMs, bounds.fd ?? "fd")
+    if (listing.status === "timeout") return exceeded()
+    if (listing.status === "refused") return unknown(listing.detail)
+    for (const failure of listing.errors) await placeError(failure)
+    const fresh = listing.paths.filter((path) => {
+      if (listedEntries.has(path)) return false
+      listedEntries.add(path)
+      return true
+    })
+    nextRoots.length = 0
+    let next = 0
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        if (walkFailure !== undefined) return
+        if (clock() - started > bounds.scanMs) {
+          walkFailure ??= exceeded()
+          return
+        }
+        const path = fresh[next]
+        next += 1
+        if (path === undefined) return
+        try {
+          await handle(path)
+        } catch (error) {
+          // A read that fails outside handle's own try blocks (an `objects` probe on ELOOP or EACCES is one) is a
+          // verdict, not a crash (@cto 7a5c26cd B2): the walk answers `unknown`, naming the entry.
+          walkFailure ??= unknown(`cannot read ${path}: ${error instanceof Error ? error.message : String(error)}`)
+        }
       }
     }
+    await Promise.all(Array.from({ length: workers }, () => worker()))
+    walkRoots = [...nextRoots].sort()
   }
-  const walkers = Math.max(1, bounds.workers ?? Math.min(16, Math.max(2, cpus().length)))
-  await Promise.all(Array.from({ length: walkers }, () => walker()))
   if (walkFailure !== undefined) return walkFailure
   if (unreadableRegistries.length > 0) {
     const sorted = [...unreadableRegistries].sort(compareUnreadable)
@@ -606,6 +616,140 @@ export async function scanEstate(
       (danglingAlternates.length === 0 ? "" : `; ${danglingAlternates.length} dangling alternates line(s) excluded`) +
       (vanishedDuringWalk === 0 ? "" : `; ${vanishedDuringWalk} director(ies) vanished during the walk`),
   }
+}
+
+/** The two entry names the estate walk acts on: an object store (or a link to one) and a borrower registry. */
+const ESTATE_ENTRY_PATTERN = "^(objects|git-super-retained-borrowers)$"
+const ENOENT_ERRNO = 2
+const ENOTDIR_ERRNO = 20
+const ERRNO_NAMES: Readonly<Record<number, string>> = { 2: "ENOENT", 13: "EACCES", 20: "ENOTDIR", 40: "ELOOP" }
+
+/** One directory fd could not read, as fd names it: `[fd error]: <path>: <message> (os error <errno>)`. */
+interface EstateWalkError {
+  readonly path: string
+  readonly message: string
+  readonly errno: number
+}
+
+type EstateListing =
+  | { readonly status: "listed"; readonly paths: readonly string[]; readonly errors: readonly EstateWalkError[] }
+  | { readonly status: "timeout" }
+  | { readonly status: "refused"; readonly detail: string }
+
+const FD_ERROR_LINE = /^\[fd error\]: (.+): ([^:]+) \(os error (\d+)\)$/
+const FD_SEARCH_PATH_LINE = /^\[fd error\]: Search path "(.+)" is not a directory\.$/
+const FD_NO_SEARCH_PATH_LINE = "[fd error]: No valid search paths given."
+
+/**
+ * List every `objects` entry and borrower registry under `roots` with fd (#42533, @cto eaf8f3cd): hidden entries
+ * included, no ignore file read, names matched exactly, symlinks not followed, and no descent below a match. fd missing,
+ * an fd error line the walk cannot place, or a non-zero exit with nothing to place, refuses the scan BY NAME: there is
+ * no other walker to fall back to.
+ */
+async function listEstateEntries(
+  roots: readonly string[],
+  threads: number,
+  timeoutMs: number,
+  fd: string,
+): Promise<EstateListing> {
+  const args = [
+    // fd hides every read error unless asked: without this an unreadable directory is skipped with exit 0.
+    "--show-errors",
+    "--hidden",
+    "--no-ignore",
+    "--no-ignore-vcs",
+    "--case-sensitive",
+    "--absolute-path",
+    "--print0",
+    "--prune",
+    "--threads",
+    String(threads),
+    "--regex",
+    "--",
+    ESTATE_ENTRY_PATTERN,
+    ...roots,
+  ]
+  return await new Promise<EstateListing>((resolveListing) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const settle = (listing: EstateListing): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolveListing(listing)
+    }
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(fd, args, { stdio: ["ignore", "pipe", "pipe"] })
+    } catch (error) {
+      settle({ status: "refused", detail: fdMissing(fd, error) })
+      return
+    }
+    timer = setTimeout(() => {
+      child.kill("SIGKILL")
+      settle({ status: "timeout" })
+    }, timeoutMs)
+    const out: Buffer[] = []
+    const err: Buffer[] = []
+    child.stdout?.on("data", (chunk: Buffer) => out.push(chunk))
+    child.stderr?.on("data", (chunk: Buffer) => err.push(chunk))
+    child.on("error", (error) => settle({ status: "refused", detail: fdMissing(fd, error) }))
+    child.on("close", (code, signal) => {
+      const stderr = Buffer.concat(err).toString("utf8")
+      const errors: EstateWalkError[] = []
+      for (const line of stderr.split("\n")) {
+        if (line.trim() === "") continue
+        const searchPath = FD_SEARCH_PATH_LINE.exec(line)
+        if (searchPath !== null) {
+          // A listed root that is no longer a directory: gone, or replaced (a file, a dangling link). Named like a
+          // directory read that failed, so the walk's vanished policy decides it.
+          const path = searchPath[1] as string
+          const gone = lstatSync(path, { throwIfNoEntry: false }) === undefined
+          errors.push({
+            path,
+            message: `is not a directory (${gone ? "ENOENT: absent" : "ENOTDIR: replaced"})`,
+            errno: gone ? ENOENT_ERRNO : ENOTDIR_ERRNO,
+          })
+          continue
+        }
+        if (line === FD_NO_SEARCH_PATH_LINE && roots.every((root) => errors.some((error) => error.path === root)))
+          continue
+        const match = FD_ERROR_LINE.exec(line)
+        if (match === null) {
+          settle({
+            status: "refused",
+            detail: `the estate walk's fd wrote a line it cannot place, so the inventory cannot be proven complete: ${line}`,
+          })
+          return
+        }
+        const errno = Number(match[3])
+        const name = ERRNO_NAMES[errno]
+        errors.push({
+          path: match[1] as string,
+          message: `${match[2]} (${name === undefined ? "" : `${name}, `}os error ${errno})`,
+          errno,
+        })
+      }
+      if (code !== 0 && errors.length === 0) {
+        settle({
+          status: "refused",
+          detail: `the estate walk's fd ${signal === null ? `exited ${code}` : `was killed by ${signal}`} without naming a directory, so the inventory cannot be proven complete`,
+        })
+        return
+      }
+      const paths = Buffer.concat(out)
+        .toString("utf8")
+        .split("\0")
+        .filter((path) => path !== "")
+        // fd marks a directory with a trailing separator; the walk's paths carry none.
+        .map((path) => (path.length > 1 && path.endsWith(sep) ? path.slice(0, -1) : path))
+      settle({ status: "listed", paths, errors })
+    })
+  })
+}
+
+function fdMissing(fd: string, error: unknown): string {
+  return `the estate walk lists directories with fd, and ${fd} could not run (flake.nix declares fd): ${error instanceof Error ? error.message : String(error)}`
 }
 
 function estateSelection(roots: readonly string[]): (path: string) => boolean {
