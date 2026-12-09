@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -39,6 +40,25 @@ function tmp(prefix: string): string {
   const path = mkdtempSync(join(tmpdir(), prefix))
   cleanup.push(path)
   return path
+}
+
+/**
+ * A stand-in for the fd the estate walk lists directories with (#42533): before its first listing it runs `script`
+ * and, when given, writes `errorLine` the way fd names a directory it could not read; then it runs the real fd. This is
+ * how a test changes the tree after fd listed a parent and before fd reads the child.
+ */
+function fdThatFirst(script: string, errorLine?: string): string {
+  const dir = tmp("git-super-fake-fd-")
+  const once = join(dir, "ran")
+  const fd = join(dir, "fd")
+  writeFileSync(
+    fd,
+    `#!/bin/sh\nif [ ! -e '${once}' ]; then\n: > '${once}'\n${script}\n` +
+      (errorLine === undefined ? "" : `printf '%s\\n' '${errorLine}' >&2\n`) +
+      `fi\nexec fd "$@"\n`,
+    { mode: 0o755 },
+  )
+  return fd
 }
 
 /** One Git object directory with the pack/info shape the estate walk recognises. */
@@ -285,28 +305,22 @@ describe("retention estate scan — gate 3 (#27443(b))", async () => {
     })
 
     // Live estate 2026-11-10: a worktree closed during the 7-minute walk made the whole batch scan unknown.
+    // The directory goes after fd listed its parent and before fd reads it: fd names it with ENOENT.
     test("a directory that vanishes mid-walk is tolerated only when the walk is recorded for a delta", async () => {
       const namespace = tmp("git-super-estate-vanish-")
       objectDir(join(namespace, "stays"), ".git")
       const doomed = join(namespace, "doomed")
       mkdirSync(join(doomed, "inner"), { recursive: true })
-      let calls = 0
-      // The clock runs once at the start and once per popped directory: call 3 comes after the root listed `doomed`
-      // and before `doomed` is read, whichever order the directory read returns.
-      const clock = (): number => {
-        calls += 1
-        if (calls === 3) rmSync(doomed, { recursive: true, force: true })
-        return 0
-      }
+      const vanishing = (): string =>
+        fdThatFirst(`rm -rf '${doomed}'`, `[fd error]: ${doomed}: No such file or directory (os error 2)`)
       const record = newEstateWalkRecord()
-      const recorded = await scanEstate([namespace], [], { ...DEFAULT_ESTATE_BOUNDS, workers: 1 }, clock, record)
+      const recorded = await scanEstate([namespace], [], { ...DEFAULT_ESTATE_BOUNDS, fd: vanishing() }, Date.now, record)
       expect(recorded.status).toBe("pass")
       expect(recorded.detail).toContain("vanished during the walk")
       mkdirSync(join(doomed, "inner"), { recursive: true })
-      calls = 0
-      expect((await scanEstate([namespace], [], { ...DEFAULT_ESTATE_BOUNDS, workers: 1 }, clock)).status).toBe(
-        "unknown",
-      )
+      const unrecorded = await scanEstate([namespace], [], { ...DEFAULT_ESTATE_BOUNDS, fd: vanishing() })
+      expect(unrecorded.status).toBe("unknown")
+      expect(unrecorded.detail).toContain(`cannot read ${doomed}: No such file or directory (ENOENT, os error 2)`)
     })
 
     // #39402: a queued scratch directory became a plain file during a live estate scan.
@@ -321,26 +335,24 @@ describe("retention estate scan — gate 3 (#27443(b))", async () => {
         const record = newEstateWalkRecord()
         const changedPath = scenario === "namespace root" ? namespace : doomed
         const selected = scenario === "selected entry" ? [doomed] : [lender]
-        let calls = 0
-        const clock = (): number => {
-          if (++calls === (scenario === "namespace root" ? 2 : 3)) {
-            renameSync(changedPath, join(outside, "former-directory"))
-            if (scenario === "symlink") {
-              const target = join(outside, "external-file")
-              writeFileSync(target, "replacement")
-              symlinkSync(target, changedPath)
-            } else {
-              writeFileSync(changedPath, "replacement")
-            }
-          }
-          return 0
-        }
+        // The directory is replaced after fd listed its parent and before fd reads it: fd names it with ENOTDIR. A
+        // replaced namespace root is named by fd itself, as a search path that is not a directory.
+        const target = join(outside, "external-file")
+        const replace =
+          `mv '${changedPath}' '${join(outside, "former-directory")}'\n` +
+          (scenario === "symlink"
+            ? `printf replacement > '${target}'\nln -s '${target}' '${changedPath}'`
+            : `printf replacement > '${changedPath}'`)
+        const fd = fdThatFirst(
+          replace,
+          scenario === "namespace root" ? undefined : `[fd error]: ${changedPath}: Not a directory (os error 20)`,
+        )
 
         const scan = await scanEstate(
           [namespace],
           selected,
-          { ...DEFAULT_ESTATE_BOUNDS, workers: 1 },
-          clock,
+          { ...DEFAULT_ESTATE_BOUNDS, fd },
+          Date.now,
           scenario === "unrecorded scratch" ? undefined : record,
         )
         if (scenario !== "recorded scratch") {
@@ -542,5 +554,114 @@ describe("retention estate scan — gate 3 (#27443(b))", async () => {
         expect(scan.detail).toContain(alternates)
       }
     })
+  })
+})
+
+// #42533 (@cto eaf8f3cd): the walk lists directories with fd. This is the scan it must produce on an estate holding every
+// shape the old readdir walk handled, written out once: before the old walk was deleted, both walks produced it field
+// by field here and on 873k live directories (evidence /hh/var/@dev2/42533-b/compare-*.log).
+describe("estate walk listed by fd (#42533)", () => {
+  function store(parent: string): string {
+    return objectDir(join(parent, ".git"), "")
+  }
+
+  test("finds every store, link, borrower and registry the full scan must, with no depth bound and no pruning", async () => {
+    const root = realpathSync(tmp("git-super-estate-fd-"))
+    const lender = store(join(root, "lender"))
+    const deep = store(join(root, "a", "b", "c", "d", "e", "f", "deep-repo"))
+    writeFileSync(join(deep, "info", "alternates"), `${lender}\n`)
+    store(join(root, "proj", "node_modules", "dep"))
+    const inPackages = store(join(root, "proj", "node_modules", ".bun", "pkg@1", "node_modules", "pkg"))
+    writeFileSync(join(inPackages, "info", "alternates"), `${lender}\n`)
+    // A directory named `objects` that is not a store is walked from inside: fd stops at the name, the walk does not.
+    const inside = store(join(root, "app", "objects", "nested", "repo"))
+    writeFileSync(join(inside, "info", "alternates"), `${lender}\n`)
+    store(join(root, ".hidden", "repo"))
+    writeFileSync(join(root, ".gitignore"), "ignored/\n")
+    store(join(root, "ignored", "repo"))
+    mkdirSync(join(root, "linked"))
+    symlinkSync(lender, join(root, "linked", "objects"))
+    const registry = join(root, "lender", ".git", "git-super-retained-borrowers")
+    mkdirSync(registry)
+    writeFileSync(join(root, "manifest.json"), "{}")
+    mkdirSync(join(root, "retained-copy"))
+    writeFileSync(
+      join(registry, "r1.json"),
+      JSON.stringify({ retained: join(root, "retained-copy"), manifest: join(root, "manifest.json") }),
+    )
+    // Names match exactly, as the old walk compared them: `Objects` is an ordinary directory.
+    store(join(root, "Objects", "x", "case-repo"))
+    // A symlinked directory is not followed; its target is walked where it lives.
+    store(join(root, "dirlink-target", "repo"))
+    symlinkSync(join(root, "dirlink-target"), join(root, "dirlink"))
+    const record = newEstateWalkRecord()
+
+    const scan = await scanEstate([root], [], BATCH_ESTATE_BOUNDS, Date.now, record)
+
+    expect(scan.status).toBe("pass")
+    const objects = (path: string): string => join(root, path, ".git", "objects")
+    expect(scan.objectDirs).toEqual(
+      [
+        objects(".hidden/repo"),
+        objects("Objects/x/case-repo"),
+        objects("a/b/c/d/e/f/deep-repo"),
+        objects("app/objects/nested/repo"),
+        objects("dirlink-target/repo"),
+        objects("ignored/repo"),
+        objects("lender"),
+        objects("proj/node_modules/.bun/pkg@1/node_modules/pkg"),
+        objects("proj/node_modules/dep"),
+      ].sort(),
+    )
+    expect(scan.borrowers.map((edge) => `${edge.borrower} -> ${edge.target}`).sort()).toEqual(
+      [
+        `${deep} -> ${lender}`,
+        `${inPackages} -> ${lender}`,
+        `${inside} -> ${lender}`,
+        `${join(root, "linked", "objects")} -> ${lender}`,
+        `${join(root, "retained-copy")} -> ${join(root, "lender", ".git")}`,
+      ].sort(),
+    )
+    expect(scan.registries).toEqual([registry])
+    expect(scan.alternatesFiles).toBe(3)
+    expect([...record.objectLinks]).toEqual([[join(root, "linked", "objects"), lender]])
+    expect([...record.alternates.keys()].sort()).toEqual(scan.objectDirs.map((dir) => join(dir, "info", "alternates")))
+  })
+
+  test("an unreadable directory makes the scan unknown, naming it", async () => {
+    const root = tmp("git-super-estate-fd-locked-")
+    store(join(root, "repo"))
+    const locked = join(root, "locked")
+    mkdirSync(join(locked, "inner"), { recursive: true })
+    chmodSync(locked, 0o000)
+    try {
+      const scan = await scanEstate([root], [], BATCH_ESTATE_BOUNDS, Date.now, newEstateWalkRecord())
+      expect(scan.status).toBe("unknown")
+      expect(scan.detail).toContain(`cannot read ${locked}: Permission denied (EACCES, os error 13)`)
+    } finally {
+      chmodSync(locked, 0o755)
+    }
+  })
+
+  test("fd missing refuses the scan by name, with no fallback walk", async () => {
+    const root = tmp("git-super-estate-fd-missing-")
+    store(join(root, "repo"))
+    const scan = await scanEstate([root], [], { ...BATCH_ESTATE_BOUNDS, fd: join(root, "no-such-fd") })
+    expect(scan.status).toBe("unknown")
+    expect(scan.detail).toContain(`the estate walk lists directories with fd, and ${join(root, "no-such-fd")} could not run`)
+  })
+
+  test.each([
+    ["exits non-zero without naming a directory", "exit 3", "exited 3 without naming a directory"],
+    ["writes an error line the walk cannot place", "echo 'something odd' >&2", "a line it cannot place"],
+  ])("fd that %s refuses the scan by name", async (_case, script, detail) => {
+    const root = tmp("git-super-estate-fd-odd-")
+    store(join(root, "repo"))
+    const dir = tmp("git-super-fake-fd-")
+    const fd = join(dir, "fd")
+    writeFileSync(fd, `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+    const scan = await scanEstate([root], [], { ...BATCH_ESTATE_BOUNDS, fd })
+    expect(scan.status).toBe("unknown")
+    expect(scan.detail).toContain(detail)
   })
 })
