@@ -5237,10 +5237,12 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
     git(submodule, "update-ref", "refs/remotes/origin/main", fixture.alphaBase)
     const local = createLocalGitProcess()
     const network: string[] = []
+    const reports: string[] = []
 
     const result = await superMerge({
       repo: fixture.product,
       commit: "origin/main",
+      report: (line) => reports.push(line),
       git: {
         run: async (request) => {
           const verb = request.args.find((arg, index) => !arg.startsWith("-") && request.args[index - 1] !== "-c")
@@ -5258,6 +5260,7 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
       state: "updated",
     })
     expect(network).toEqual([])
+    expect(reports).toEqual([expect.stringContaining("component main read from refs/remotes/origin/main")])
     const settled = result.gitlinks.find((row) => row.path === "packages/alpha")
     expect(settled).toMatchObject({
       path: "packages/alpha",
@@ -5387,10 +5390,12 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
     git(leafCheckout, "update-ref", "refs/remotes/origin/main", fixture.leafBase)
     const local = createLocalGitProcess()
     const network: string[] = []
+    const reports: string[] = []
 
     const result = await superMerge({
       repo: fixture.product,
       commit: "origin/main",
+      report: (line) => reports.push(line),
       git: {
         run: async (request) => {
           const verb = request.args.find((arg, index) => !arg.startsWith("-") && request.args[index - 1] !== "-c")
@@ -5408,6 +5413,7 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
       state: "updated",
     })
     expect(network).toEqual([])
+    expect(reports).toEqual([expect.stringContaining("component main read from refs/remotes/origin/main")])
     expect(result.descents).toEqual([
       {
         parent: "packages/alpha",
