@@ -1759,6 +1759,91 @@ describe("retention retirement batch (#33010)", async () => {
     expect(readdirSync(root)).toHaveLength(3)
   })
 
+  /** One outside owner the window must lease, removed while the window waits on its held lease, as the queue's worktree
+   * removal does: the Git directory goes, then the lease frees. Without `lend` the owner is a stand-alone repository.
+   * With it, the owner is a live product worktree's module (as /hh/dev/.git/worktrees/41773/modules/ag was), and one
+   * more entry is sealed by the real retention writer from a worktree whose module borrows from it. */
+  async function vanishingOwnerRun(lend = false): Promise<{
+    applied: Awaited<ReturnType<typeof retireRetainedBatch>>
+    owner: string
+    lines: string[]
+    borrower?: string
+  }> {
+    const product = dirname(common)
+    const checkout = join(fixtureRoot, "vanishing-owner")
+    let owner = join(checkout, ".git")
+    const gone = [checkout]
+    let borrower: string | undefined
+    let clock = eligible
+    if (lend) {
+      expect(await runCli(["--repo", product, "worktree", "add", checkout, "HEAD"], sink(), sink())).toBe(0)
+      owner = git(join(checkout, "vendor", "dep"), ["rev-parse", "--absolute-git-dir"])
+      gone.push(join(common, "worktrees", basename(checkout)))
+      const lending = join(fixtureRoot, "lending-checkout")
+      const before = new Set(readdirSync(root))
+      expect(await runCli(["--repo", product, "worktree", "add", lending, "HEAD"], sink(), sink())).toBe(0)
+      const module = git(join(lending, "vendor", "dep"), ["rev-parse", "--absolute-git-dir"])
+      writeFileSync(join(module, "objects", "info", "alternates"), `${join(owner, "objects")}\n`, { flag: "a" })
+      let errors = ""
+      const stderr = { write: (value: string) => void (errors += value) } as unknown as Parameters<typeof runCli>[2]
+      expect(await runCli(["--repo", product, "worktree", "remove", lending, "--retain", root], sink(), stderr), errors).toBe(0)
+      borrower = join(root, readdirSync(root).find((name) => !before.has(name)) as string)
+      const manifest = JSON.parse(readFileSync(join(borrower, "manifest.json"), "utf8")) as { retainUntil: string }
+      clock = new Date(Date.parse(manifest.retainUntil) + 1000)
+    } else {
+      git(fixtureRoot, ["init", "-q", "-b", "main", checkout])
+    }
+    const held = tryAcquireFlock(join(owner, "yrd-worktree-mutations", "writer.lock"))
+    expect(held?.held).toBe(true)
+    const removeOwner = (): void => {
+      for (const path of gone) rmSync(path, { recursive: true, force: true })
+    }
+    const timer = setTimeout(() => {
+      removeOwner()
+      held?.release()
+    }, 300)
+    const lines: string[] = []
+    try {
+      const applied = await retireRetainedBatch(
+        options({ apply: true, clock, report: (line) => lines.push(String(line)) }),
+      )
+      return { applied, owner, lines, ...(borrower === undefined ? {} : { borrower }) }
+    } finally {
+      clearTimeout(timer)
+      held?.release()
+      removeOwner()
+    }
+  }
+
+  /**
+   * @failure #42533 (@cto f7f9ee21 (a)): the queue holds a repo's writer lease to remove one of its worktrees, so the
+   * owner whose lease the window waits on can be gone when the lease frees. The retry met ENOENT on that owner's own
+   * path and stopped the whole batch: hab1 2026-12-09, /hh/dev/.git/worktrees/41773/modules/ag, 0 of 16 retired after
+   * 27 min. An owner tied to no entry now just leaves the lease set, named, and every entry still retires.
+   */
+  it("an outside owner that vanishes while its lease is awaited no longer stops the batch", async () => {
+    const { applied, owner, lines } = await vanishingOwnerRun()
+    expect(applied.stopped, JSON.stringify(applied.rows)).toBeUndefined()
+    expect(applied.rows.map((row) => row.outcome)).toEqual(["retired", "retired", "retired"])
+    expect(readdirSync(root)).toHaveLength(0)
+    expect(applied.windows[0]?.vanishedMidRun).toEqual([{ owner, path: owner, entries: [] }])
+    expect(lines.some((line) => line.includes(`outside owner ${owner} vanished during the run`))).toBe(true)
+  })
+
+  // The hab1 shape exactly: the owner is a live worktree's module under the common directory, so owners nest and the
+  // missing path is the module's own Git directory. A copy that borrowed from that module is re-proved under the
+  // lease after the module is gone; its census no longer names the owner, so it retires like the rest.
+  it("a worktree module removed while its lease is awaited (the hab1 case) no longer stops the batch", async () => {
+    const { applied, owner, lines, borrower } = await vanishingOwnerRun(true)
+    expect(applied.stopped, JSON.stringify(applied.rows)).toBeUndefined()
+    expect(owner).toContain(join(".git", "worktrees", "vanishing-owner", "modules"))
+    expect(applied.rows.map((row) => row.outcome)).toEqual(["retired", "retired", "retired", "retired"])
+    expect(applied.rows.map((row) => row.entry)).toContain(borrower)
+    expect(readdirSync(root)).toHaveLength(0)
+    expect(applied.windows[0]?.vanishedMidRun).toEqual([{ owner, path: owner, entries: [] }])
+    expect(lines.some((line) => line.includes(`outside owner ${owner} vanished during the run`))).toBe(true)
+  })
+
   // The control the deletion above must not lose: a live owner with no lease that BORROWS FROM a candidate keeps it,
   // through the directed survivor check rather than any traversal of the store graph.
   it("a live owner with no lease keeps the entry it borrows from, named as a survivor", async () => {

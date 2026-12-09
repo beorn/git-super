@@ -187,7 +187,15 @@ export type BatchWindow = Readonly<{
    * gone owner can move no lender, so it is named here and left out of the lease set instead of ending the batch.
    */
   vanishedOwners: readonly string[]
+  /**
+   * #42533 (@cto f7f9ee21): outside owners that vanished AFTER that check, while the window took its leases, with the
+   * path that was gone and the entries kept because a scanned alternate tied them to it. Never a stop; the run that
+   * carries one is partial.
+   */
+  vanishedMidRun: readonly VanishedOwnerSkip[]
 }>
+
+export type VanishedOwnerSkip = Readonly<{ owner: string; path: string; entries: readonly string[] }>
 
 export type RetentionBatchResult = Readonly<{
   apply: boolean
@@ -1383,7 +1391,37 @@ export async function retireRetainedBatch(
     const vanishedOwners = leasedOwners.filter(
       (owner) => owner !== common && lstatSync(owner, { throwIfNoEntry: false }) === undefined,
     )
-    const presentOwners = leasedOwners.filter((owner) => !vanishedOwners.includes(owner))
+    let presentOwners = leasedOwners.filter((owner) => !vanishedOwners.includes(owner))
+    const vanishedMidRun: VanishedOwnerSkip[] = []
+    // #42533 (@cto f7f9ee21 (a)): an outside owner can vanish AFTER the check above, while the window waits out its
+    // held writer lease: the queue holds a repo's lease to remove one of its worktrees, so the lease it releases may
+    // be the last thing that Git directory ever does. The retry then met ENOENT on the owner's own path and stopped the
+    // whole batch (hab1 2026-12-09: /hh/dev/.git/worktrees/41773/modules/ag, 0 of 16 retired after 27 min). Only an
+    // ENOENT on that owner's own path, re-checked once, counts as vanished; the entries tied to it by a scanned alternate
+    // are kept and named, and the rest go on. Any other failure still stops the batch.
+    const dropVanishedOwner = (error: unknown): boolean => {
+      const path = (error as NodeJS.ErrnoException).path
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || typeof path !== "string") return false
+      // Owners nest (a worktree's module sits under the common directory): the vanished one is the deepest that holds it.
+      const owner = presentOwners
+        .filter((candidate) => within(candidate, path))
+        .sort((left, right) => right.length - left.length)[0]
+      if (owner === undefined || owner === common || !provenAbsent(owner)) return false
+      // Tied means what the held proof would lease for the entry: a lender, borrower or custody witness in its census.
+      const skipped = candidates.filter((entry) => {
+        const proof = preliminary.get(entry)
+        if (kept.has(entry) || proof === undefined) return false
+        return [...connectedOwnerPaths(entry, passScan, lendersByBorrower, proof)].some((tied) => within(owner, tied))
+      })
+      const reason = `skipped: outside owner ${owner} vanished during the run (${path}); this entry's census ties it to that owner, so it is kept for a fresh scan`
+      for (const entry of skipped) kept.set(entry, reason)
+      presentOwners = presentOwners.filter((candidate) => candidate !== owner)
+      vanishedMidRun.push({ owner, path, entries: skipped })
+      report(
+        `retention: outside owner ${owner} vanished during the run (${path}); kept ${String(skipped.length)} entr${skipped.length === 1 ? "y" : "ies"} tied to it${skipped.length === 0 ? "" : `: ${skipped.join(", ")}`}; the rest go on`,
+      )
+      return true
+    }
     let stopped: string | undefined
     try {
       // Acquire outside owners BEFORE checking the delta; otherwise a leased writer could change an alternate
@@ -1408,6 +1446,7 @@ export async function retireRetainedBatch(
           )
           break
         } catch (error) {
+          if (dropVanishedOwner(error)) continue
           const message = error instanceof Error ? error.message : String(error)
           const held = /writer lease (\S+) is held;/u.exec(message)
           if (held === null || monotonic() + delay >= waitUntil) throw error
@@ -1601,7 +1640,13 @@ export async function retireRetainedBatch(
       holdMs: Math.round(monotonic() - heldFrom),
       ...deltaCounts,
       vanishedOwners,
+      vanishedMidRun,
     })
+    for (const { entries: skipped } of vanishedMidRun) {
+      for (const entry of skipped) {
+        if (!rows.has(entry)) rows.set(entry, { entry, outcome: "kept", reason: kept.get(entry) as string })
+      }
+    }
     if (stopped !== undefined) {
       for (const entry of candidates.slice(next)) {
         if (!rows.has(entry)) rows.set(entry, { entry, outcome: "kept", reason: stopped })

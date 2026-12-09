@@ -76,6 +76,11 @@ export type RetentionChunkResult = Readonly<{
    */
   vanishedStores: number
   vanishedOwners: number
+  /**
+   * #42533 (@cto f7f9ee21): entries kept because an outside owner tied to them vanished during a window, summed over
+   * every chunk. Any skip makes the run partial, never complete.
+   */
+  skippedVanished: number
   /** Every chunk's own byte figures summed (a re-proof's plan included), so a caller reads one total for the run. */
   bytesPlanned: number
   bytesEvidence: number
@@ -324,8 +329,12 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
   // not a hard stop, because every other chunk still ran on its own fresh proof.
   if (stopped === undefined && shiftedUnresolved !== undefined) stopped = shiftedUnresolved
   const windows = chunks.flatMap((chunk) => chunk.windows)
+  const skippedVanished = windows.reduce(
+    (sum, window) => sum + window.vanishedMidRun.reduce((count, skip) => count + skip.entries.length, 0),
+    0,
+  )
   return {
-    outcome: at >= ordered.length && stopped === undefined ? "complete" : "partial",
+    outcome: at >= ordered.length && stopped === undefined && skippedVanished === 0 ? "complete" : "partial",
     retired,
     provedButUnreached: Math.max(0, proved - retired),
     examined,
@@ -336,6 +345,7 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
     reproved,
     vanishedStores: windows.reduce((sum, window) => sum + window.vanishedStores, 0),
     vanishedOwners: windows.reduce((sum, window) => sum + window.vanishedOwners.length, 0),
+    skippedVanished,
     bytesPlanned,
     bytesEvidence,
     ...(bytesSharedLinked === 0 ? {} : { bytesSharedLinked }),
