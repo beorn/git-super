@@ -120,6 +120,8 @@ async function componentOf(
   const atRiskSidecar = await writer.finish()
   return {
     component: ".git",
+    ledger: "built",
+    rootsDigest: "0".repeat(64),
     effective: atRiskOids.length,
     independent: 0,
     atRisk: atRiskOids.length,

@@ -18,6 +18,7 @@ import {
   defaultGitRun,
   defaultGitStream,
   readReflogEntries,
+  scanContentRoots,
   scanContents,
   type ContentsScan,
   type GitRun,
@@ -853,5 +854,73 @@ describe("gate 4 never parses an incomplete read (#41781)", () => {
     const result = await scan(root, componentEntries(".git"), { run: defaultGitRun, stream })
     expect(result.status).toBe("unknown")
     expect(result.detail).toMatch(/ls-files --stage in .* ran past/u)
+  })
+})
+
+/**
+ * #42533 (@cto 4210a511): on the redundancy fast path gate 4 checks only the roots. One batch-check over the root oids
+ * answers the missing-roots refusal, the full object ledger is never read, and the sorted root set's digest is what
+ * the held pass compares, so work written between the passes is seen directly.
+ */
+describe("gate 4 roots-only scan (#42533)", () => {
+  function scanRoots(copyRoot: string, entries: Record<string, ManifestEntry>, stream?: GitStreamFactory) {
+    return scanContentRoots(copyRoot, entries, [], {
+      sidecarDir: tmp("git-super-roots-sidecars-"),
+      ...(stream === undefined ? {} : { stream }),
+    })
+  }
+
+  function spy(): { stream: GitStreamFactory; calls: string[][] } {
+    const calls: string[][] = []
+    return {
+      calls,
+      stream: (args, options) => {
+        calls.push([...args])
+        return gitLineStream(args, options)
+      },
+    }
+  }
+
+  test("checks the roots without reading every object, and says the ledger was not built", async () => {
+    const { root } = repoWithCommit("git-super-roots-")
+    const { stream, calls } = spy()
+    const result = await scanRoots(root, componentEntries(".git"), stream)
+    expect(result.status, result.detail).toBe("pass")
+    expect(calls.filter((args) => args.includes("--batch-all-objects"))).toEqual([])
+    const component = result.components[0]!
+    expect(component).toMatchObject({ component: ".git", ledger: "not-built", missingRoots: 0 })
+    expect(component.rootsDigest).toMatch(/^[0-9a-f]{64}$/u)
+    expect("effective" in component).toBe(false)
+  })
+
+  test("refuses a root the store no longer carries, as the full scan does", async () => {
+    const { root, gitDir } = repoWithCommit("git-super-roots-")
+    writeFileSync(join(gitDir, "refs", "heads", "ghost"), `${"a".repeat(40)}\n`)
+    const result = await scanRoots(root, componentEntries(".git"))
+    expect(result.status).toBe("blocked")
+    expect(result.detail).toContain("no longer carries")
+    const component = result.components[0]!
+    expect(component.missingRoots).toBe(1)
+    expect(component.missingRootsSample).toEqual(["a".repeat(40)])
+    expect(component.missingRootsSidecar).toBeDefined()
+  })
+
+  test("keeps the same digest for an untouched store and changes it when a commit and a ref are written", async () => {
+    const { root } = repoWithCommit("git-super-roots-")
+    const digest = async () => (await scanRoots(root, componentEntries(".git"))).components[0]!.rootsDigest
+    const first = await digest()
+    expect(await digest()).toBe(first)
+    const tree = git(root, ["rev-parse", "HEAD^{tree}"])
+    const commit = git(root, ["commit-tree", tree, "-p", "HEAD", "-m", "late work"])
+    git(root, ["update-ref", "refs/heads/late", commit])
+    expect(await digest()).not.toBe(first)
+  })
+
+  test("the full scan carries the roots digest beside its ledger", async () => {
+    const { root } = repoWithCommit("git-super-roots-")
+    const full = (await scan(root, componentEntries(".git"))).components[0]!
+    const roots = (await scanRoots(root, componentEntries(".git"))).components[0]!
+    expect(full.ledger).toBe("built")
+    expect(full.rootsDigest).toBe(roots.rootsDigest)
   })
 })

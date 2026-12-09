@@ -108,11 +108,36 @@ export interface ContentsBounds {
 
 export const DEFAULT_CONTENTS_BOUNDS: ContentsBounds = { maxEffectiveOids: 4_000_000, componentMs: 120_000 }
 
-export interface ComponentContents {
+/** A component's identity: what gate 5's census and head reads need from either gate-4 reading. */
+export interface ComponentIdentity {
   /** The component git directory, relative to the retained copy root. */
   readonly component: string
   /** Actual component Git directory when supplied by a live census adapter. */
   readonly gitDir?: string
+}
+
+/** The root facts both gate-4 readings carry: the full object ledger and the roots-only check (#42533). */
+export interface ComponentRootFacts extends ComponentIdentity {
+  /** Root OIDs (refs, reflogs, pseudo-refs, index) that are NOT in the store's effective set. */
+  readonly missingRoots: number
+  /** The first 100 missing root OIDs, for the inline refusal; the full list is the sidecar. */
+  readonly missingRootsSample: readonly string[]
+  readonly missingRootsSidecar?: SidecarRef | undefined
+  /**
+   * #42533 (@cto 4210a511): the sha256 of the sorted root sidecar (every `<oid>\t<source>` line). The held pass
+   * compares it, so a commit, ref, reflog entry or index change written between the passes keeps the entry.
+   */
+  readonly rootsDigest: string
+  readonly elapsedMs: number
+}
+
+/** The roots-only reading: every root checked present, no object ledger read (the redundancy fast path). */
+export interface ComponentRoots extends ComponentRootFacts {
+  readonly ledger: "not-built"
+}
+
+export interface ComponentContents extends ComponentRootFacts {
+  readonly ledger: "built"
   readonly effective: number
   readonly independent: number
   /** Gate 5 input: at-risk objects in retention mode, or every effective commit in complete mode. */
@@ -122,18 +147,18 @@ export interface ComponentContents {
    * own sha256 is the certificate's `atRiskDigest`.
    */
   readonly atRiskSidecar: SidecarRef
-  /** Root OIDs (refs, reflogs, pseudo-refs, index) that are NOT in the store's effective set. */
-  readonly missingRoots: number
-  /** The first 100 missing root OIDs, for the inline refusal; the full list is the sidecar. */
-  readonly missingRootsSample: readonly string[]
-  readonly missingRootsSidecar?: SidecarRef | undefined
-  readonly elapsedMs: number
 }
 
 export interface ContentsScan {
   readonly status: "pass" | "blocked" | "unknown"
   readonly detail: string
   readonly components: readonly ComponentContents[]
+}
+
+export interface ContentRootsScan {
+  readonly status: "pass" | "blocked" | "unknown"
+  readonly detail: string
+  readonly components: readonly ComponentRoots[]
 }
 
 /**
@@ -558,7 +583,8 @@ async function scanComponentGitDir(
   exposeGitDir: boolean,
   observations: RefObservations | undefined,
   refKey: string,
-): Promise<ComponentContents> {
+  ledger: "full" | "roots",
+): Promise<ComponentContents | ComponentRoots> {
   const { component, gitDir, workTree } = source
   const started = clock()
   const remaining = (): number => {
@@ -635,6 +661,14 @@ async function scanComponentGitDir(
       throw new UnknownError(`${component}: objects link target ${linkTarget} resolves inside the removal set`)
     }
     independentStores.add(linkTarget)
+  }
+  if (ledger === "roots") {
+    return checkRoots(source, rootsRef, componentStream, sidecarDir, bounds, remaining, {
+      clock,
+      deadline,
+      started,
+      exposeGitDir,
+    })
   }
   const effectiveStream = stream(
     [
@@ -809,10 +843,116 @@ async function scanComponentGitDir(
   return {
     component,
     ...(exposeGitDir ? { gitDir } : {}),
+    ledger: "built",
+    rootsDigest: rootsRef.sha256,
     effective,
     independent,
     atRisk,
     atRiskSidecar,
+    missingRoots: missing,
+    missingRootsSample,
+    ...(missingRootsSidecar === undefined ? {} : { missingRootsSidecar }),
+    elapsedMs,
+  }
+}
+
+/** `cat-file --batch-check` answers: `<oid>\tmissing` for an absent root, nothing for a present one. */
+async function* absentRoots(lines: AsyncIterable<string>, component: string, answered: { count: number }) {
+  for await (const line of lines) {
+    if (line === "") continue
+    const absent = line.match(/^([0-9a-f]{40}) missing$/u)
+    answered.count += 1
+    if (absent !== null) yield `${absent[1]}\tmissing`
+    else if (!/^[0-9a-f]{40} [a-z]+ \d+$/u.test(line)) {
+      throw new UnknownError(`${component}: malformed cat-file --batch-check row: ${line.slice(0, 120)}`)
+    }
+  }
+}
+
+/**
+ * #42533 (@cto 4210a511): the roots-only reading. One `cat-file --batch-check` fed the sorted, de-duplicated root
+ * oids says which roots the store, through its alternates as the ledger read does, no longer carries. No object list
+ * is read: on the redundancy fast path the ledger decides nothing, and it is built only when gate 5 needs it.
+ */
+async function checkRoots(
+  source: ComponentGitSource,
+  rootsRef: SidecarRef,
+  stream: GitStreamFactory,
+  sidecarDir: string,
+  bounds: ContentsBounds,
+  remaining: () => number,
+  at: { clock: () => number; deadline: number | undefined; started: number; exposeGitDir: boolean },
+): Promise<ComponentRoots> {
+  const { component, gitDir, workTree } = source
+  let asked = 0
+  const answered = { count: 0 }
+  const oids = (async function* (): AsyncGenerator<string> {
+    let last = ""
+    for await (const line of readLines(rootsRef.path)) {
+      const oid = oidKey(line)
+      if (oid === last) continue
+      last = oid
+      asked += 1
+      yield `${oid}\n`
+    }
+  })()
+  const check = stream([`--git-dir=${gitDir}`, `--work-tree=${workTree}`, "cat-file", "--batch-check", "--buffer"], {
+    timeoutMs: Math.min(bounds.componentMs, remaining()),
+    maxLines: bounds.maxEffectiveOids,
+    stdin: oids,
+  })
+  const missingWriter = new SidecarWriter(sidecarDir, "txt")
+  let missing = 0
+  const missingRootsSample: string[] = []
+  try {
+    await mergeSorted(
+      [
+        { label: "roots", lines: readLines(rootsRef.path), keyOf: oidKey },
+        { label: "absent", lines: absentRoots(check.lines, component, answered), keyOf: oidKey },
+      ],
+      (key, groups) => {
+        if (!groups.some((group) => group.label === "absent")) return
+        const rootLines = groups.filter((group) => group.label === "roots").flatMap((group) => group.lines)
+        missing += 1
+        if (missingRootsSample.length < MISSING_INLINE) missingRootsSample.push(key)
+        missingWriter.add(
+          `${key}\t${[...new Set(rootLines.map((line) => line.slice(line.indexOf("\t") + 1)))].join(", ")}`,
+        )
+      },
+      { deadline: at.deadline, clock: at.clock },
+    )
+    const outcome = await check.outcome
+    const cause = [outcome.stdinError, outcome.stderr.trim()].filter(
+      (part): part is string => part !== undefined && part !== "",
+    )
+    assertStreamComplete(outcome, {
+      timedOut: `${component}: cat-file --batch-check of the roots exceeded the ${bounds.componentMs} ms bound`,
+      capped: `${component}: cat-file --batch-check of the roots exceeded the ${bounds.maxEffectiveOids} cap`,
+      failed: `${component}: cat-file --batch-check of the roots failed: ${cause.join("; ")}`,
+      warned: `${component}: cat-file --batch-check of the roots exited 0 with stderr: ${outcome.stderr.trim()}`,
+    })
+    // A short answer is an incomplete read, never "every root present".
+    if (answered.count !== asked) {
+      throw new UnknownError(`${component}: cat-file --batch-check answered ${answered.count} of ${asked} root(s)`)
+    }
+  } catch (error) {
+    missingWriter.abort()
+    throw error
+  }
+  let missingRootsSidecar: SidecarRef | undefined
+  if (missing > 0) missingRootsSidecar = await missingWriter.finish()
+  else missingWriter.abort()
+  const elapsedMs = at.clock() - at.started
+  if (elapsedMs > bounds.componentMs || (at.deadline !== undefined && at.clock() > at.deadline)) {
+    throw new UnknownError(
+      `${component} exceeded the ${bounds.componentMs} ms component bound checking ${asked} root(s)`,
+    )
+  }
+  return {
+    component,
+    ...(at.exposeGitDir ? { gitDir } : {}),
+    ledger: "not-built",
+    rootsDigest: rootsRef.sha256,
     missingRoots: missing,
     missingRootsSample,
     ...(missingRootsSidecar === undefined ? {} : { missingRootsSidecar }),
@@ -831,11 +971,53 @@ export async function scanContents(
   removal: readonly string[],
   options: ContentsScanOptions,
 ): Promise<ContentsScan> {
+  const scan = await scanComponents(copyRoot, entries, removal, options, "full")
+  const components = scan.components.filter((entry): entry is ComponentContents => entry.ledger === "built")
+  if (scan.status !== "pass") return { ...scan, components }
+  const atRisk = components.reduce((total, entry) => total + entry.atRisk, 0)
+  return {
+    status: "pass",
+    detail: `${components.length} component(s); ${atRisk} at-risk OID(s) for gate 5 custody`,
+    components,
+  }
+}
+
+/**
+ * #42533 (@cto 4210a511): gate 4 on the redundancy fast path. The same roots and the same missing-root refusal as
+ * {@link scanContents}, without the object ledger; a caller that then needs the at-risk set runs scanContents.
+ */
+export async function scanContentRoots(
+  copyRoot: string,
+  entries: Readonly<Record<string, ManifestEntry>>,
+  removal: readonly string[],
+  options: Omit<ContentsScanOptions, "sourceMode">,
+): Promise<ContentRootsScan> {
+  const scan = await scanComponents(copyRoot, entries, removal, options, "roots")
+  const components = scan.components.filter((entry): entry is ComponentRoots => entry.ledger === "not-built")
+  if (scan.status !== "pass") return { ...scan, components }
+  return {
+    status: "pass",
+    detail: `${components.length} component(s); every root present, object ledger not built`,
+    components,
+  }
+}
+
+async function scanComponents(
+  copyRoot: string,
+  entries: Readonly<Record<string, ManifestEntry>>,
+  removal: readonly string[],
+  options: ContentsScanOptions,
+  ledger: "full" | "roots",
+): Promise<{
+  status: "pass" | "blocked" | "unknown"
+  detail: string
+  components: readonly (ComponentContents | ComponentRoots)[]
+}> {
   const run = options.run ?? defaultGitRun
   const stream = options.stream ?? defaultGitStream
   const bounds = options.bounds ?? DEFAULT_CONTENTS_BOUNDS
   const clock = options.clock ?? Date.now
-  const components: ComponentContents[] = []
+  const components: (ComponentContents | ComponentRoots)[] = []
   try {
     const sources =
       options.sources ??
@@ -862,6 +1044,7 @@ export async function scanContents(
           options.sources !== undefined || options.sourceMode === "complete-commit",
           options.refObservations,
           refObservationKey(copyRoot, source.gitDir ?? join(copyRoot, source.component)),
+          ledger,
         ),
       )
     }
@@ -881,10 +1064,5 @@ export async function scanContents(
       components,
     }
   }
-  const atRisk = components.reduce((total, entry) => total + entry.atRisk, 0)
-  return {
-    status: "pass",
-    detail: `${components.length} component(s); ${atRisk} at-risk OID(s) for gate 5 custody`,
-    components,
-  }
+  return { status: "pass", detail: "", components }
 }

@@ -60,6 +60,8 @@ function componentAt(gitDir: string, component = "vendor/dep"): ComponentContent
   return {
     component,
     gitDir,
+    ledger: "built",
+    rootsDigest: "0".repeat(64),
     effective: 0,
     independent: 0,
     atRisk: 0,
