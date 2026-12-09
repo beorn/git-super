@@ -28,7 +28,13 @@ import { tryAcquireFlock } from "@bearly/flock"
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { runCli } from "../src/cli.ts"
 import { retireRetainedBatchInChunks, type RetentionChunkOptions } from "../src/retention-chunks.ts"
+import { retireRetainedBatch } from "../src/retention-batch.ts"
 import { scanEstate } from "../src/retention-estate.ts"
+
+vi.mock("../src/retention-batch.ts", async (importOriginal) => {
+  const batch = await importOriginal<typeof import("../src/retention-batch.ts")>()
+  return { ...batch, retireRetainedBatch: vi.fn(batch.retireRetainedBatch) }
+})
 
 vi.mock("../src/retention-estate.ts", async (importOriginal) => {
   const estate = await importOriginal<typeof import("../src/retention-estate.ts")>()
@@ -255,6 +261,18 @@ describe("chunked retained retirement (#34127)", () => {
     } finally {
       rmSync(outside, { recursive: true, force: true })
     }
+  }, 120_000)
+
+  // #42533 (@cto c9569057 condition 1): an entry retired in a later chunk must never vouch for one an earlier chunk
+  // deletes, so every chunk, the report and the apply alike, excludes the whole run's entries from its witnesses.
+  it("hands every chunk the whole run's entries as stores that may not witness", async () => {
+    const config = options({ apply: false, chunkSize: 1 })
+    vi.mocked(retireRetainedBatch).mockClear()
+    const result = await retireRetainedBatchInChunks(config)
+    expect(result.examined).toBe(3)
+    const calls = vi.mocked(retireRetainedBatch).mock.calls
+    expect(calls.map(([batch]) => batch.entries)).toEqual(config.entries.map((entry) => [entry]))
+    for (const [batch] of calls) expect(batch.witnessExclusion).toEqual(config.entries)
   }, 120_000)
 
   it("the next run begins after the cursor and wraps, so a kept head cannot starve the tail", async () => {

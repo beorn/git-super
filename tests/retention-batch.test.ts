@@ -140,7 +140,17 @@ beforeEach(() => {
   rmSync(join(fixtureRoot, "graph-witness"), { recursive: true, force: true })
   // raw-delete-allow: the .retired fixtures this file creates under its own mkdtemp fixture root.
   rmSync(join(fixtureRoot, ".retired"), { recursive: true, force: true })
-  for (const name of ["owner-list-a", "owner-list-b", "store-a", "store-b", "store-x", "unreadable-registries"]) {
+  for (const name of [
+    "owner-list-a",
+    "owner-list-b",
+    "store-a",
+    "store-b",
+    "store-x",
+    "unreadable-registries",
+    // #42533: the cross-chunk exclusion case's lender and worktree.
+    "exclusion-lender.git",
+    "exclusion-witness-a",
+  ]) {
     rmSync(join(fixtureRoot, name), { recursive: true, force: true })
   }
 })
@@ -900,6 +910,56 @@ describe("retention retirement batch (#33010)", async () => {
       reused: fragments?.reused ?? 0,
     })
   }, 60_000)
+
+  // #42533 (@cto c9569057 condition 1): a chunked run retires its entries over several batches, and a copy retired in a
+  // later chunk must never be the witness that lets an earlier chunk delete another: both could go, each vouched for by
+  // the other. The run hands every batch all its entries, and a store inside any of them is dropped before the walk.
+  it("never takes a witness from inside an entry the run retires in another chunk", async () => {
+    // An unpublished commit in the copy's submodule, which a separate lender store holds on a branch: the lender is
+    // its only durable witness.
+    const worktree = join(fixtureRoot, "exclusion-witness-a")
+    const before = new Set(readdirSync(root))
+    expect(await runCli(["--repo", dirname(common), "worktree", "add", worktree, "HEAD"], sink(), sink())).toBe(0)
+    const submodule = join(worktree, "vendor", "dep")
+    const identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    execFileSync("git", ["-C", submodule, ...identity, "commit", "-q", "--allow-empty", "-m", "unpublished"], {
+      env: environment,
+    })
+    const lender = join(fixtureRoot, "exclusion-lender.git")
+    rmSync(lender, { recursive: true, force: true })
+    execFileSync("git", ["init", "-q", "--bare", lender], { env: environment })
+    // It mirrors the component's own repository, so nothing but the exclusion can refuse it.
+    execFileSync("git", ["-C", lender, "remote", "add", "origin", join(fixtureRoot, "dependency")], {
+      env: environment,
+    })
+    execFileSync("git", ["-C", submodule, "push", "-q", lender, "HEAD:refs/heads/kept"], { env: environment })
+    expect(
+      await runCli(["--repo", dirname(common), "worktree", "remove", worktree, "--retain", root], sink(), sink()),
+    ).toBe(0)
+    const entry = join(root, readdirSync(root).find((candidate) => !before.has(candidate)) as string)
+    const run = async (witnessExclusion?: readonly string[]) => {
+      const result = await retireRetainedBatch(
+        options({
+          entries: [entry],
+          apply: false,
+          proofDeadlineMs: 600_000,
+          clock: retainedUntil([entry]),
+          artifactDir: join(fixtureRoot, "artifacts", witnessExclusion === undefined ? "open" : "excluded"),
+          ...(witnessExclusion === undefined ? {} : { witnessExclusion }),
+        }),
+      )
+      const row = result.rows.find((candidate) => candidate.entry === entry)
+      return { row, walked: result.preliminaryFragments?.walked ?? 0 }
+    }
+    const open = await run()
+    expect(open.walked).toBeGreaterThan(0)
+    // The lender is a path this run retires in another chunk: it may not vouch for this entry.
+    const excluded = await run([entry, lender])
+    expect(open.row?.outcome, JSON.stringify(open.row)).toBe("would-retire")
+    expect(excluded.row?.outcome, JSON.stringify(excluded.row)).toBe("kept")
+    expect(excluded.row?.reason).toContain("gate 5 positive-custody")
+    expect(excluded.row?.reason).toContain("no durable witness")
+  }, 120_000)
 
   // 38234 (@cto 418fe620 condition 3): the memo key must not carry the entry's own removal set, or the shared index is
   // rebuilt once per entry and the class's "one walk per batch" claim is only stated, never enforced. Three witness
