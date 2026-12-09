@@ -99,6 +99,12 @@ Shows tracked, untracked and staged changes in the root and in every checked-out
 
 - `--index-file <absolute path>` is for Git hooks: it reads the index Git is about to commit. It applies to the root repository only; submodules use their own indexes. A relative or missing path is refused. JSON names the file in the root entry of `consultedRepositories`.
 - `--removal` returns a removal verdict: exit 0 clean, 1 dirty (records as JSON), 2 a submodule's state is unknown.
+- `--removal --stdin` checks many worktrees in one process: it reads absolute paths from stdin, one per line (NUL-terminated with `-z`), and writes one JSON line per path, in input order: `{path, exitCode, status, stderr}`. `exitCode`, `status` and `stderr` are exactly what `git super --repo <path> status --removal` would exit with, print and say. A path that cannot be read (not a worktree root, missing, or over the 30 s bound that covers all of that path's Git calls) gets `exitCode: 2`, no `status`, and the reason in `stderr`; the next path still runs. The command exits 0 unless the invocation itself is refused (`--stdin` without `--removal`, or with `--repo` or `--index-file`), which exits 2 and answers no path.
+
+  ```bash
+  printf '%s\n' /work/a /work/b | git super status --removal --stdin
+  ```
+
 - A retained component record has an optional `offRemote` explanation: `{record, reason}` uses the unchanged porcelain record and names its first blocker and cure. Human output prints the same reason on stderr.
 
 `status --json` always includes two arrays:

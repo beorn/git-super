@@ -14,7 +14,7 @@ import { afterEach, describe, expect, test } from "vitest"
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { runCli } from "../src/cli.ts"
-import { repositoryRoot, withGitTimeout } from "../src/git.ts"
+import { repositoryRoot, tryGit, withGitDeadline, withGitTimeout } from "../src/git.ts"
 import type { SuperStatusResult } from "../src/status.ts"
 import { inspectRemovalStatus } from "../src/worktree-removal.ts"
 import { advanceRepository, canonicalTmpdir, createProductFixture, git } from "./fixture.ts"
@@ -341,5 +341,144 @@ describe("bounded synchronous Git (tryGit timeout)", () => {
     const head = git(repo, "rev-parse", "HEAD")
     expect(repositoryRoot(repo)).toBe(repo)
     expect(head.length).toBe(40)
+  })
+})
+
+describe("status --removal --stdin (#39731: one process, many paths)", () => {
+  async function batch(
+    input: string,
+    args: readonly string[] = ["status", "--removal", "--stdin"],
+  ): Promise<{ code: number; lines: Record<string, unknown>[]; text: string }> {
+    const stdout = outputSink()
+    const stderr = outputSink()
+    const code = await runCli(args, stdout, stderr, false, undefined, async () => input)
+    const lines = stdout.output
+      .split("\n")
+      .filter((line) => line !== "")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+    return { code, lines, text: stderr.output }
+  }
+
+  async function single(path: string): Promise<{ code: number; stdout: string; stderr: string }> {
+    const stdout = outputSink()
+    const stderr = outputSink()
+    const code = await runCli(["--repo", path, "status", "--removal"], stdout, stderr)
+    return { code, stdout: stdout.output, stderr: stderr.output }
+  }
+
+  test("each line carries exactly the single-path verdict, and a bad path never stops the rest", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-removal-batch-"))
+    roots.push(root)
+    const clean = createProductFixture(join(root, "clean")).product
+    const dirty = createProductFixture(join(root, "dirty")).product
+    writeFileSync(join(dirty, "scratch.txt"), "agent work\n")
+    const unknown = createProductFixture(join(root, "unknown")).product
+    const child = join(unknown, "packages/alpha")
+    // raw-delete-allow: fixture checkout this test created, replaced by a symlink to force unknown submodule state.
+    rmSync(child, { recursive: true, force: true })
+    symlinkSync(join(root, "unknown/alpha"), child, "dir")
+    const inner = join(clean, "packages")
+    const missing = join(root, "missing")
+    const paths = [clean, missing, dirty, "relative/path", inner, unknown]
+
+    const { code, lines, text } = await batch(`${paths.join("\n")}\n`)
+
+    expect(code).toBe(0)
+    expect(text).toBe("")
+    expect(lines.map((line) => line.path)).toEqual(paths)
+    expect(lines.map((line) => line.exitCode)).toEqual([0, 2, 1, 2, 2, 2])
+    for (const [index, path] of paths.entries()) {
+      const line = lines[index] ?? {}
+      if (path === "relative/path") {
+        expect(line).toEqual({ path, exitCode: 2, stderr: expect.stringContaining("is not an absolute path") })
+        continue
+      }
+      // The single-path form, run on the same tree: same exit code, same JSON result, same stderr text.
+      const one = await single(path)
+      expect(line.exitCode, path).toBe(one.code)
+      expect(line.stderr, path).toBe(one.stderr)
+      if (one.stdout === "") expect(line).not.toHaveProperty("status")
+      else expect(line.status, path).toEqual(JSON.parse(one.stdout))
+    }
+    expect(String(lines[4]?.stderr)).toContain("is not a worktree root")
+  })
+
+  test("-z reads NUL-terminated paths", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-removal-batch-nul-"))
+    roots.push(root)
+    const product = createProductFixture(root).product
+    const { code, lines } = await batch(`${product}\0${product}\0`, ["status", "--removal", "--stdin", "-z"])
+    expect(code).toBe(0)
+    expect(lines.map((line) => [line.path, line.exitCode])).toEqual([
+      [product, 0],
+      [product, 0],
+    ])
+  })
+
+  test.each([
+    [["status", "--stdin"], /--stdin needs --removal/u],
+    [["--repo", "/tmp", "status", "--removal", "--stdin"], /drop --repo/u],
+    [["status", "--removal", "--stdin", "--index-file", "/tmp/index"], /cannot take --index-file/u],
+  ] as const)("a usage error exits 2 and answers no path: %j", async (args, message) => {
+    const { code, lines, text } = await batch("/tmp\n", args)
+    expect(code).toBe(2)
+    expect(lines).toEqual([])
+    expect(text).toMatch(message)
+  })
+
+  test("the executable reads its paths from real stdin", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-removal-batch-bin-"))
+    roots.push(root)
+    const product = createProductFixture(root).product
+    writeFileSync(join(product, "scratch.txt"), "agent work\n")
+    const child = Bun.spawn(
+      [process.execPath, join(import.meta.dirname, "../bin/git-super"), "status", "--removal", "--stdin"],
+      { cwd: root, stdin: new Blob([`${product}\n${join(root, "absent")}\n`]), stdout: "pipe", stderr: "pipe" },
+    )
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ])
+    expect(code, stderr).toBe(0)
+    const lines = stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { path: string; exitCode: number })
+    expect(lines.map((line) => [line.path, line.exitCode])).toEqual([
+      [product, 1],
+      [join(root, "absent"), 2],
+    ])
+  })
+})
+
+describe("one wall-clock bound across many Git calls (withGitDeadline)", () => {
+  test("the bound is shared: a later call gets only what is left, and none starts after it", () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-removal-deadline-"))
+    roots.push(root)
+    const shim = join(root, "bin")
+    mkdirSync(shim, { recursive: true })
+    // raw-delete-allow: fixture scratch this test created under tmpdir; removed by afterEach.
+    writeFileSync(join(shim, "git"), "#!/bin/sh\nexec sleep 1\n", { mode: 0o755 })
+    const priorPath = process.env.PATH
+    process.env.PATH = `${shim}:${priorPath ?? ""}`
+    try {
+      const started = Date.now()
+      // Each call alone fits the 1.6 s bound; the second gets only the remainder and is cut.
+      expect(() =>
+        withGitDeadline(1_600, () => {
+          tryGit(root, ["status"])
+          tryGit(root, ["status"])
+        }),
+      ).toThrow(/did not finish within \d+ms \(its 1600ms bound\)/u)
+      expect(Date.now() - started).toBeLessThan(5_000)
+      expect(() => withGitDeadline(1, () => (Bun.sleepSync(5), tryGit(root, ["status"])))).toThrow(
+        /not started: its 1ms bound has passed/u,
+      )
+      expect(() => withGitDeadline(0, () => undefined)).toThrow(/positive number/u)
+    } finally {
+      if (priorPath === undefined) delete process.env.PATH
+      else process.env.PATH = priorPath
+    }
   })
 })

@@ -128,8 +128,11 @@ export type GitResult = Readonly<{
   stderr: string
 }>
 
+/** One wall-clock bound shared by every Git child in a scope (#39731): `at` is its epoch-ms end, `boundMs` its length. */
+type GitDeadline = Readonly<{ at: number; boundMs: number }>
+
 const executionEnvironment = new AsyncLocalStorage<
-  Readonly<{ environment: NodeJS.ProcessEnv; objects?: GitObjectContext; timeoutMs?: number }>
+  Readonly<{ environment: NodeJS.ProcessEnv; objects?: GitObjectContext; timeoutMs?: number; deadline?: GitDeadline }>
 >()
 
 /** Internal custody scope: synchronous status shares the controlled private environment. */
@@ -137,12 +140,13 @@ export function withGitEnvironment<T>(environment: NodeJS.ProcessEnv, run: () =>
   if (objects !== undefined) validateGitObjectContext(objects)
   // A bounded scope established outside this one survives it: removal safety sets the timeout, then the
   // object-context scope is nested inside.
-  const timeoutMs = executionEnvironment.getStore()?.timeoutMs
+  const { timeoutMs, deadline } = executionEnvironment.getStore() ?? {}
   return executionEnvironment.run(
     {
       environment,
       ...(objects === undefined ? {} : { objects }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(deadline === undefined ? {} : { deadline }),
     },
     run,
   )
@@ -163,6 +167,29 @@ export function withGitTimeout<T>(timeoutMs: number | undefined, run: () => T): 
       environment: current?.environment ?? process.env,
       ...(current?.objects === undefined ? {} : { objects: current.objects }),
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(current?.deadline === undefined ? {} : { deadline: current.deadline }),
+    },
+    run,
+  )
+}
+
+/**
+ * Bound ALL the synchronous Git children launched inside `run` together, by wall clock (#39731): each child gets
+ * what is left of `boundMs`, and one that would start after it ran out fails at once. This keeps, per path, the
+ * bound one `status --removal` process had as a whole when its caller killed it at 30 s, now that one process
+ * answers many paths. A {@link withGitTimeout} inside it still applies; the smaller bound wins.
+ */
+export function withGitDeadline<T>(boundMs: number, run: () => T): T {
+  if (!Number.isFinite(boundMs) || boundMs <= 0) {
+    throw new Error(`git super: deadline must be a positive number of milliseconds, got ${String(boundMs)}`)
+  }
+  const current = executionEnvironment.getStore()
+  return executionEnvironment.run(
+    {
+      environment: current?.environment ?? process.env,
+      ...(current?.objects === undefined ? {} : { objects: current.objects }),
+      ...(current?.timeoutMs === undefined ? {} : { timeoutMs: current.timeoutMs }),
+      deadline: { at: Date.now() + boundMs, boundMs },
     },
     run,
   )
@@ -171,7 +198,19 @@ export function withGitTimeout<T>(timeoutMs: number | undefined, run: () => T): 
 export function tryGit(cwd: string, args: readonly string[], indexFile?: string, input?: string): GitResult {
   const env = cleanGitRepositoryEnvironment()
   if (indexFile !== undefined) env.GIT_INDEX_FILE = indexFile
-  const timeoutMs = executionEnvironment.getStore()?.timeoutMs
+  const store = executionEnvironment.getStore()
+  const deadline = store?.deadline
+  let timeoutMs = store?.timeoutMs
+  if (deadline !== undefined) {
+    const remaining = deadline.at - Date.now()
+    if (remaining <= 0) {
+      throw new Error(
+        `failed to run git in ${cwd}: git ${args.join(" ")} not started: its ${deadline.boundMs}ms bound has passed`,
+      )
+    }
+    // spawnSync reads 0 as "no timeout": a remainder rounds up to at least 1 ms.
+    timeoutMs = Math.min(timeoutMs ?? Number.POSITIVE_INFINITY, Math.max(1, Math.ceil(remaining)))
+  }
   const result = spawnNativeGitSync("git", ["-C", cwd, ...args], {
     encoding: "utf8",
     env,
@@ -185,7 +224,7 @@ export function tryGit(cwd: string, args: readonly string[], indexFile?: string,
     const detail =
       timeoutMs === undefined
         ? result.error.message
-        : `git ${args.join(" ")} did not finish within ${timeoutMs}ms: ${result.error.message}`
+        : `git ${args.join(" ")} did not finish within ${timeoutMs}ms${deadline === undefined ? "" : ` (its ${deadline.boundMs}ms bound)`}: ${result.error.message}`
     throw new Error(`failed to run git in ${cwd}: ${detail}`)
   }
   return {
