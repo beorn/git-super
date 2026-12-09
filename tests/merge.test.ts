@@ -881,8 +881,10 @@ describe("git super merge", () => {
         )
       }
     },
-    // Real Git setup and two printed repair rounds exceeded 5s on CI (5.248s).
-    10_000,
+    // A hang backstop, not the subject: real Git setup, four merges and two
+    // printed repair rounds (each spawning the CLI) took 6-8 s at host load
+    // ~85 and 14.7 s at load 107, spread over every phase with no stall.
+    60_000,
   )
 
   /**
@@ -7005,9 +7007,16 @@ describe("git super merge — each phase reports how long it took (25303 tier 2)
     advanceRepository(fixture.alpha, "alpha.ts", "export const alpha = 'slow'\n")
     const candidate = candidateWithRootChange(fixture, "candidate-steps-slow")
     const local = createLocalGitProcess()
+    // The step clock reads a virtual clock that only the slowed merge-tree
+    // advances, so a loaded host's real Git time lands on no step and the
+    // attribution is exact: under load 55-114 a real 400 ms sleep let "plan"
+    // reach 438 ms of genuine work and fail the neighbour bound.
+    let virtualMs = 0
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => virtualMs)
+    onTestFinished(() => clock.mockRestore())
     const slowed: GitProcess = {
-      run: async (request) => {
-        if (request.args.includes("merge-tree")) await new Promise((resolve) => setTimeout(resolve, 400))
+      run: (request) => {
+        if (request.args.includes("merge-tree")) virtualMs += 400
         return local.run(request)
       },
     }
@@ -7018,7 +7027,7 @@ describe("git super merge — each phase reports how long it took (25303 tier 2)
     const mergeTree = result.steps?.find((step) => step.name === "merge-tree")
     expect(mergeTree?.ms).toBeGreaterThanOrEqual(400)
     for (const step of result.steps ?? []) {
-      if (step.name !== "merge-tree") expect(step.ms, step.name).toBeLessThan(400)
+      if (step.name !== "merge-tree") expect(step.ms, step.name).toBe(0)
     }
     expectCovers(result.steps, wall)
   })

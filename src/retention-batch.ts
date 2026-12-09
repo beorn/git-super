@@ -1409,7 +1409,14 @@ export async function retireRetainedBatch(
           break
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
-          if (!/writer lease \S+ is held;/u.test(message) || monotonic() + delay >= waitUntil) throw error
+          const held = /writer lease (\S+) is held;/u.exec(message)
+          if (held === null || monotonic() + delay >= waitUntil) throw error
+          // The wait can last minutes: say it is waiting, and on what, when it starts rather than only once it ends.
+          if (waits === 0) {
+            report(
+              `retention: owner writer lease ${String(held[1])} is held; waiting up to ${String(Math.round(waitUntil - waitStarted))} ms for it before the window`,
+            )
+          }
           waits += 1
           commonLease?.release()
           commonLease = null
