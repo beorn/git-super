@@ -16,7 +16,14 @@ import { createLocalGitProcess } from "../src/process.ts"
 import { runCli } from "../src/cli.ts"
 import { superWorktreeRemove } from "../src/worktree-remove.ts"
 import type { WorktreeRemovalProof } from "../src/worktree-removal.ts"
-import { addNestedAlphaSubmodule, canonicalTmpdir, createProductFixture, git } from "./fixture.ts"
+import {
+  addNestedAlphaSubmodule,
+  canonicalTmpdir,
+  createProductFixture,
+  git,
+  retainRoot,
+  retainedEntries,
+} from "./fixture.ts"
 
 vi.mock("removely", async (original) => ({
   ...(await original<typeof import("removely")>()),
@@ -140,7 +147,7 @@ describe("#37579 nested component worktree outside the removed parent", () => {
       await expect(
         store.remove(target, {
           retention: {
-            root: join(root, "retained"),
+            root: retainRoot(root),
             report: (result) => {
               proof = result
             },
@@ -153,7 +160,7 @@ describe("#37579 nested component worktree outside the removed parent", () => {
       ])
       expect(existsSync(join(target, ".git"))).toBe(true)
       expect(existsSync(join(external, ".git"))).toBe(true)
-      expect(existsSync(join(root, "retained"))).toBe(false)
+      expect(retainedEntries(retainRoot(root))).toEqual([])
     } finally {
       // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root.
       await rm(root, { recursive: true, force: true })
@@ -190,7 +197,7 @@ describe("#37579 nested component worktree outside the removed parent", () => {
       let proof: WorktreeRemovalProof | undefined
       await store.remove(target, {
         retention: {
-          root: join(root, "retained"),
+          root: retainRoot(root),
           report: (result) => {
             proof = result
           },
@@ -220,7 +227,7 @@ describe("#37579 nested component worktree outside the removed parent", () => {
     try {
       const { fixture, target, external } = nestedFixture(root)
       vi.mocked(inspectPathHolderCensus).mockRejectedValue(new Error("procfs unavailable"))
-      const result = await superWorktreeRemove({ repo: fixture.product, path: target, retain: join(root, "retained") })
+      const result = await superWorktreeRemove({ repo: fixture.product, path: target, retain: retainRoot(root) })
       expect(result).toMatchObject({
         detail: { message: expect.stringContaining(`${external}: census incomplete (procfs unavailable)`) },
         proof: { nestedCheckouts: [{ path: external, disposition: "refused", holders: [] }] },
@@ -240,7 +247,7 @@ describe("#37579 nested component worktree outside the removed parent", () => {
       const result = await superWorktreeRemove({
         repo: fixture.product,
         path: target,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         checkStagedWorktree: async () => ({ ok: false, reason: "injected staged custody failure" }),
       })
       expect(result).toMatchObject({
@@ -402,7 +409,7 @@ describe("#37579 nested component worktree outside the removed parent", () => {
         },
       }
       const err = { ...out, output: "" }
-      const retained = join(root, "retained")
+      const retained = retainRoot(root)
       const code = await runCli(
         ["--repo", fixture.product, "worktree", "remove", target, "--retain", retained, "--dry-run"],
         out,
@@ -413,7 +420,7 @@ describe("#37579 nested component worktree outside the removed parent", () => {
       expect(err.output).not.toContain("removed (clean, contained)")
       expect(existsSync(target)).toBe(true)
       expect(existsSync(join(external, ".git"))).toBe(true)
-      expect(existsSync(retained)).toBe(false)
+      expect(retainedEntries(retained)).toEqual([])
     } finally {
       // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root
       await rm(root, { recursive: true, force: true })

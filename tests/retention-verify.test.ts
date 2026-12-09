@@ -59,6 +59,7 @@ import {
 } from "../src/retention-verify.ts"
 import { canonicalProspectivePath, type ManifestEntry } from "../src/worktree-removal.ts"
 import { auditRetainedEntry, proofFacts } from "../src/retention-remove.ts"
+import { retainRoot } from "./fixture.ts"
 
 /** The shared, real-writer fixture and the pristine snapshot used to restore it in place. */
 let fixtureRoot: string | undefined
@@ -114,7 +115,7 @@ beforeAll(async () => {
   git(product, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", dependency, "vendor/dep"])
   git(product, ["commit", "-q", "-m", "add vendor/dep"])
   const worktree = join(fixtureRoot, "candidate")
-  const root = join(fixtureRoot, "retained")
+  const root = retainRoot(fixtureRoot)
   expect(await runCli(["--repo", product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink())).toBe(0)
   expect(
     await runCli(

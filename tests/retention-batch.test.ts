@@ -43,6 +43,7 @@ import {
 import { defaultGitRun, defaultGitStream, type GitRun, type GitStreamFactory } from "../src/retention-contents.ts"
 import { scanEstate } from "../src/retention-estate.ts"
 import { inspectRetainedEntryInBatch } from "../src/retention-verify.ts"
+import { retainRoot } from "./fixture.ts"
 
 // A pass-through spy: every test still runs the real verifier; the #35047 deadline row reads its call options.
 vi.mock("../src/retention-verify.ts", async (importOriginal) => {
@@ -97,7 +98,7 @@ beforeAll(async () => {
   git(product, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", dependency, "vendor/dep"])
   git(product, ["commit", "-q", "-m", "add vendor/dep"])
   common = join(product, ".git")
-  root = join(fixtureRoot, "retained")
+  root = retainRoot(fixtureRoot)
   for (const name of ["one", "two", "three"]) {
     const worktree = join(fixtureRoot, name)
     expect(await runCli(["--repo", product, "worktree", "add", worktree, "HEAD"], sink(), sink())).toBe(0)
@@ -185,7 +186,7 @@ function options(extra: Partial<RetentionBatchOptions> = {}): RetentionBatchOpti
 
 /** Seal the cross-entry loan through the real retention writer, rather than editing a certified copy. */
 async function linkedBatch(): Promise<RetentionBatchOptions> {
-  const batchRoot = join(common, "modules", "retained-batch")
+  const batchRoot = retainRoot(join(common, "modules"), "retained-batch")
   const lenderCheckout = join(fixtureRoot, "linked-lender")
   const checkout = join(fixtureRoot, "linked-borrower")
   const product = dirname(common)

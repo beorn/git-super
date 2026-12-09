@@ -41,7 +41,7 @@ import {
   metadataFileDigest,
   type WorktreeRemovalProof,
 } from "../src/worktree-removal.ts"
-import { canonicalTmpdir, createRepository, git as gitCwd } from "./fixture.ts"
+import { canonicalTmpdir, createRepository, git as gitCwd, retainRoot } from "./fixture.ts"
 import { runCli } from "../src/cli.ts"
 import { acquireExclusive } from "../src/exclusive.ts"
 import { rebuildRetainedCopyProof as readPublicRetainedProof } from "../src/index.ts"
@@ -238,7 +238,7 @@ it("exposes native removal head and createdAt under the consumer field names (30
   gitCwd(product, "commit", "-q", "-m", "add vendor/dep")
   const head = gitCwd(product, "rev-parse", "HEAD")
   const worktree = join(root, "candidate")
-  const retainedRoot = join(root, "retained")
+  const retainedRoot = retainRoot(root)
   expect(await runCli(["--repo", product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink())).toBe(0)
   let captured: WorktreeRemovalProof | undefined
   const store = createLocalGitWorktreeStore({ repo: product })
@@ -518,7 +518,7 @@ describe("compactRetainedModules", () => {
     gitCwd(product, "-c", "protocol.file.allow=always", "submodule", "add", "-q", dependency, "vendor/dep")
     gitCwd(product, "commit", "-q", "-m", "add vendor/dep")
     const worktree = join(root, "candidate")
-    const retainedRoot = join(root, "retained")
+    const retainedRoot = retainRoot(root)
     expect(await runCli(["--repo", product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink())).toBe(0)
     const moduleGitDir = gitCwd(join(worktree, "vendor/dep"), "rev-parse", "--absolute-git-dir")
     addLooseRemotes(moduleGitDir, 8)
@@ -566,7 +566,7 @@ describe("compactRetainedModules", () => {
     gitCwd(product, "-c", "protocol.file.allow=always", "submodule", "add", "-q", dependency, "vendor/dep")
     gitCwd(product, "commit", "-q", "-m", "add vendor/dep")
     const worktree = join(root, "candidate")
-    const retainedRoot = join(root, "retained")
+    const retainedRoot = retainRoot(root)
     expect(await runCli(["--repo", product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink())).toBe(0)
     const moduleGitDir = gitCwd(join(worktree, "vendor/dep"), "rev-parse", "--absolute-git-dir")
     addLooseRemotes(moduleGitDir, 8)
@@ -615,7 +615,7 @@ describe("compactRetainedModules", () => {
     gitCwd(product, "-c", "protocol.file.allow=always", "submodule", "add", "-q", dependency, "vendor/dep")
     gitCwd(product, "commit", "-q", "-m", "add vendor/dep")
     const worktree = join(root, "candidate")
-    const retainedRoot = join(root, "retained")
+    const retainedRoot = retainRoot(root)
     expect(await runCli(["--repo", product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink())).toBe(0)
     const moduleGitDir = gitCwd(join(worktree, "vendor/dep"), "rev-parse", "--absolute-git-dir")
     addLooseRemotes(moduleGitDir, 8)
@@ -823,7 +823,7 @@ describe("compactRetainedRoot (C3 existing stock)", () => {
     gitCwd(product, "-c", "protocol.file.allow=always", "submodule", "add", "-q", dependency, "vendor/dep")
     gitCwd(product, "commit", "-q", "-m", "add vendor/dep")
     const worktree = join(scratch, "candidate")
-    const retainedRoot = join(scratch, "retained")
+    const retainedRoot = retainRoot(scratch)
     expect(await runCli(["--repo", product, "worktree", "add", worktree, "HEAD"], outputSink(), outputSink())).toBe(0)
     addLooseRemotes(gitCwd(join(worktree, "vendor/dep"), "rev-parse", "--absolute-git-dir"), 8)
     expect(
@@ -1076,7 +1076,7 @@ describe("compactRetainedRoot (C3 existing stock)", () => {
     // child whose first gitdir is compacted before its second fails (CTO 6de5bcf7). The three-children
     // row above covers the cross-entry stop; its stopped child never changed, so it cannot prove this.
     const { root, entry, gitDir, nested } = await buildSyntheticEntry()
-    const retainedRoot = join(root, "retained")
+    const retainedRoot = retainRoot(root)
     const sibling = await buildRetainedEntry(retainedRoot, "z-sibling")
     expect(existsSync(join(gitDir, "logs/refs/remotes"))).toBe(true)
     expect(existsSync(join(nested, "logs/refs/remotes"))).toBe(true)
@@ -1238,8 +1238,8 @@ describe("retention enrollment", () => {
     const repo = join(scratch, "repo")
     createRepository(repo, "file.ts", "export const n = 1\n")
     const common = join(repo, ".git")
-    const root = join(scratch, "retained")
-    mkdirSync(root)
+    const root = retainRoot(scratch)
+    mkdirSync(root, { recursive: true })
     const first = await buildRetainedEntry(root, "a-linked")
     const second = await buildRetainedEntry(root, "b-linked")
     const lender = join(common, "worktrees/lender/modules/dep/objects")
@@ -1287,8 +1287,8 @@ describe("retention enrollment", () => {
     const repo = join(scratch, "repo")
     createRepository(repo, "file.ts", "export const n = 1\n")
     const common = join(repo, ".git")
-    const root = join(scratch, "retained")
-    mkdirSync(root)
+    const root = retainRoot(scratch)
+    mkdirSync(root, { recursive: true })
     const child = await buildRetainedEntry(root, "child")
     const lender = join(common, "worktrees/lender/modules/dep/objects")
     mkdirSync(join(lender, "info"), { recursive: true })
@@ -1369,8 +1369,8 @@ describe("retention enrollment", () => {
     const repo = join(scratch, "repo")
     createRepository(repo, "file.ts", "export const n = 1\n")
     const common = join(repo, ".git")
-    const root = join(scratch, "retained")
-    mkdirSync(root)
+    const root = retainRoot(scratch)
+    mkdirSync(root, { recursive: true })
     const linked = await buildRetainedEntry(root, "linked")
     await buildRetainedEntry(root, "durable")
     const lender = join(common, "worktrees/lender/modules/dep/objects")
@@ -1440,8 +1440,8 @@ describe("retention enrollment", () => {
     const repo = join(scratch, "repo")
     createRepository(repo, "file.ts", "export const n = 1\n")
     const common = join(repo, ".git")
-    const root = join(scratch, "retained")
-    mkdirSync(root)
+    const root = retainRoot(scratch)
+    mkdirSync(root, { recursive: true })
     const child = await buildRetainedEntry(root, "child")
     const originalCheckout = join(common, "worktrees", "owner")
     const originalModules = join(originalCheckout, "modules")
@@ -1491,8 +1491,8 @@ describe("retention enrollment", () => {
   ] as const)("refuses %s without guessing a runtime proof", async (shape) => {
     const scratch = mkdtempSync(join(canonicalTmpdir(), "git-super-enroll-identity-"))
     roots.push(scratch)
-    const root = join(scratch, "retained")
-    mkdirSync(root)
+    const root = retainRoot(scratch)
+    mkdirSync(root, { recursive: true })
     const { entry } = await buildRetainedEntry(root, "child")
     if (shape === "incoherent-pair") {
       writeStoredProof(entry, { ...storedProof(entry), manifest: join(scratch, "foreign/child/manifest.json") })
@@ -1582,8 +1582,8 @@ describe("retention enrollment", () => {
     const repo = join(scratch, "repo")
     createRepository(repo, "file.ts", "export const n = 1\n")
     const common = join(repo, ".git")
-    const root = join(scratch, "retained")
-    mkdirSync(root)
+    const root = retainRoot(scratch)
+    mkdirSync(root, { recursive: true })
     const linked = await buildRetainedEntry(root, "legacy-linked")
     const independent = await buildRetainedEntry(root, "legacy-independent")
     const linkedProof = storedProof(linked.entry)
@@ -1650,8 +1650,8 @@ describe("retention enrollment", () => {
     const repo = join(scratch, "repo")
     createRepository(repo, "file.ts", "export const n = 1\n")
     const common = join(repo, ".git")
-    const root = join(scratch, "retained")
-    mkdirSync(root)
+    const root = retainRoot(scratch)
+    mkdirSync(root, { recursive: true })
     const modern = await buildRetainedEntry(root, "a-modern")
     const legacy = await buildRetainedEntry(root, "b-legacy")
     writeStoredProof(modern.entry, {
@@ -1707,8 +1707,8 @@ describe("retention enrollment", () => {
     const repo = join(scratch, "repo")
     createRepository(repo, "file.ts", "x\n")
     const common = join(repo, ".git")
-    const root = join(scratch, "retained")
-    mkdirSync(root)
+    const root = retainRoot(scratch)
+    mkdirSync(root, { recursive: true })
     const entry = await buildRetainedEntry(root, "modern")
     const proof = { ...storedProof(entry.entry), ...partial }
     if (!("entries" in partial)) delete (proof as Record<string, unknown>).entries
@@ -1738,8 +1738,8 @@ describe("retention enrollment", () => {
     const repo = join(scratch, "repo")
     createRepository(repo, "file.ts", "x\n")
     const common = join(repo, ".git"),
-      root = join(scratch, "retained")
-    mkdirSync(root)
+      root = retainRoot(scratch)
+    mkdirSync(root, { recursive: true })
     mkdirSync(join(root, "missing-proof"))
     const args = ["--repo", repo, "--json", "worktree", "retention", "enroll", "--root", root, "--common", common]
     const stdout = outputSink(),
@@ -1791,8 +1791,8 @@ describe("retention enrollment", () => {
     const repo = join(scratch, "repo")
     createRepository(repo, "file.ts", "x\n")
     const common = join(repo, ".git")
-    const root = join(scratch, "retained")
-    mkdirSync(root)
+    const root = retainRoot(scratch)
+    mkdirSync(root, { recursive: true })
     for (let i = 0; i < 10000; i++) mkdirSync(join(root, `entry-${i}`))
     const stdout = outputSink()
     expect(

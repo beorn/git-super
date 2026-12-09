@@ -35,7 +35,14 @@ import {
   retainWorktreeModules,
 } from "../src/worktree-removal.ts"
 import { shellQuote } from "../src/shell-command.ts"
-import { addNestedAlphaSubmodule, advanceRepository, canonicalTmpdir, createProductFixture, git } from "./fixture.ts"
+import {
+  addNestedAlphaSubmodule,
+  advanceRepository,
+  canonicalTmpdir,
+  createProductFixture,
+  git,
+  retainRoot,
+} from "./fixture.ts"
 
 const roots: string[] = []
 // Binding-only fixture: sandbox stop truth is proved separately by its native lifecycle tests.
@@ -254,7 +261,7 @@ it("refuses retirement without a unit stop certificate", async () => {
     destination,
   })
   if (projected.projection === undefined) throw new Error(JSON.stringify(projected.detail))
-  const retired = await GitSuper.retirePrivateGitProjection(projected.projection, join(root, "retained"))
+  const retired = await GitSuper.retirePrivateGitProjection(projected.projection, retainRoot(root))
   expect(retired.state, "retirement accepted an absent unit stop certificate").toBe("failed")
   expect(retired.detail?.message).toContain("stop certificate")
   expect(existsSync(destination)).toBe(true)
@@ -293,7 +300,7 @@ it("refuses malformed, mismatched and stale stop certificates without removing n
     // Exercise malformed durable input deliberately at the public JSON boundary.
     const result = await GitSuper.retirePrivateGitProjection(
       projection,
-      join(root, "retained"),
+      retainRoot(root),
       input as GitSuper.PrivateGitStopCertificate,
     )
     expect(result.state, JSON.stringify(result)).toBe("failed")
@@ -303,7 +310,7 @@ it("refuses malformed, mismatched and stale stop certificates without removing n
   const { createdAt: _createdAt, ...oldRecord } = projection
   const old = await GitSuper.retirePrivateGitProjection(
     oldRecord as GitSuper.PrivateGitProjection,
-    join(root, "retained"),
+    retainRoot(root),
     certificate,
   )
   expect(old.state).toBe("failed")
@@ -358,7 +365,7 @@ it("does not execute configuration changed by another process after preflight", 
   try {
     const [ready] = await once(contender.stdout, "data")
     expect(String(ready)).toContain("ready")
-    const retained = await GitSuper.retainPrivateGitProjection(projected.projection, join(root, "retained"))
+    const retained = await GitSuper.retainPrivateGitProjection(projected.projection, retainRoot(root))
     await ended
     expect(existsSync(raced), "the native contender did not reach the custody window").toBe(true)
     expect(existsSync(marker), "host custody executed configuration changed after preflight").toBe(false)
@@ -406,7 +413,7 @@ it("refuses seat-configured native Git helpers before host custody can execute t
       git(repository.checkout, "status", "--porcelain")
       expect(existsSync(marker), `${repository.path}: ${mode} native positive control`).toBe(true)
       unlinkSync(marker)
-      const retained = await GitSuper.retainPrivateGitProjection(projected.projection, join(root, "retained"))
+      const retained = await GitSuper.retainPrivateGitProjection(projected.projection, retainRoot(root))
       expect(existsSync(marker), `${repository.path}: host custody executed ${mode} helper configuration`).toBe(false)
       expect(retained.state).toBe("failed")
       expect(retained.detail?.message).toContain("config")
@@ -453,7 +460,7 @@ it.each(["unknown-store", "unknown-hook"] as const)(
     }
     expect(existsSync(marker), `${kind}: native helper positive control`).toBe(true)
     unlinkSync(marker)
-    const retained = await GitSuper.retainPrivateGitProjection(projected.projection, join(root, "retained"))
+    const retained = await GitSuper.retainPrivateGitProjection(projected.projection, retainRoot(root))
     expect(retained.state, JSON.stringify(retained)).toBe("failed")
     expect(retained.detail?.message).toContain(kind === "unknown-store" ? "config" : "metadata")
     expect(existsSync(marker), `${kind}: host custody executed an undeclared helper`).toBe(false)
@@ -482,7 +489,7 @@ it("refuses to retain when the root's native common directory itself borrows obj
   const donor = join(fixture.product, ".git/modules/packages/alpha/objects")
   expect(projected.projection.mounts.some((mount) => mount.mode === "ro" && mount.source === donor)).toBe(true)
   writeFileSync(join(fixture.product, ".git/objects/info/alternates"), `${donor}\n`)
-  const retained = await GitSuper.retainPrivateGitProjection(projected.projection, join(root, "retained"))
+  const retained = await GitSuper.retainPrivateGitProjection(projected.projection, retainRoot(root))
   expect(retained.state, JSON.stringify(retained)).toBe("failed")
   expect(retained.detail?.message).toContain(
     "native common directory, which holds only while that common borrows no objects",
@@ -573,7 +580,10 @@ it.each([
         git(privateChild, "update-ref", "--create-reflog", "refs/heads/reflog-only", donorOnly)
         git(privateChild, "update-ref", "refs/heads/reflog-only", selected)
       }
-      const retained = await GitSuper.retainPrivateGitProjection(projected.projection, join(root, "retained-seat"))
+      const retained = await GitSuper.retainPrivateGitProjection(
+        projected.projection,
+        retainRoot(root, "retained-seat"),
+      )
       expect(retained.state, JSON.stringify(retained.detail)).toBe("updated")
       if (retained.manifest === undefined) throw new Error("retention omitted its dependency manifest")
       const proof = JSON.parse(readFileSync(retained.manifest, "utf8")) as {
@@ -615,7 +625,7 @@ it.each([
         const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true)
         try {
           await store.remove(source, {
-            retention: { root: join(root, "retained-donor"), report: () => {} },
+            retention: { root: retainRoot(root, "retained-donor"), report: () => {} },
             excludedSubmodules,
           })
           expect(stderr.mock.calls.map(([line]) => String(line)).join("")).toContain("dropped registry entry")
@@ -717,7 +727,7 @@ it.each([
         const removal = () =>
           store.remove(source, {
             retention: {
-              root: join(root, "retained-donor"),
+              root: retainRoot(root, "retained-donor"),
               report: (removed) => expect(existsSync(retainedManifestOf(removed))).toBe(true),
             },
             excludedSubmodules,
@@ -873,7 +883,7 @@ it("keeps the original when another process writes after custody proof publicati
           destination,
           destination,
           {
-            root: join(root, "retained"),
+            root: retainRoot(root),
             report: (proof) => {
               manifestPath = retainedManifestOf(proof)
               const writer = spawnSync(
@@ -956,7 +966,7 @@ it("isolates native root and nested-child authoring and retires from a durable r
   expect(readFileSync(join(fixture.product, ".git", "config"), "utf8")).toBe(sourceConfig)
 
   // Retirement must preserve originals when native state or a live kernel lease makes proof unsafe.
-  const retentionRoot = join(root, "retained")
+  const retentionRoot = retainRoot(root)
   const stopCertificate = certificateFor(projection)
   const dirtyPath = join(destination, "uncommitted.ts")
   writeFileSync(dirtyPath, "uncommitted work\n")

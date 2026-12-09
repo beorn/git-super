@@ -25,6 +25,7 @@ import { acquireExclusive, DEFAULT_MUTATION_LOCK_WAIT_MS, type WriterLock } from
 import {
   acquireRemovalWriterLeases,
   assertExcludedRemovalCustody,
+  assertRetainRoot,
   inspectRemovalStatusWithGit,
   prepareRemovalBorrowers,
   prepareWorktreeModulesRetention,
@@ -2013,6 +2014,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       const execution = { signal: options.signal, remainingMs: options.remainingMs }
       checkRemovalExecution(execution)
       await assertRemovalRoot(path)
+      if (removeOptions.retention !== undefined) assertRetainRoot(removeOptions.retention.root)
       if (removeOptions.componentCustody !== undefined && removeOptions.retention === undefined) {
         throw new Error("component custody requires the existing retention proof on worktree removal")
       }
@@ -3320,6 +3322,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       retention?: WorktreeRetention,
       adminRecovery?: AdminRecovery,
     ): Promise<void> {
+      if (retention !== undefined) assertRetainRoot(retention.root)
       if (adminRecovery !== undefined) {
         if (retention !== undefined) throw new Error("admin repair cannot also retire the worktree's module stores")
         const apply = adminRecovery.apply === true

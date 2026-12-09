@@ -20,6 +20,7 @@ import {
   createProductFixture,
   createRepository,
   git,
+  retainRoot,
 } from "./fixture.ts"
 
 const REF = "refs/heads/wip/preserve-test"
@@ -40,7 +41,7 @@ async function linkedWithSubmodules() {
   const store = createLocalGitWorktreeStore({ repo: fixture.product })
   await store.add({ kind: "detached", path: linked, ref: "HEAD" })
   git(linked, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
-  return { root, fixture, linked, alpha: join(linked, "packages/alpha"), retain: join(root, "retained") }
+  return { root, fixture, linked, alpha: join(linked, "packages/alpha"), retain: retainRoot(root) }
 }
 
 describe("git-super worktree remove --preserved admits dirt only against a ref in that store (29073)", () => {
@@ -155,7 +156,7 @@ describe("git-super worktree remove --preserved admits dirt only against a ref i
       const result = await superWorktreeRemove({
         repo,
         path: linked,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         preserved: [REF],
       })
 
@@ -342,7 +343,7 @@ describe("git-super worktree remove admits a clean component store proven on its
       const result = await superWorktreeRemove({
         repo: fixture.product,
         path: linked,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         preserved: [],
       })
 
@@ -395,7 +396,7 @@ describe("git-super worktree remove admits a clean component store proven on its
       const result = await superWorktreeRemove({
         repo: fixture.product,
         path: linked,
-        retain: join(root, "retained"),
+        retain: retainRoot(root),
         preserved: [],
       })
 

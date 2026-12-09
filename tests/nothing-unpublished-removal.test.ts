@@ -14,7 +14,7 @@ import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { createLocalGitWorktreeStore } from "../src/worktree.ts"
 import type { WorktreeRemovalProof } from "../src/worktree-removal.ts"
-import { canonicalTmpdir, createRepository, git } from "./fixture.ts"
+import { canonicalTmpdir, createRepository, git, retainRoot, retainedEntries } from "./fixture.ts"
 
 /** A product repo whose `main` is pushed to a local bare remote, so remote-tracking refs are real evidence. */
 function repoWithRemote(root: string): { repo: string; remote: string } {
@@ -49,7 +49,7 @@ describe("worktree remove --retain with the nothing-unpublished predicate (#3819
       const { repo } = repoWithRemote(root)
       const linked = join(root, "env")
       git(repo, "worktree", "add", "-q", "-b", "dev", linked, "main")
-      const retentionRoot = join(root, "retained")
+      const retentionRoot = retainRoot(root)
       const lines: string[] = []
       // The report stream is the operator's only view of the verdict, so the skip has to name it.
       const store = createLocalGitWorktreeStore({ repo, report: (line) => void lines.push(line) })
@@ -66,7 +66,7 @@ describe("worktree remove --retain with the nothing-unpublished predicate (#3819
       expect(proof.retention.provedBy).toContain("refs/remotes/origin/main")
       expect(proof.retention.reason).toContain("refs/remotes/origin/main")
       // No copy anywhere: the estate did not grow by one entry for an environment holding nothing unique.
-      expect(existsSync(retentionRoot)).toBe(false)
+      expect(retainedEntries(retentionRoot)).toEqual([])
       expect(existsSync(linked)).toBe(false)
     } finally {
       await rm(root, { recursive: true, force: true })
@@ -82,7 +82,7 @@ describe("worktree remove --retain with the nothing-unpublished predicate (#3819
       writeFileSync(join(linked, "local.ts"), "export const local = 1\n")
       git(linked, "add", "local.ts")
       git(linked, "commit", "-q", "-m", "local only")
-      const retentionRoot = join(root, "retained")
+      const retentionRoot = retainRoot(root)
       const { proof } = await removeWithRetention(repo, linked, retentionRoot)
       expect(proof.retention?.kind).toBe("retained")
       const entries = readdirSync(retentionRoot)
@@ -100,7 +100,7 @@ describe("worktree remove --retain with the nothing-unpublished predicate (#3819
       const linked = join(root, "env")
       git(repo, "worktree", "add", "-q", "-b", "dev", linked, "main")
       writeFileSync(join(linked, "uncommitted.ts"), "export const local = 1\n")
-      const retentionRoot = join(root, "retained")
+      const retentionRoot = retainRoot(root)
       const store = createLocalGitWorktreeStore({ repo })
       const proofs: WorktreeRemovalProof[] = []
       // Retention's own dirty-store gate refuses this; what the predicate must NOT do is answer `published` and let
@@ -124,7 +124,7 @@ describe("worktree remove --retain with the nothing-unpublished predicate (#3819
       createRepository(repo, "product.ts", "export const product = 1\n")
       const linked = join(root, "env")
       git(repo, "worktree", "add", "-q", "-b", "dev", linked, "main")
-      const { proof } = await removeWithRetention(repo, linked, join(root, "retained"))
+      const { proof } = await removeWithRetention(repo, linked, retainRoot(root))
       // No remote-tracking refs: unknown, never "nothing to keep".
       expect(proof.retention?.kind).toBe("retained")
     } finally {
@@ -171,7 +171,7 @@ describe("worktree remove --retain makes no network access when the route is loc
       const store = createLocalGitWorktreeStore({ repo, env })
       await store.remove(linked, {
         localOnly: true,
-        retention: { root: join(root, "retained"), report: (proof) => void proofs.push(proof) },
+        retention: { root: retainRoot(root), report: (proof) => void proofs.push(proof) },
       })
       expect(transportCalls(calls())).toEqual([])
       const proof = proofs[0] as WorktreeRemovalProof
@@ -193,7 +193,7 @@ describe("worktree remove --retain makes no network access when the route is loc
       const store = createLocalGitWorktreeStore({ repo, env })
       await store.remove(linked, {
         dryRun: true,
-        retention: { root: join(root, "retained"), report: () => undefined },
+        retention: { root: retainRoot(root), report: () => undefined },
       })
       expect(transportCalls(calls())).toEqual([])
       expect(existsSync(linked)).toBe(true)
@@ -216,7 +216,7 @@ describe("worktree remove --retain makes no network access when the route is loc
         store.remove(linked, {
           localOnly: true,
           componentCustody: { primaryRoot: repo, targetBranch: "main" },
-          retention: { root: join(root, "retained"), report: () => undefined },
+          retention: { root: retainRoot(root), report: () => undefined },
         }),
       ).rejects.toThrow(/cannot also ask for component custody/)
       expect(calls()).toEqual([])
@@ -240,7 +240,7 @@ describe("worktree remove --retain makes no network access when the route is loc
         store.remove(linked, {
           dryRun: true,
           componentCustody: { primaryRoot: repo, targetBranch: "main" },
-          retention: { root: join(root, "retained"), report: () => undefined },
+          retention: { root: retainRoot(root), report: () => undefined },
         }),
       ).rejects.toThrow(/cannot also ask for component custody/)
       expect(calls()).toEqual([])
@@ -261,7 +261,7 @@ describe("worktree remove --retain makes no network access when the route is loc
       const proofs: WorktreeRemovalProof[] = []
       const store = createLocalGitWorktreeStore({ repo, env })
       await store.remove(linked, {
-        retention: { root: join(root, "retained"), report: (proof) => void proofs.push(proof) },
+        retention: { root: retainRoot(root), report: (proof) => void proofs.push(proof) },
       })
       expect(calls().filter((line) => line.includes("fetch --all --prune --quiet"))).toHaveLength(1)
       expect((proofs[0] as WorktreeRemovalProof).retention?.kind).toBe("not-retained")

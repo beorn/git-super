@@ -20,7 +20,7 @@ import { verifyRetainedEntry, type RetentionVerifyResult } from "../src/retentio
 import { createLocalGitWorktreeStore } from "../src/worktree.ts"
 import { superWorktreeRemove } from "../src/worktree-remove.ts"
 import { retainedManifestOf } from "../src/worktree-removal.ts"
-import { canonicalTmpdir, createProductFixture, git } from "./fixture.ts"
+import { canonicalTmpdir, createProductFixture, git, retainRoot } from "./fixture.ts"
 
 type Fixture = Readonly<{
   root: string
@@ -47,7 +47,7 @@ async function retainedLocalCommit(): Promise<Fixture> {
   git(alpha, "commit", "-q", "-am", "local only")
   const local = git(alpha, "rev-parse", "HEAD")
   git(linked, "add", "packages/alpha")
-  const retain = join(root, "retained")
+  const retain = retainRoot(root)
   const removed = await superWorktreeRemove({ repo: fixture.product, path: linked, retain, preserved: [] })
   expect(removed.state, removed.detail?.message ?? "").toBe("updated")
   if (removed.proof === undefined) throw new Error("removal returned no proof")
