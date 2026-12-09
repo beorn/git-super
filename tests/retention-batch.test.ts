@@ -1558,6 +1558,26 @@ describe("retention retirement batch (#33010)", async () => {
     expect(result.rows.slice(1).every((row) => row.reason.includes("lease budget"))).toBe(true)
   })
 
+  // #42533 (@cto 1fed80e2): the hold budget is for deletion work, charged from the end of the delta. On hab1 the delta
+  // alone took 112 s against the 60 s budget, so every candidate was kept "lease budget exhausted" without one being
+  // tried. From the scan on, each clock read here is 60 ms later, so a delta that reads the clock once already spends
+  // more than the 100 ms budget if the budget counts it.
+  it("charges the hold budget from the end of the delta, so a long delta still retires an entry", async () => {
+    let now = 0
+    let step = 0
+    const result = await retireRetainedBatch({
+      ...options(),
+      apply: true,
+      holdBudgetMs: 100,
+      afterScan: () => {
+        step = 60
+      },
+      monotonic: () => (now += step),
+    })
+    expect(result.rows[0]?.outcome, result.rows[0]?.reason).toBe("retired")
+    expect(result.windows).toHaveLength(1)
+  })
+
   // CTO d35ae483: a killed/failed recursive deletion must leave an incomplete entry excluded by the next
   // census. Existing failure tests concern proof/pointer cleanup, not interruption with store files remaining.
   it("removes the manifest before bulk deletion so an interrupted remainder cannot be selected again", async () => {
@@ -2099,6 +2119,83 @@ describe("retention retirement batch (#33010)", async () => {
     expect(vanishedOnce).toBe(true)
     expect(row?.outcome, row?.reason).toBe("would-retire")
     expect(row?.reason ?? "").not.toContain("vanished under it")
+  })
+
+  // #42533 (@cto 1fed80e2, @chief bf9f2fc5): a vanish round re-reads the vanished stores, never the whole estate. On hab1
+  // each full scanEstate is about 10 minutes, and up to three rounds per chunk made one 17-entry apply run for hours. A
+  // directory that only a full walk would reach is unreadable from the race on, so a full rescan fails the proof and the
+  // bounded round does not touch it.
+  it("a store gone at read time recovers without a second walk of the estate", async () => {
+    const dependencyGitDir = realpathSync(join(fixtureRoot, "dependency", ".git"))
+    const { entries } = await atRiskEntries(["vanish-bounded"])
+    const walled = join(fixtureRoot, "walled-after-scan")
+    let vanishedOnce = false
+    const raceOnce: GitRun = (args, gitOptions) => {
+      const gitDir = args.find((arg) => arg.startsWith("--git-dir="))?.slice("--git-dir=".length) ?? ""
+      if (vanishedOnce || !args.includes("--show-object-format") || gitDir !== dependencyGitDir) {
+        return defaultGitRun(args, gitOptions)
+      }
+      vanishedOnce = true
+      mkdirSync(join(walled, "inside"), { recursive: true })
+      chmodSync(walled, 0o000)
+      const head = join(dependencyGitDir, "HEAD")
+      renameSync(head, head + ".raced")
+      const result = defaultGitRun(args, gitOptions)
+      setTimeout(() => renameSync(head + ".raced", head), 0)
+      return result
+    }
+    try {
+      const result = await retireRetainedBatch(
+        options({ entries, gitRun: raceOnce, clock: clockAfter(entries, eligible) }),
+      )
+      const row = result.rows.find((candidate) => candidate.entry === entries[0])
+      expect(vanishedOnce).toBe(true)
+      expect(row?.outcome, row?.reason).toBe("would-retire")
+      expect(row?.reason ?? "").not.toContain(walled)
+    } finally {
+      chmodSync(walled, 0o755)
+      rmSync(walled, { recursive: true, force: true })
+    }
+  })
+
+  // #42533 (@cto 1fed80e2): the bounded vanish round finds no new store, by design. Its safety rests on the held-phase
+  // estateDelta: a store that appears after the inventory and borrows from a selected entry still keeps that entry.
+  it("a borrower appearing after the inventory keeps its lender with the bounded vanish round in place", async () => {
+    const dependencyGitDir = realpathSync(join(fixtureRoot, "dependency", ".git"))
+    const { entries } = await atRiskEntries(["vanish-new-borrower"])
+    const lender = join(entries[0] as string, "modules", "vendor", "dep", "objects")
+    expect(existsSync(lender)).toBe(true)
+    const borrower = join(fixtureRoot, "late-clone")
+    let vanishedOnce = false
+    const raceOnce: GitRun = (args, gitOptions) => {
+      const gitDir = args.find((arg) => arg.startsWith("--git-dir="))?.slice("--git-dir=".length) ?? ""
+      if (vanishedOnce || !args.includes("--show-object-format") || gitDir !== dependencyGitDir) {
+        return defaultGitRun(args, gitOptions)
+      }
+      vanishedOnce = true
+      const objects = join(borrower, ".git", "objects")
+      mkdirSync(join(objects, "info"), { recursive: true })
+      mkdirSync(join(objects, "pack"), { recursive: true })
+      writeFileSync(join(objects, "info", "alternates"), `${lender}\n`)
+      const head = join(dependencyGitDir, "HEAD")
+      renameSync(head, head + ".raced")
+      const result = defaultGitRun(args, gitOptions)
+      setTimeout(() => renameSync(head + ".raced", head), 0)
+      return result
+    }
+    try {
+      const result = await retireRetainedBatch(
+        options({ apply: true, entries, gitRun: raceOnce, clock: clockAfter(entries, eligible) }),
+      )
+      const row = result.rows.find((candidate) => candidate.entry === entries[0])
+      expect(vanishedOnce).toBe(true)
+      expect(row?.outcome, row?.reason).toBe("kept")
+      expect(result.stopped).toContain(borrower)
+      expect(existsSync(entries[0] as string)).toBe(true)
+    } finally {
+      // raw-delete-allow: the late clone is a fixture this test created.
+      rmSync(borrower, { recursive: true, force: true })
+    }
   })
 
   // 34127 (@cto 536e2c15): a set that keeps moving is refused after the third rescan, and the reason names the paths

@@ -10,7 +10,8 @@
  * lease); that comparison catches their changes before the delta. A new borrower added without a lease DURING
  * the held window is not detected by the reused scan (accepted limitation, @cto d35ae483). A changed delta ends the batch
  * with nothing deleted. The lease is then held with no gap through that window's deletes, and its hold time is
- * measured; the command stops once its hold would pass the budget (about 60 s). A subsequent invocation scans afresh.
+ * measured; the command stops once its deletion work after the delta would pass the budget (about 60 s, #42533). A
+ * subsequent invocation scans afresh.
  *
  * Dry run by default: `apply: false` reports the entries that would be retired and why every other one is kept.
  *
@@ -44,7 +45,9 @@ import { DEFAULT_MUTATION_LOCK_WAIT_MS } from "./exclusive.ts"
 import {
   BATCH_ESTATE_BOUNDS,
   estateDelta,
+  forgetRetiredEstatePaths,
   newEstateWalkRecord,
+  projectEstateRemoval,
   scanEstate,
   type EstateBorrower,
   type EstateScan,
@@ -1005,6 +1008,12 @@ export async function retireRetainedBatch(
   // not a verdict. Re-inventory and re-evaluate only the entries that hit that race, at most 3 rounds. Custody is
   // recomputed from the new set and never patched, and a path still vanishing after the third round keeps the entry
   // unknown with every round's paths named.
+  // #42533 (@cto 1fed80e2): the re-inventory reads the vanished stores, never the whole estate again. A full scanEstate
+  // is about 10 minutes on hab1, and three rounds per chunk made one 17-entry apply run for hours. A vanished store can
+  // only REMOVE custody, never add a borrower, so dropping the stores still gone from the recorded scan is a superset of
+  // what a fresh walk would prove about them; a store that came back stays recorded and is read again. Anything that
+  // APPEARED or changed during the run, a new borrower anywhere included, is not this round's to find: the held-phase
+  // estateDelta under the lease stays the final authority for it before any deletion.
   const vanishRounds: string[][] = []
   let passScan = scan
   // A shared report keeps a vanished input unknown. The fresh apply pass can re-inventory, as can a standalone batch.
@@ -1019,13 +1028,8 @@ export async function retireRetainedBatch(
     const roundIndex = new CustodyIndexScope(join(options.artifactDir, "common", "custody-index", `vanish-${round}`))
     const roundScope = new CustodyRunScope(join(options.artifactDir, "common", "custody-fragments", `vanish-${round}`))
     vanishRounds.push([...new Set(hit.flatMap((entry) => preliminary.get(entry)?.vanishedAtRead ?? []))].sort())
-    passScan = await scanEstate(
-      borrowerScanRoots,
-      entries,
-      options.scanBounds ?? BATCH_ESTATE_BOUNDS,
-      Date.now,
-      newEstateWalkRecord(),
-    )
+    const gone = (vanishRounds.at(-1) ?? []).filter((store) => lstatSync(store, { throwIfNoEntry: false }) === undefined)
+    passScan = projectEstateRemoval(forgetRetiredEstatePaths(passScan, gone), entries)
     let hitLeft = hit.length
     for (const entry of hit) {
       const share = entryShare(hitLeft)
@@ -1434,14 +1438,18 @@ export async function retireRetainedBatch(
           vanishedStores: delta.vanishedStores,
         }
       }
-      deltaMs = Math.round(monotonic() - heldFrom)
+      // #42533 (@cto 1fed80e2): the budget is for deletion work, so it is charged from here, the end of the delta. On
+      // hab1 the delta alone took 112 s against the 60 s budget and every candidate was kept untried. The lease is held
+      // for the delta plus the budget, and holdMs below still reports the whole hold.
+      const budgetFrom = monotonic()
+      deltaMs = Math.round(budgetFrom - heldFrom)
       if (delta.status === "changed") {
         deltaStatus = "changed"
         stopped = `census-shifted: ${delta.detail}; the batch deleted nothing more`
       } else {
         // Each entry costs about what the last one did; stop before the hold would pass the budget.
         let lastEntryMs = 0
-        while (next < candidates.length && monotonic() - heldFrom + lastEntryMs < budget) {
+        while (next < candidates.length && monotonic() - budgetFrom + lastEntryMs < budget) {
           const entry = candidates[next] as string
           next += 1
           if (kept.has(entry)) continue
