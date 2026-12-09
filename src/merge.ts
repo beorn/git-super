@@ -796,7 +796,29 @@ async function mergeObserved(
               (await readFrozenPushIntent(git, root, head))?.children.map((child) => [child.path, child]),
             ),
           }
-  const knownMains: MergeMains = { known: new Map(), ...(predecessor === undefined ? {} : { predecessor }) }
+  const published =
+    predecessor === undefined ? await publishedMergeTarget(git, root, options.commit, timeoutMs) : undefined
+  const knownMains: MergeMains = {
+    known: new Map(),
+    ...(predecessor === undefined ? {} : { predecessor }),
+    ...(published === undefined ? {} : { published }),
+  }
+  if (published !== undefined) {
+    try {
+      await seedPublishedMains(
+        git,
+        root,
+        published,
+        target,
+        knownMains.known,
+        excludedSubmodules,
+        timeoutMs,
+        options.report,
+      )
+    } catch (error) {
+      return failed(root, [], resultError(error, "inspect-gitlinks"))
+    }
+  }
   if (options.continue) {
     if (continuationTree === undefined) {
       return failed(
@@ -3062,6 +3084,24 @@ async function composeGitlinks(
      */
     const store = join(root, path)
     const ref = pinRef(sha)
+    if (knownMains?.published !== undefined) {
+      // A CATCH-UP KEEPS THE COMPOSED CHILD IN ITS OWN STORE (42806). The root commit is a task branch's, and
+      // reaches no remote until the branch is published, which publishes this child as it does every component
+      // commit the task authored. The merge itself never pushes: a seat reaches no component remote.
+      const anchorArgs = ["update-ref", ref, sha]
+      const anchored = await run(git, store, anchorArgs, timeoutMs)
+      if (anchored.code !== 0) {
+        return {
+          failure: composeUnavailable(
+            root,
+            [path],
+            `retain ${sha} at ${ref}`,
+            gitFailureText(store, anchorArgs, anchored),
+          ),
+        }
+      }
+      continue
+    }
     const args = ["push", "--quiet", `--force-with-lease=${ref}:${ABSENT_OBJECT}`, "origin", `${sha}:${ref}`]
     const pushTimeoutMs = Math.max(timeoutMs, PIN_PUSH_TIMEOUT_MS)
     const pushed = await run(git, store, args, pushTimeoutMs)
@@ -3604,9 +3644,16 @@ async function planGitlinks(
       // for a nested gitlink is declared in its parent component, not in km.
       const fetched = prefetched.get(entry.path)
       if (fetched?.ok === false) throw fetched.error
+      const parentPublished =
+        nested && knownMains?.published !== undefined ? parentMainPins?.get(entry.path) : undefined
+      const published =
+        parentPublished === undefined
+          ? undefined
+          : await publishedSubmoduleMain(git, repository, submodule, entry, parentPublished, timeoutMs)
       const read =
         predecessor === undefined
           ? (fetched?.main ??
+            published ??
             (await fetchSubmoduleMain(
               git,
               repository,
@@ -3932,7 +3979,15 @@ type CheckedPredecessor = Readonly<{
   replay?: true
 }>
 
-type MergeMains = Readonly<{ known: Map<string, SubmoduleMain>; predecessor?: CheckedPredecessor }>
+type MergeMains = Readonly<{
+  known: Map<string, SubmoduleMain>
+  predecessor?: CheckedPredecessor
+  /**
+   * The remote-tracking ref this merge's target names (42806): its gitlinks are the component mains, read from local
+   * objects, and a composed child is retained in its own store for submit to publish, never pushed by the merge.
+   */
+  published?: string
+}>
 
 function missingPredecessorMain(head: string, path: string): Error {
   const resultDetail = obviousDetail(
@@ -4192,6 +4247,105 @@ async function readLocalSubmoduleMain(
   const resolveArgs = ["rev-parse", `${ref}^{commit}`]
   const resolved = await run(git, owner, resolveArgs, timeoutMs)
   return { branch, ref, alternate, owner, origin, sameOrigin, source, resolveArgs, resolved }
+}
+
+/**
+ * COMPONENT MAIN AS THE PUBLISHED SUPERPROJECT RECORDS IT (42806).
+ *
+ * A catch-up merges the superproject's own remote-tracking main (`git super merge origin/main`). Each owned
+ * gitlink that commit records is its component's main as the queue landed it, and the queue's checkout put the
+ * objects in the local stores. So that pin IS component main for this merge, read with no remote asked: a seat
+ * reaches no component remote (its Git refuses GitHub), and a store's own `refs/remotes/origin/<branch>` is only
+ * as fresh as the last refresh that could reach one (hab1: days behind main's pin).
+ *
+ * `undefined` sends the path down the ordinary read, which reports its own failure: a component with no store of
+ * its own here, a branch only the remote can name, or a pin this store does not hold.
+ */
+async function publishedSubmoduleMain(
+  git: GitProcess,
+  superproject: string,
+  submodule: string,
+  entry: CommitSubmodule,
+  oid: string,
+  timeoutMs: number,
+): Promise<SubmoduleMain | undefined> {
+  // A gitlink with no checkout here (one the target adds) has no store to read; the ordinary read prepares it.
+  if (entry.url === undefined || !existsSync(submodule)) return undefined
+  let store: string
+  let branch: string
+  try {
+    store = await discoverRepository(git, submodule, "read-submodule-main", true)
+    branch = await resolveSubmoduleBranch(
+      { run: (request) => git.run({ ...request, timeoutMs }) },
+      superproject,
+      store,
+      entry,
+      entry.url,
+      { localOnly: true },
+    )
+  } catch (error) {
+    const code = (error as { resultDetail?: { code?: unknown } }).resultDetail?.code
+    if (code === "gitlink-store-absent" || code === "submodule-branch-not-local") return undefined
+    throw error
+  }
+  const visible = await run(git, store, ["cat-file", "-e", `${oid}^{commit}`], timeoutMs)
+  if (visible.code !== 0) return undefined
+  return { remote: "origin", sourceUrl: entry.url, destination: `refs/heads/${branch}`, oid }
+}
+
+/**
+ * The remote-tracking ref `commit` names, when it names one: the published superproject a catch-up merges. A
+ * commit named any other way (an object id, a local branch) is not a publication, and its merge reads component
+ * mains from their remotes as before.
+ */
+async function publishedMergeTarget(
+  git: GitProcess,
+  root: string,
+  commit: string,
+  timeoutMs: number,
+): Promise<string | undefined> {
+  const named = await run(git, root, ["rev-parse", "--symbolic-full-name", commit], timeoutMs)
+  const ref = named.code === 0 ? named.stdout.trim() : ""
+  return ref.startsWith("refs/remotes/") ? ref : undefined
+}
+
+/**
+ * Every owned root gitlink of the published `target`, as its component main (42806). One stderr line names the
+ * source, and the paths that still read their remote, so the change of authority is never silent.
+ */
+async function seedPublishedMains(
+  git: GitProcess,
+  root: string,
+  ref: string,
+  target: string,
+  known: Map<string, SubmoduleMain>,
+  excludedSubmodules: readonly string[],
+  timeoutMs: number,
+  report: ((line: string) => void) | undefined,
+): Promise<void> {
+  const entries = await readCommitSubmodules(git, root, target)
+  if (entries.length === 0) return
+  const rootRemote = await rootPushIdentity(git, root)
+  const fromRemote: string[] = []
+  let seeded = 0
+  for (const entry of entries) {
+    if (isSubmoduleExcluded(entry.path, excludedSubmodules)) continue
+    if (entry.url === undefined || !sameHostedOwner(rootRemote, entry.url)) continue
+    const main = await publishedSubmoduleMain(git, root, join(root, entry.path), entry, entry.target, timeoutMs)
+    if (main === undefined) {
+      fromRemote.push(entry.path)
+      continue
+    }
+    known.set(entry.path, main)
+    seeded++
+  }
+  const line =
+    `git-super merge: component main read from ${ref} ${target.slice(0, 12)} gitlinks for ${String(seeded)} ` +
+    `component(s), no remote asked` +
+    (fromRemote.length === 0 ? "" : `; read from their remotes: ${fromRemote.join(", ")}`) +
+    "\n"
+  if (report === undefined) process.stderr.write(line)
+  else report(line)
 }
 
 async function fetchSubmoduleMain(

@@ -993,10 +993,13 @@ describe("git super merge", () => {
           },
         }
         const rootBefore = git(checkout, "rev-parse", "HEAD")
+        // By object id, so the merge reads alpha's main from its (local fixture) remote and raises it; a merge that
+        // names origin/main itself takes origin/main's own gitlinks as component main and raises nothing (42806).
+        const incoming = git(checkout, "rev-parse", "origin/main")
         if (failure === "continue") {
           const pending = await superMerge({
             repo: checkout,
-            commit: "origin/main",
+            commit: incoming,
             git: process,
             preserveConflicts: true,
             timeoutMs: 12345,
@@ -1008,7 +1011,7 @@ describe("git super merge", () => {
         }
         const result = await superMerge({
           repo: checkout,
-          commit: "origin/main",
+          commit: incoming,
           git: process,
           timeoutMs: 12345,
           ...(failure === "continue"
@@ -5192,6 +5195,169 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
         `git rev-list --first-parent ${pins.theirs} failed in ${submodule} (exit 128): fatal: simulated orientation spine failure`,
       )
     expect(git(fixture.product, "status", "--porcelain=v1")).toBe("")
+  })
+
+  /**
+   * @failure #42806: the documented catch-up `git super merge origin/main` on a task branch fetched each component's
+   *          main from its remote and pushed the composed pin there. A seat reaches no component remote (its Git
+   *          refuses GitHub), so a diverged component was refused as gitlink-compose-unavailable /
+   *          submodule-main-unreadable and the catch-up could not run at all.
+   * @level l1
+   * @consumer every seat catching a task branch up to main (/worktree § Catch up to main)
+   */
+  it("catches a task branch up to origin/main with a diverged component and no component remote reachable (42806)", async () => {
+    const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-catchup-offline-"))
+    roots.push(fixtureRoot)
+    const fixture = createProductFixture(fixtureRoot)
+    // Every hh component declares its branch, so a local read never needs the remote's HEAD to name it.
+    for (const path of ["packages/alpha", "vendor/beta"]) {
+      git(fixture.product, "config", "--file", ".gitmodules", `submodule.${path}.branch`, "main")
+    }
+    git(fixture.product, "commit", "-q", "-am", "declare component branches")
+    const pins = divergedAlphaPins(
+      fixture,
+      [["main-side.ts", "export const main = 1\n"]],
+      [["change-side.ts", "export const change = 1\n"]],
+    )
+    const submodule = join(fixture.product, "packages/alpha")
+    // The superproject's published main, as a seat's catch-up names it.
+    git(fixture.product, "update-ref", "refs/remotes/origin/main", git(fixture.product, "rev-parse", "main"))
+    git(fixture.product, "switch", "-q", "candidate-diverged-pin")
+    git(submodule, "checkout", "-q", pins.theirs)
+    // No component remote is reachable: the seat's Git refuses the hosted URL, as hab1's per-seat gitconfig does.
+    for (const [path, repository] of [
+      ["packages/alpha", fixture.alpha],
+      ["vendor/beta", fixture.beta],
+    ] as const) {
+      const checkout = join(fixture.product, path)
+      git(checkout, "config", "--unset", `url.${repository}.insteadOf`)
+      git(checkout, "config", "url.github-refused-use-yrd-or-hallo-app://.insteadOf", "https://git-super.test/")
+    }
+    // The store's own tracking ref is stale (hab1: days behind main's pin). It must not decide what main is.
+    git(submodule, "update-ref", "refs/remotes/origin/main", fixture.alphaBase)
+    const local = createLocalGitProcess()
+    const network: string[] = []
+
+    const result = await superMerge({
+      repo: fixture.product,
+      commit: "origin/main",
+      git: {
+        run: async (request) => {
+          const verb = request.args.find((arg, index) => !arg.startsWith("-") && request.args[index - 1] !== "-c")
+          if (verb === "fetch" || verb === "push" || verb === "ls-remote") {
+            network.push(`git -C ${request.repo} ${request.args.join(" ")}`)
+          }
+          return local.run(request)
+        },
+      },
+    })
+
+    expect({ code: result.detail?.code, message: result.detail?.message, state: result.state }).toEqual({
+      code: undefined,
+      message: undefined,
+      state: "updated",
+    })
+    expect(network).toEqual([])
+    const settled = result.gitlinks.find((row) => row.path === "packages/alpha")
+    expect(settled).toMatchObject({
+      path: "packages/alpha",
+      state: "merged",
+      mainPin: pins.ours,
+      composition: { base: fixture.alphaBase, parent: pins.ours, pin: pins.theirs },
+    })
+    const composed = settled?.recordedPin ?? ""
+    // Component main, as origin/main pins it, is parent one; the task's pin is parent two.
+    expect(git(submodule, "cat-file", "-p", composed).split("\n").slice(1, 3)).toEqual([
+      `parent ${pins.ours}`,
+      `parent ${pins.theirs}`,
+    ])
+    // Kept in the component's own store until submit publishes it; the remote is never asked.
+    expect(git(submodule, "rev-parse", `refs/git-super/pins/${composed}`)).toBe(composed)
+    expect(git(fixture.product, "ls-tree", "HEAD", "--", "packages/alpha")).toBe(
+      `160000 commit ${composed}\tpackages/alpha`,
+    )
+    expect(git(fixture.product, "status", "--porcelain=v1")).toBe("")
+  })
+
+  /**
+   * @failure #42806: a catch-up whose task branch moved a component that has its own component (km and
+   *          km/apps/maddoc) descends into that parent and read the child's main from the child's remote, which a
+   *          seat cannot reach, so the catch-up failed although the published parent records the child's main.
+   * @level l1
+   * @consumer every seat catching up a task branch that changed km
+   */
+  it("reads a nested component's main from its published parent when catching up offline (42806)", async () => {
+    const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-catchup-offline-nested-"))
+    roots.push(fixtureRoot)
+    const fixture = createNestedProductFixture(fixtureRoot)
+    const alphaCheckout = join(fixture.product, "packages/alpha")
+    const leafCheckout = join(alphaCheckout, "apps/maddoc")
+    git(fixture.product, "config", "submodule.packages/alpha.branch", "main")
+    git(fixture.product, "config", "submodule.vendor/beta.branch", "main")
+    git(alphaCheckout, "config", "submodule.apps/maddoc.branch", "main")
+    const publishedAlpha = git(alphaCheckout, "rev-parse", "HEAD")
+    // The task branch moves alpha past its published main; the commit exists only in this checkout.
+    git(fixture.product, "switch", "-q", "-c", "task-moves-alpha")
+    writeFileSync(join(alphaCheckout, "task.ts"), "export const task = 1\n")
+    git(alphaCheckout, "add", "task.ts")
+    git(alphaCheckout, "commit", "-q", "-m", "task change in alpha")
+    git(fixture.product, "add", "packages/alpha")
+    git(fixture.product, "commit", "-q", "-m", "task pins alpha ahead")
+    // Main moves on beside it, and is published as origin/main.
+    git(fixture.product, "switch", "-q", "main")
+    git(alphaCheckout, "checkout", "-q", publishedAlpha)
+    writeFileSync(join(fixture.product, "main.txt"), "main moved\n")
+    git(fixture.product, "add", "main.txt")
+    git(fixture.product, "commit", "-q", "-m", "main moves")
+    git(fixture.product, "update-ref", "refs/remotes/origin/main", git(fixture.product, "rev-parse", "HEAD"))
+    git(fixture.product, "switch", "-q", "task-moves-alpha")
+    git(alphaCheckout, "checkout", "-q", git(fixture.product, "rev-parse", "HEAD:packages/alpha"))
+    // No component remote is reachable, at either depth.
+    for (const [checkout, repository] of [
+      [alphaCheckout, fixture.alpha],
+      [join(fixture.product, "vendor/beta"), fixture.beta],
+      [leafCheckout, fixture.leaf],
+    ] as const) {
+      git(checkout, "config", "--unset", `url.${repository}.insteadOf`)
+      git(checkout, "config", "url.github-refused-use-yrd-or-hallo-app://.insteadOf", "https://git-super.test/")
+    }
+    git(leafCheckout, "update-ref", "refs/remotes/origin/main", fixture.leafBase)
+    const local = createLocalGitProcess()
+    const network: string[] = []
+
+    const result = await superMerge({
+      repo: fixture.product,
+      commit: "origin/main",
+      git: {
+        run: async (request) => {
+          const verb = request.args.find((arg, index) => !arg.startsWith("-") && request.args[index - 1] !== "-c")
+          if (verb === "fetch" || verb === "push" || verb === "ls-remote") {
+            network.push(`git -C ${request.repo} ${request.args.join(" ")}`)
+          }
+          return local.run(request)
+        },
+      },
+    })
+
+    expect({ code: result.detail?.code, message: result.detail?.message, state: result.state }).toEqual({
+      code: undefined,
+      message: undefined,
+      state: "updated",
+    })
+    expect(network).toEqual([])
+    expect(result.descents).toEqual([
+      {
+        parent: "packages/alpha",
+        parentTarget: git(fixture.product, "rev-parse", "HEAD:packages/alpha"),
+        children: [
+          {
+            path: "packages/alpha/apps/maddoc",
+            target: git(alphaCheckout, "rev-parse", "HEAD:apps/maddoc"),
+            state: "equal",
+          },
+        ],
+      },
+    ])
   })
 
   /** @failure #39580: retaining a composed pin is a network push, but it ran under the merge's 30 s per-call bound,
