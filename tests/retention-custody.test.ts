@@ -2803,6 +2803,39 @@ describe("42533: the witness walk stops once every at-risk object has appeared",
     expect(early.detail).not.toContain("walked ")
   })
 
+  // @cto 49072e7e: the walk stops once every object has APPEARED, and the store it appeared in may still be refused at
+  // the join. The join only ever reads an object's lowest-ranked line, so a full walk refuses it the same way: a later
+  // store that would be accepted never decides it, early stop or not. Both keep the entry, and neither loses anything.
+  test("an object whose first holder the join refuses is kept by the early stop exactly as by the full walk", async () => {
+    const fixture = threeStores("git-super-custody-refused-first-")
+    // Store a borrows from a store inside the removal set, so every record of it is out of bounds at the join.
+    const removed = tmp("git-super-custody-refused-removed-")
+    git(removed, ["clone", "-q", "--no-hardlinks", fixture.source.root, "r"])
+    const borrowed = realpathSync(join(removed, "r", ".git", "objects"))
+    writeFileSync(join(fixture.parent, "a", ".git", "objects", "info", "alternates"), `${borrowed}\n`)
+    const scan = async (witnessWalk: "until-covered" | "every-store") => {
+      const sidecarDir = tmp("git-super-custody-refused-sidecars-")
+      const runScope = new CustodyRunScope(tmp("git-super-custody-refused-fragments-"))
+      const result = await scanCustody(
+        fixture.source.root,
+        [await componentOf([fixture.source.head], sidecarDir, "owned", { [fixture.source.head]: "commit" })],
+        fixture.stores,
+        [removed],
+        { sidecarDir, witnessWalk, ownRemoval: [], runScope },
+      )
+      return Object.assign(result, { walks: runScope.fragmentUse.walked })
+    }
+    const full = await scan("every-store")
+    const early = await scan("until-covered")
+    expect(full.status, full.detail).not.toBe("pass")
+    expect(early.status, early.detail).toBe(full.status)
+    expect(early.missing.map((target) => target.oid)).toEqual([fixture.source.head])
+    expect(early.missing).toEqual(full.missing)
+    expect(early.witnessCount).toBe(0)
+    // The early stop ended at a, the refused first holder; the full walk read c as well and still kept the entry.
+    expect([early.walks, full.walks]).toEqual([1, 3])
+  })
+
   test("a later batch member reuses an early-stopped index only when it covers that member's objects", async () => {
     const fixture = threeStores("git-super-custody-shared-early-")
     const indexScope = new CustodyIndexScope(tmp("git-super-custody-shared-early-index-"))
