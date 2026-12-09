@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs"
 import type { RetentionDiscard } from "./retention-discard.ts"
-import { checkRetentionAttribution, type RetentionEnrollReport } from "./worktree-removal.ts"
+import {
+  checkRetentionAttribution,
+  DEFAULT_REMOVAL_STATUS_TIMEOUT_MS,
+  type RetentionEnrollReport,
+} from "./worktree-removal.ts"
 import type { RetentionEnrollParams } from "./commands.ts"
 import type { CommandNode } from "@silvery/command"
 import { constants as osConstants } from "node:os"
@@ -28,7 +32,7 @@ import {
   type WorktreeAddParams,
   type WorktreeRemoveParams,
 } from "./commands.ts"
-import type { ConsultedRepository, SuperDiffResult } from "./diff.ts"
+import type { ConsultedRepository, NotCompared, SuperDiffResult } from "./diff.ts"
 import type { SuperIsAncestorResult } from "./merge-base.ts"
 import type { SuperMergeResult } from "./merge.ts"
 import type { GitSuperResult } from "./result.ts"
@@ -48,6 +52,7 @@ import {
   repositoryRoot,
   runGit,
   validateGitObjectContext,
+  withGitDeadline,
   withGitEnvironment,
   type GitObjectContext,
 } from "./git.ts"
@@ -85,7 +90,7 @@ type CapturedInvocation =
       nul: boolean
     }>
   | Readonly<{ node: typeof commands.diff; params: DiffParams; json: boolean; nul: boolean }>
-  | Readonly<{ node: typeof commands.status; params: StatusParams; json: boolean; nul: boolean }>
+  | Readonly<{ node: typeof commands.status; params: StatusParams; json: boolean; nul: boolean; stdin?: true }>
   | Readonly<{ node: (typeof commands)["merge-base"]; params: MergeBaseParams; json: boolean; nul: boolean }>
   | Readonly<{ node: typeof commands.merge; params: MergeParams; json: boolean; nul: boolean }>
   | Readonly<{ node: typeof commands.pull; params: PullParams; json: boolean; nul: boolean }>
@@ -138,6 +143,85 @@ function stableValue(value: unknown): unknown {
 
 function stableJson(value: unknown): string {
   return `${JSON.stringify(stableValue(value))}\n`
+}
+
+/** The stderr lines for observations a read skipped, each followed by its remedy. */
+function notComparedText(observations: readonly NotCompared[]): string {
+  return observations
+    .map(
+      (observation) =>
+        `${observation.path}: ${observation.message}\n${observation.remedy === undefined ? "" : `${observation.remedy}\n`}`,
+    )
+    .join("")
+}
+
+/** Everything `status` prints on stderr beside its result: skipped reads, off-remote reasons, submodule problems. */
+function statusDiagnostics(status: SuperStatusResult): string {
+  let text = notComparedText(status.notCompared)
+  for (const reason of new Set(status.offRemote?.map(({ reason }) => reason))) text += `${reason}\n`
+  for (const problem of status.submoduleProblems) {
+    text += `${problem.path}: ${problem.reason}${problem.gitDir === undefined ? "" : `; Git directory ${problem.gitDir}`}\n`
+  }
+  return text
+}
+
+/**
+ * Removal safety is a verdict, not a plain status: a scripted reaper must see clean (0), dirty (1) and unknown
+ * submodule state (2) as distinct outcomes rather than a status that always succeeds. The JSON result (records +
+ * submoduleProblems) is the dirty/unknown payload.
+ */
+function removalExitCode(status: SuperStatusResult): 0 | 1 | 2 {
+  return status.submoduleProblems.length > 0 ? 2 : status.records.length > 0 ? 1 : 0
+}
+
+/** One `status --removal --stdin` answer: what `--repo <path> status --removal` would exit with, print and say. */
+type RemovalVerdictLine = Readonly<{ path: string; exitCode: 0 | 1 | 2; status?: SuperStatusResult; stderr: string }>
+
+/**
+ * `status --removal --stdin` (#39731, @cto ca39670f): one process answers many paths, so a caller checking thousands
+ * of checkouts pays Bun's start once instead of once per checkout. Each path gets exactly the single-path verdict
+ * (the same checks, the same result, the same exit code, the same stderr text) and the single path's 30 s bound
+ * ({@link withGitDeadline}); a path that fails or runs out of time is its own exit-2 line and the next path runs.
+ */
+async function removalVerdict(
+  path: string,
+  params: StatusParams,
+  env: NodeJS.ProcessEnv,
+  statusNode: typeof commands.status,
+): Promise<RemovalVerdictLine> {
+  if (!isAbsolute(path)) {
+    return {
+      path,
+      exitCode: 2,
+      stderr: `${path} is not an absolute path; status --stdin reads one absolute path per line\n`,
+    }
+  }
+  let reported = ""
+  try {
+    const status = (await withGitDeadline(DEFAULT_REMOVAL_STATUS_TIMEOUT_MS, () =>
+      withGitEnvironment(env, () => {
+        const identity = probeRepository(repositoryRoot(path), runGit(path, ["rev-parse", "--show-prefix"]))
+        if (identity.kind === "absent") {
+          throw new Error(
+            `${path} is not a worktree root; its git dir resolves to the parent repository ${identity.discovered}`,
+          )
+        }
+        return commandResult(
+          statusNode,
+          { repo: path, report: (message) => (reported += message.endsWith("\n") ? message : `${message}\n`) },
+          params,
+        )
+      }),
+    )) as SuperStatusResult
+    return { path, exitCode: removalExitCode(status), status, stderr: `${reported}${statusDiagnostics(status)}` }
+  } catch (error) {
+    return { path, exitCode: 2, stderr: `${reported}${error instanceof Error ? error.message : String(error)}\n` }
+  }
+}
+
+/** Reads all of stdin as UTF-8; a byte sequence that is not UTF-8 is refused, never guessed. */
+async function readStandardInput(): Promise<string> {
+  return new TextDecoder("utf-8", { fatal: true }).decode(await Bun.stdin.bytes())
 }
 
 async function writeReport(repositories: readonly ConsultedRepository[], stderr: OutputSink): Promise<void> {
@@ -346,9 +430,12 @@ async function enrichedInvocation(argv: readonly string[]): Promise<readonly str
     argv[0]?.startsWith("--repo=") === true ||
     (ENRICHED_COMMANDS.has(argv[0] ?? "") &&
       beforeOperands.some((argument) => argument === "--repo" || argument.startsWith("--repo=")))
+  // #39731: `status --stdin` names every repository on its own input line, so it is explicit without --repo.
+  const namesRepositories = argv[0] === "status" && beforeOperands.includes("--stdin")
   if (
     argv.length === 0 ||
     namesRepository ||
+    namesRepositories ||
     argv[0] === "--json" ||
     argv[0]?.startsWith("--object-directory") ||
     argv[0]?.startsWith("--alternate-object-directory")
@@ -499,12 +586,13 @@ export async function runCli(
   stderr: OutputSink,
   replaceProcess = false,
   ports?: Readonly<Pick<CommandContext, "gitRun" | "gitStream"> & { env?: NodeJS.ProcessEnv }>,
+  readInput: () => Promise<string> = readStandardInput,
 ): Promise<number> {
   if (argv[0] === "observe") {
     argv = ["super", ...argv]
   }
   if (!argv[0]?.startsWith("--protocol-fd")) {
-    return runInvocation(argv, stdout, stderr, replaceProcess, undefined, ports)
+    return runInvocation(argv, stdout, stderr, replaceProcess, undefined, ports, readInput)
   }
   let protocol: InvocationProtocol | undefined
   let code = 1
@@ -513,7 +601,7 @@ export async function runCli(
       throw new Error("git-super: the control option must be --protocol-fd=3")
     }
     protocol = await openInvocationProtocol()
-    code = await runInvocation(argv.slice(1), stdout, stderr, replaceProcess, protocol, ports)
+    code = await runInvocation(argv.slice(1), stdout, stderr, replaceProcess, protocol, ports, readInput)
   } catch (error) {
     stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
   } finally {
@@ -534,6 +622,7 @@ async function runInvocation(
   replaceProcess: boolean,
   protocol?: InvocationProtocol,
   ports?: Readonly<Pick<CommandContext, "gitRun" | "gitStream"> & { env?: NodeJS.ProcessEnv }>,
+  readInput: () => Promise<string> = readStandardInput,
 ): Promise<number> {
   const observationArgs = argv[0] === "super" && argv[1] === "observe" ? argv.slice(2) : undefined
   if (observationArgs !== undefined) {
@@ -1318,9 +1407,34 @@ async function runInvocation(
     .option("-z, --null", "terminate records with NUL instead of newline")
     .option("--index-file <absolute-path>", "hook context: the index git will commit (root repository only)")
     .option("--removal", "removal safety verdict: exit 0 clean, 1 dirty (records as JSON), 2 unknown submodule state")
+    .option(
+      "--stdin",
+      "with --removal: read absolute worktree paths from stdin, one per line (NUL-terminated with -z), and write one JSON verdict line per path; exit 0 unless the invocation itself is refused",
+    )
     .action((options, command) => {
       const globals = command.optsWithGlobals() as { repo: string; json?: boolean }
       const removal = options.removal === true
+      if (options.stdin === true) {
+        if (!removal) {
+          usage = "git super status: --stdin needs --removal; it answers one removal verdict per path"
+        } else if (options.indexFile !== undefined) {
+          usage = "git super status: --stdin cannot take --index-file, which names one repository's index"
+        } else if (program.getOptionValueSource("repo") === "cli") {
+          usage = "git super status: --stdin reads every repository from stdin; drop --repo"
+        } else {
+          captured = {
+            node: commands.status,
+            params: {
+              ...(options.excludeSubmodule?.length ? { excludedSubmodules: options.excludeSubmodule } : {}),
+              removal: true,
+            },
+            json: true,
+            nul: options.null === true,
+            stdin: true,
+          }
+        }
+        return
+      }
       captured = {
         node: commands.status,
         params: {
@@ -1377,6 +1491,26 @@ async function runInvocation(
   const invocation = captured
 
   const globals = program.opts() as { repo: string; objectDirectory?: string; alternateObjectDirectory: string[] }
+  if (invocation.node === commands.status && "stdin" in invocation && invocation.stdin === true) {
+    if (ports !== undefined || globals.objectDirectory !== undefined || globals.alternateObjectDirectory.length > 0) {
+      stderr.write("git super status --stdin: injected Git ports and public object directories are unsupported\n")
+      return 2
+    }
+    let input: string
+    try {
+      input = await readInput()
+    } catch (error) {
+      stderr.write(
+        `git super status --stdin: cannot read stdin: ${error instanceof Error ? error.message : String(error)}\n`,
+      )
+      return 2
+    }
+    for (const path of input.split(invocation.nul ? "\0" : "\n")) {
+      if (path === "") continue
+      stdout.write(stableJson(await removalVerdict(path, invocation.params, process.env, commands.status)))
+    }
+    return 0
+  }
   let result:
     | SuperDiffResult
     | SuperStatusResult
@@ -1464,12 +1598,8 @@ async function runInvocation(
   if (captured.node === commands["merge-base"] && !(result as SuperIsAncestorResult).isAncestor) {
     return 1
   }
-  // Removal safety is a verdict, not a plain status: a scripted reaper must see clean (0), dirty (1) and
-  // unknown submodule state (2) as distinct outcomes rather than a status that always succeeds. The JSON
-  // result (records + submoduleProblems) is the dirty/unknown payload.
   if (captured.node === commands.status && (captured.params as StatusParams).removal === true) {
-    const status = result as SuperStatusResult
-    return status.submoduleProblems.length > 0 ? 2 : status.records.length > 0 ? 1 : 0
+    return removalExitCode(result as SuperStatusResult)
   }
   // A stopped compaction is a judgment too: a run that refused at a child must not read as success.
   if (captured.node === commands.worktree.retention.enroll) {
@@ -1571,27 +1701,15 @@ async function writeResult(
     captured.node === nodes.merge ||
     captured.node === nodes.worktree.remove
   ) {
-    const observations =
-      captured.node === nodes.merge
-        ? ((result as SuperMergeResult).notCompared ?? [])
-        : (result as SuperDiffResult | SuperStatusResult | SuperIsAncestorResult).notCompared
-    for (const observation of observations) {
-      stderr.write(`${observation.path}: ${observation.message}\n`)
-      if (observation.remedy !== undefined) {
-        stderr.write(`${observation.remedy}\n`)
-      }
-    }
-  }
-  if (captured.node === nodes.status) {
-    const reasons = new Set((result as SuperStatusResult).offRemote?.map(({ reason }) => reason))
-    for (const reason of reasons) {
-      stderr.write(`${reason}\n`)
-    }
-    for (const problem of (result as SuperStatusResult).submoduleProblems) {
-      stderr.write(
-        `${problem.path}: ${problem.reason}${problem.gitDir === undefined ? "" : `; Git directory ${problem.gitDir}`}\n`,
-      )
-    }
+    const text =
+      captured.node === nodes.status
+        ? statusDiagnostics(result as SuperStatusResult)
+        : notComparedText(
+            captured.node === nodes.merge
+              ? ((result as SuperMergeResult).notCompared ?? [])
+              : (result as SuperDiffResult | SuperIsAncestorResult).notCompared,
+          )
+    if (text !== "") stderr.write(text)
   }
   if (captured.node === nodes.diff) {
     for (const entry of (result as SuperDiffResult).consultedRepositories) {
