@@ -6,10 +6,10 @@
  * @level l2 @consumer Yrd's round remote-calls count
  */
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, describe, expect, test } from "vitest"
+import { afterEach, describe, expect, test, vi } from "vitest"
 import { gitAuthenticationEnvironment } from "../src/git-authentication.ts"
 
 const roots: string[] = []
@@ -32,5 +32,43 @@ describe("authentication policy and the caller's trace2 capture (hh #42237)", ()
     const ran = spawnSync("git", ["--version"], { env, encoding: "utf8" })
     expect(ran.status, ran.stderr).toBe(0)
     expect(readdirSync(capture)).toHaveLength(1)
+  })
+
+  // @cto a5b06a3e: git writes the VALUE of each variable the list names into the trace, and Yrd appends its own
+  // names to whatever list it inherited, so one stray outer entry would put a credential on disk.
+  test("drops a secret-looking name from GIT_TRACE2_ENV_VARS, so its value never reaches the trace", () => {
+    const root = mkdtempSync(join(tmpdir(), "git-super-trace2-"))
+    roots.push(root)
+    const capture = join(root, "trace2")
+    mkdirSync(capture)
+    const token = "ghp_trace2SecretValueThatMustNotLeak"
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true)
+    let env: NodeJS.ProcessEnv
+    let said: string
+    try {
+      env = gitAuthenticationEnvironment(
+        {
+          ...process.env,
+          GIT_TRACE2_EVENT: capture,
+          GIT_TRACE2_ENV_VARS: "GITHUB_TOKEN,YRD_SEAM,YRD_REMOTE_CAPTURE,GIT_SUPER_PHASE",
+          GITHUB_TOKEN: token,
+          YRD_SEAM: "merge.push",
+        },
+        "!exit 99",
+      )
+      said = stderr.mock.calls.map(([chunk]) => String(chunk)).join("")
+    } finally {
+      stderr.mockRestore()
+    }
+
+    expect(env.GIT_TRACE2_ENV_VARS).toBe("YRD_SEAM,YRD_REMOTE_CAPTURE,GIT_SUPER_PHASE")
+    expect(said).toContain("GITHUB_TOKEN")
+    expect(said).not.toContain(token)
+    // Even with the value put back into git's environment, the filtered list never asks git to record it.
+    const ran = spawnSync("git", ["--version"], { env: { ...env, GITHUB_TOKEN: token }, encoding: "utf8" })
+    expect(ran.status, ran.stderr).toBe(0)
+    const written = readdirSync(capture).map((name) => readFileSync(join(capture, name), "utf8")).join("")
+    expect(written).toContain("merge.push")
+    expect(written).not.toContain(token)
   })
 })

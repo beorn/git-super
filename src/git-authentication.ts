@@ -4,6 +4,31 @@ import { join, resolve } from "node:path"
 
 type AuthenticationPolicy = Readonly<{ version: 1; helper: string; mode: "refuse" }>
 
+/**
+ * Names whose values must never be written into a trace2 log (@cto a5b06a3e): git records the value of every
+ * variable GIT_TRACE2_ENV_VARS names, and an inherited list could name a token or the credential helper.
+ */
+const SECRET_VARIABLE_NAME = /TOKEN|SECRET|PASSWORD|PASSWD|KEY|CREDENTIAL|AUTH|ASKPASS|COOKIE|GIT_CONFIG/iu
+const reportedTraceDrops = new Set<string>()
+
+/**
+ * GIT_TRACE2_ENV_VARS with every secret-looking name removed. A removed name is said once per process on stderr,
+ * by name only: its value is never read here.
+ */
+function traceRecordedVariables(list: string | undefined): NodeJS.ProcessEnv {
+  if (list === undefined) return {}
+  const names = list.split(",").filter((name) => name !== "")
+  const kept = names.filter((name) => !SECRET_VARIABLE_NAME.test(name))
+  const fresh = names.filter((name) => SECRET_VARIABLE_NAME.test(name) && !reportedTraceDrops.has(name))
+  if (fresh.length > 0) {
+    for (const name of fresh) reportedTraceDrops.add(name)
+    process.stderr.write(
+      `git-super: GIT_TRACE2_ENV_VARS named ${fresh.join(", ")}, which git would write into the trace log; dropped under the authentication policy\n`,
+    )
+  }
+  return kept.length === 0 ? {} : { GIT_TRACE2_ENV_VARS: kept.join(",") }
+}
+
 /** The explicit marker survives repository-environment cleanup and frozen children. */
 function authenticationPolicy(source: NodeJS.ProcessEnv, helper?: string): AuthenticationPolicy | undefined {
   let inherited: AuthenticationPolicy | undefined
@@ -92,11 +117,11 @@ export function gitAuthenticationEnvironment(source: NodeJS.ProcessEnv, helper?:
     // The selected pack sink measures acquired object bytes; it carries no
     // authentication headers and must survive Gitomic/native recompilation.
     ...(source.GIT_TRACE_PACKFILE === undefined ? {} : { GIT_TRACE_PACKFILE: source.GIT_TRACE_PACKFILE }),
-    // The caller's own trace2 capture (Yrd's round count, hh #42237): where git writes its event log and which
-    // variables it records there. Neither carries a credential or picks one; dropping them with the other GIT_*
-    // variables left every authenticated round's capture empty, and its zeros read as "no remote time".
+    // The caller's own trace2 capture (Yrd's round count, hh #42237): dropping it with the other GIT_* variables
+    // left every authenticated round's capture empty, and its zeros read as "no remote time". The event target is
+    // only a path; the recorded-variable list is filtered, since git writes those variables' values into the trace.
     ...(source.GIT_TRACE2_EVENT === undefined ? {} : { GIT_TRACE2_EVENT: source.GIT_TRACE2_EVENT }),
-    ...(source.GIT_TRACE2_ENV_VARS === undefined ? {} : { GIT_TRACE2_ENV_VARS: source.GIT_TRACE2_ENV_VARS }),
+    ...traceRecordedVariables(source.GIT_TRACE2_ENV_VARS),
     GIT_SUPER_AUTH_POLICY: JSON.stringify(policy),
     GIT_SSH_COMMAND: "false",
     // A repository may enable ext/custom helpers; none may escape to ambient credentials.
