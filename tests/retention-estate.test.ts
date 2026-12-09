@@ -628,6 +628,22 @@ describe("estate walk listed by fd (#42533)", () => {
     expect([...record.alternates.keys()].sort()).toEqual(scan.objectDirs.map((dir) => join(dir, "info", "alternates")))
   })
 
+  test("roots inside another root are listed once: fd gets only the outermost", async () => {
+    const root = realpathSync(tmp("git-super-estate-fd-nested-"))
+    const inner = join(root, "wt")
+    const repo = store(join(inner, "repo"))
+    const dir = tmp("git-super-fd-args-")
+    const calls = join(dir, "calls")
+    const fd = join(dir, "fd")
+    writeFileSync(fd, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\nexec fd "$@"\n`, { mode: 0o755 })
+    const scan = await scanEstate([root, inner], [], { ...BATCH_ESTATE_BOUNDS, fd })
+    expect(scan.status).toBe("pass")
+    expect(scan.objectDirs).toEqual([repo])
+    const listed = readFileSync(calls, "utf8").trim().split("\n")
+    expect(listed).toHaveLength(1)
+    expect(listed[0]?.endsWith(` ${root}`)).toBe(true)
+  })
+
   test("an unreadable directory makes the scan unknown, naming it", async () => {
     const root = tmp("git-super-estate-fd-locked-")
     store(join(root, "repo"))

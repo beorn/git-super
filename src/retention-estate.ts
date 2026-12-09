@@ -537,7 +537,12 @@ export async function scanEstate(
     nextRoots.push(path)
   }
 
-  let walkRoots = [...queuedRoots]
+  // Roots nest (the batch scans /hh/var/wt and the retained root inside /hh/var), and fd walks every root it is
+  // given: only the outermost go to fd, as the pool never re-read a queued root it met inside another. Every root
+  // still counts as queued for the error policy above.
+  let walkRoots = [...queuedRoots].filter(
+    (root) => ![...queuedRoots].some((other) => other !== root && within(other, root)),
+  )
   while (walkRoots.length > 0 && walkFailure === undefined) {
     const remainingMs = bounds.scanMs - (clock() - started)
     if (remainingMs <= 0) return exceeded()
