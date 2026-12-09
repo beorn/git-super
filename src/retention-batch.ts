@@ -1028,7 +1028,9 @@ export async function retireRetainedBatch(
     const roundIndex = new CustodyIndexScope(join(options.artifactDir, "common", "custody-index", `vanish-${round}`))
     const roundScope = new CustodyRunScope(join(options.artifactDir, "common", "custody-fragments", `vanish-${round}`))
     vanishRounds.push([...new Set(hit.flatMap((entry) => preliminary.get(entry)?.vanishedAtRead ?? []))].sort())
-    const gone = (vanishRounds.at(-1) ?? []).filter((store) => lstatSync(store, { throwIfNoEntry: false }) === undefined)
+    const gone = (vanishRounds.at(-1) ?? []).filter(
+      (store) => lstatSync(store, { throwIfNoEntry: false }) === undefined,
+    )
     passScan = projectEstateRemoval(forgetRetiredEstatePaths(passScan, gone), entries)
     let hitLeft = hit.length
     for (const entry of hit) {
