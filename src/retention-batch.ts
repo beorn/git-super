@@ -119,6 +119,12 @@ export type RetentionBatchOptions = Readonly<{
    */
   fullProof?: boolean
   /**
+   * #42533 (@cto c9569057 condition 1): every entry this run may retire, in this chunk or any other. None of them is
+   * ever a custody witness: two retained copies could otherwise vouch for each other in different chunks, and only the
+   * order of the chunks would stop both going. They are dropped from the candidates before the walk.
+   */
+  witnessExclusion?: readonly string[]
+  /**
    * #34127 (@chief ce94a977, @cto b682a7ed): set, the batch ages `<namespace root>/.retired/<YYYY-MM-DD>` — the retained
    * arm's own already-retired output. A dated directory whose name date AND mtime are both older than this, with no
    * borrower outside the aged set, is deleted; every other one is kept or skipped by name. Absent, nothing is aged. The
@@ -747,6 +753,7 @@ export async function retireRetainedBatch(
       ...(options.targetBranch === undefined ? {} : { custodyTargetBranch: options.targetBranch }),
       ...(options.remoteRedundancy === undefined ? {} : { remoteRedundancy: options.remoteRedundancy }),
       ...(options.fullProof === undefined ? {} : { fullProof: options.fullProof }),
+      ...(options.witnessExclusion === undefined ? {} : { witnessExclusion: options.witnessExclusion }),
       custodyRunScope: rescan ?? runScopeFor(phase),
       ...(options.clock === undefined ? {} : { clock: options.clock }),
       ...(deadline === undefined ? {} : { deadline }),

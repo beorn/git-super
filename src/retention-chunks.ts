@@ -240,6 +240,8 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
       ...perChunk,
       ...(chunks.length === 0 && retiredMaxAgeMs !== undefined ? { retiredMaxAgeMs } : {}),
       entries: slice,
+      // #42533 (@cto c9569057 condition 1): no entry of this run witnesses another, whichever chunk it falls in.
+      witnessExclusion: ordered,
     }
     const remainingScanBounds = () => ({ ...scanBounds, scanMs: Math.min(remaining(), scanBounds.scanMs) })
     const proofBudgetAfterScan = (scanFinishedAt: number): number => {

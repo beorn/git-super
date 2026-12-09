@@ -572,7 +572,13 @@ describe("retention custody scan — gate 5 (#27443(b))", () => {
       })),
     )
     if (kind === "distinct traversal contexts") {
-      expect(scan.detail).toMatch(/without cross-store subtraction: .*replace refs present/u)
+      // #42533: the early stop above may end before the store with replace refs (store order follows the fixture's
+      // random paths); every assertion above holds either way. Naming that store is what the full walk does.
+      const full = await scanCustody(fixture.root, [component], fixture.stores, [], {
+        sidecarDir: tmp("git-super-custody-full-walk-"),
+        witnessWalk: "every-store",
+      })
+      expect(full.detail).toMatch(/without cross-store subtraction: .*replace refs present/u)
     }
   })
 
@@ -604,6 +610,7 @@ describe("retention custody scan — gate 5 (#27443(b))", () => {
       separate.push(
         await scanCustody(fixture.root, [await componentOf(half, sidecarDir)], fixture.stores, [], {
           sidecarDir,
+          witnessWalk: "every-store",
           stream,
         }),
       )
@@ -617,6 +624,7 @@ describe("retention custody scan — gate 5 (#27443(b))", () => {
       shared.push(
         await scanCustody(fixture.root, [await componentOf(half, sidecarDir)], fixture.stores, [], {
           sidecarDir,
+          witnessWalk: "every-store",
           stream,
           indexScope,
         }),
@@ -625,6 +633,7 @@ describe("retention custody scan — gate 5 (#27443(b))", () => {
     const zeroDir = tmp("git-super-custody-shared-zero-")
     const zero = await scanCustody(fixture.root, [await componentOf([], zeroDir)], fixture.stores, [], {
       sidecarDir: zeroDir,
+      witnessWalk: "every-store",
       stream,
       indexScope,
     })
@@ -1016,7 +1025,7 @@ describe("retention custody scan — gate 5 (#27443(b))", () => {
       [component],
       [join(store.root, ".git", "objects"), join(cloneGitDir, "objects")],
       [],
-      { sidecarDir, stream: broken },
+      { sidecarDir, stream: broken, witnessWalk: "every-store" },
     )
     expect(scan.status, scan.detail).toBe("pass")
     expect(scan.detail).toContain("unreadable witness store(s) excluded")
@@ -1193,6 +1202,7 @@ describe("retention custody scan — gate 5 (#27443(b))", () => {
       try {
         return await scanCustody(fixture.root, [await componentOf([oid as string], sidecarDir)], fixture.stores, [], {
           sidecarDir,
+          witnessWalk: "every-store",
           stream: broken,
           indexScope: new CustodyIndexScope(tmp("git-super-witness-order-index-")),
         })
@@ -2409,6 +2419,7 @@ describe("retention custody scan — mirror-head ancestry (#37792)", () => {
       [],
       {
         sidecarDir,
+        witnessWalk: "every-store",
         run,
         stream,
         witnessPolicy: { targetBranch: "main" },
@@ -2725,5 +2736,101 @@ describe("retention custody scan — head closure and fetched refs (#37792)", ()
     expect(noneCut.status).toBe("unknown")
     expect(noneCut.status).not.toBe(fullCut.status)
     void remote
+  })
+})
+
+// #42533 (@cto c9569057): one retained entry's custody walked 4,297 refs across every same-repository store on hab1,
+// mostly other retained copies, when the live lender already held every at-risk object. Rank order is store order, so
+// a walk that stops once every at-risk object has appeared picks exactly the witness a full walk picks.
+describe("42533: the witness walk stops once every at-risk object has appeared", () => {
+  function threeStores(prefix: string) {
+    const source = repoWithCommit(prefix)
+    const parent = tmp(`${prefix}stores-`)
+    for (const name of ["a", "b", "c"]) git(parent, ["clone", "-q", "--no-hardlinks", source.root, name])
+    // Only the last-ranked store holds this commit.
+    writeFileSync(join(parent, "c", "c.txt"), "only in c\n")
+    git(join(parent, "c"), ["add", "c.txt"])
+    git(join(parent, "c"), ["commit", "-q", "-m", "only in c"])
+    const onlyInC = git(join(parent, "c"), ["rev-parse", "HEAD"])
+    const stores = ["a", "b", "c"].map((name) => join(parent, name, ".git", "objects"))
+    return { source, parent, onlyInC, stores }
+  }
+
+  test("an early stop chooses the same witness as a full walk, and says what it skipped", async () => {
+    const fixture = threeStores("git-super-custody-early-")
+    const scan = async (witnessWalk: "until-covered" | "every-store") => {
+      const sidecarDir = tmp("git-super-custody-early-sidecars-")
+      const runScope = new CustodyRunScope(tmp("git-super-custody-early-fragments-"))
+      const result = await scanCustody(
+        fixture.source.root,
+        [await componentOf([fixture.source.head], sidecarDir, "owned", { [fixture.source.head]: "commit" })],
+        fixture.stores,
+        [],
+        { sidecarDir, runScope, witnessWalk },
+      )
+      return { result, walks: runScope.fragmentUse.walked }
+    }
+    const full = await scan("every-store")
+    const early = await scan("until-covered")
+    expect(early.result.status, early.result.detail).toBe("pass")
+    expect(early.result.status).toBe(full.result.status)
+    expect(early.result.witnesses).toEqual(full.result.witnesses)
+    expect(early.result.witnessCount).toBe(full.result.witnessCount)
+    expect(early.walks).toBe(1)
+    expect(full.walks).toBe(3)
+    const first = realpathSync(join(fixture.parent, "a", ".git", "objects"))
+    expect(early.result.detail).toContain(`walked 1 of 3 stores; all 1 at-risk objects witnessed by ${first}`)
+    expect(full.result.detail).not.toContain("walked 1 of")
+  })
+
+  test("an object only the last store holds keeps the walk going to it, with the same witness", async () => {
+    const fixture = threeStores("git-super-custody-late-")
+    const scan = async (witnessWalk: "until-covered" | "every-store") => {
+      const sidecarDir = tmp("git-super-custody-late-sidecars-")
+      const atRisk = [fixture.source.head, fixture.onlyInC]
+      return scanCustody(
+        fixture.source.root,
+        [await componentOf(atRisk, sidecarDir, "owned", Object.fromEntries(atRisk.map((oid) => [oid, "commit"])))],
+        fixture.stores,
+        [],
+        { sidecarDir, witnessWalk },
+      )
+    }
+    const full = await scan("every-store")
+    const early = await scan("until-covered")
+    expect(early.status, early.detail).toBe("pass")
+    expect(early.witnesses).toEqual(full.witnesses)
+    expect(early.detail).not.toContain("walked ")
+  })
+
+  test("a later batch member reuses an early-stopped index only when it covers that member's objects", async () => {
+    const fixture = threeStores("git-super-custody-shared-early-")
+    const indexScope = new CustodyIndexScope(tmp("git-super-custody-shared-early-index-"))
+    const runScope = new CustodyRunScope(tmp("git-super-custody-shared-early-fragments-"))
+    const member = async (oid: string) => {
+      const sidecarDir = tmp("git-super-custody-shared-early-sidecars-")
+      return scanCustody(
+        fixture.source.root,
+        [await componentOf([oid], sidecarDir, "owned", { [oid]: "commit" })],
+        fixture.stores,
+        [],
+        { sidecarDir, runScope, indexScope },
+      )
+    }
+    const first = await member(fixture.source.head)
+    expect(first.detail).toContain("walked 1 of 3 stores")
+    expect(runScope.fragmentUse.walked).toBe(1)
+    // The shared index stopped before c, so it cannot answer for c's commit: this member walks for its own set,
+    // reusing a's fragment instead of walking it again.
+    const second = await member(fixture.onlyInC)
+    expect(second.status, second.detail).toBe("pass")
+    expect(second.witnesses.map((witness) => witness.store)).toEqual([
+      realpathSync(join(fixture.parent, "c", ".git", "objects")),
+    ])
+    expect(runScope.fragmentUse).toEqual({ walked: 3, reused: 1 })
+    // The first member's objects are all in the shared index, so a third member like it walks nothing.
+    const third = await member(fixture.source.head)
+    expect(third.witnesses).toEqual(first.witnesses)
+    expect(runScope.fragmentUse).toEqual({ walked: 3, reused: 1 })
   })
 })

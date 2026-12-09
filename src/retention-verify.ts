@@ -299,6 +299,12 @@ export type RetentionVerifyOptions = Readonly<{
    */
   fullProof?: boolean
   /**
+   * #42533 (@cto c9569057 condition 1): every entry this run may retire, in this chunk or any other. None of them is
+   * ever a custody witness: two retained copies could otherwise vouch for each other in different chunks, and only the
+   * order of the chunks would stop both going. They are dropped from the candidates before the walk.
+   */
+  witnessExclusion?: readonly string[]
+  /**
    * 34787: an explicit discard of exactly the loss gate 5 finds. It never passes gate 5; a match makes the verdict
    * `discard-candidate` and the loss is reported as `explicitLoss`. A mismatch keeps the entry and names the field.
    */
@@ -1264,9 +1270,11 @@ async function evaluateRetainedEntry(
   // A store holding a dangling alternates line is broken (#33010): it is never a custody witness (dropping a
   // witness can only keep more), and a candidate holding one is never retired.
   const broken = new Set(estate.danglingAlternates.map((line) => line.store))
-  // In a batch every member is removed, so none of them may witness another's custody.
+  // In a batch every member is removed, so none of them may witness another's custody; nor may any entry this run
+  // retires in another chunk (#42533, @cto c9569057 condition 1).
+  const notWitnesses = [...removalSet, ...(options.witnessExclusion ?? []).map((member) => resolve(member))]
   witnessStores = estate.objectDirs.filter(
-    (path) => !removalSet.some((member) => inside(member, path)) && !broken.has(path),
+    (path) => !notWitnesses.some((member) => inside(member, path)) && !broken.has(path),
   )
   const ownDangling = estate.danglingAlternates.filter((line) => inside(entryReal, line.store))
   const firstOwn = ownDangling[0]

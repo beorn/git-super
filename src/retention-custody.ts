@@ -187,6 +187,13 @@ export interface CustodyScanOptions {
    */
   readonly maxSubtractedTips?: number
   /**
+   * #42533 (@cto c9569057): `until-covered` (the default) walks the candidate stores in rank order only until every
+   * at-risk object has appeared in one; `every-store` reads them all, as before. Each object's witness is the same
+   * either way. A full walk also names every unreadable, foreign or unsubtracted store, so the tests of that per-store
+   * handling ask for it.
+   */
+  readonly witnessWalk?: "until-covered" | "every-store"
+  /**
    * 38234 (@cto b0d99f29): the entries THIS scan is retiring, as opposed to the removal superset a batch hands every
    * member. A witness whose alternate closure reaches into this set refuses the entry, exactly as a single run
    * refuses it (#27443(b)); a borrow into another member's store is only a non-witness. Absent, it is `removal`.
@@ -219,6 +226,16 @@ export interface HeadReachability {
 
 /** One built witness index: the ranked durable-ref records and the merged OID -> rank file every scan joins against. */
 interface BuiltWitnessIndex {
+  /**
+   * #42533 (@cto c9569057): how many of the candidate stores this index walked, and whether it stopped before the last
+   * because every at-risk object had already appeared in a walked store's fragment. Stores are walked in rank order,
+   * so an unwalked store could only have ranked after every object's first appearance: the consumer, which takes each
+   * object's lowest-ranked line, chooses exactly the witness a full walk would.
+   */
+  readonly walked: number
+  readonly stoppedEarly: boolean
+  /** #42533: the distinct at-risk objects the early stop counted, across this entry's components. */
+  readonly atRiskTotal?: number
   readonly records: readonly DurableRefRecord[]
   readonly formats: ReadonlyMap<string, string>
   readonly published: ReadonlyArray<Readonly<{ store: string; tip: string; repo: string; remote: string }>>
@@ -1431,6 +1448,8 @@ async function indexWitnessStores(
   onPhaseSpend?: (name: string, ms: number) => void,
   /** 37854: the subtraction bound, threaded from {@link CustodyScanOptions.maxSubtractedTips}. */
   maxSubtractedTips = MAX_SUBTRACTED_TIPS,
+  /** #42533: see {@link indexWitnessStoresReported}'s `stopWhen`. */
+  stopWhen?: (storeRecords: readonly DurableRefRecord[]) => Promise<boolean>,
 ): Promise<Awaited<ReturnType<typeof indexWitnessStoresReported>>> {
   const phaseStats = { witnessFsckMs: 0, refGraphMs: 0, refGraphEntered: false }
   onPhaseEnter?.("witnessFsck")
@@ -1453,6 +1472,7 @@ async function indexWitnessStores(
       phaseStats,
       onPhaseEnter,
       maxSubtractedTips,
+      stopWhen,
     )
   } finally {
     onPhase?.("witnessFsck", phaseStats.witnessFsckMs)
@@ -1495,7 +1515,15 @@ async function indexWitnessStoresReported(
   onPhaseEnter?: (name: string) => void,
   /** 37854: how many earlier-ranked tips one walk may subtract; the fixture proves a smaller bound keeps the witnesses. */
   maxSubtractedTips = MAX_SUBTRACTED_TIPS,
+  /**
+   * #42533 (@cto c9569057): asked after every store that published records; true ends the walk there. It is never
+   * asked before the first store, so a proof that reaches the witness walk always reads at least one store. The stores after it are never read, so they add no ref, fragment, fsck or tip.
+   */
+  stopWhen?: (storeRecords: readonly DurableRefRecord[]) => Promise<boolean>,
 ): Promise<{
+  /** #42533: how many stores, in rank order, this walk consumed, and whether `stopWhen` ended it before the last. */
+  walked: number
+  stoppedEarly: boolean
   records: DurableRefRecord[]
   formats: Map<string, string>
   published: ReadonlyArray<Readonly<{ store: string; tip: string; repo: string; remote: string }>>
@@ -1553,12 +1581,15 @@ async function indexWitnessStoresReported(
       ).catch((error: unknown): WitnessStoreRead => ({ kind: "fatal", error })),
     )
   }
+  let walked = stores.length
+  let stoppedEarly = false
   startRead(0)
   startRead(1)
-  for (let index = 0; index < stores.length; index += 1) {
+  for (let index = 0; index < walked; index += 1) {
     const store = stores[index]
     if (store === undefined) continue
     const gitDir = dirname(store)
+    const recordsAtStore = records.length
     const waiting = inFlight.get(index)
     inFlight.delete(index)
     // An expired budget launches nothing further; the entry keeps a named reason instead of a silent gap.
@@ -1672,9 +1703,21 @@ async function indexWitnessStoresReported(
     } finally {
       if (graphStarted !== undefined) phaseStats.refGraphMs += clock() - graphStarted
     }
+    // #42533 (@cto c9569057): every at-risk object has now appeared in a store ranked at or before this one, so no
+    // later store can be any object's lowest-ranked witness.
+    if (stopWhen !== undefined && records.length > recordsAtStore && (await stopWhen(records.slice(recordsAtStore)))) {
+      walked = index + 1
+      stoppedEarly = walked < stores.length
+      break
+    }
     startRead(index + readAhead)
   }
+  // #42533: a read started ahead of the stop finishes before the index is returned, so no store read outlives the
+  // proof that started it. Its result is discarded: the store was not walked.
+  await Promise.allSettled(inFlight.values())
   return {
+    walked,
+    stoppedEarly,
     records,
     formats,
     published,
@@ -1795,6 +1838,26 @@ async function rebaseWitness(
  * it stays refused, and the detail says so by name.
  */
 /** #34920: stores whose refs were walked in full because their traversal could not be shown plain. */
+/**
+ * #42533 (@cto c9569057 condition 3): an early stop names what it skipped and why, so a reader of the dry run sees the
+ * walk ended on coverage and which stores the witnesses came from.
+ */
+function walkDetail(
+  walked: number,
+  total: number,
+  stoppedEarly: boolean,
+  atRisk: number | undefined,
+  identities: ReadonlyMap<string, Readonly<{ store: string }>>,
+): string {
+  if (!stoppedEarly) return ""
+  const used = [...new Set([...identities.values()].map((record) => record.store))]
+  const by =
+    used.length === 0
+      ? ""
+      : ` by ${used.slice(0, MISSING_INLINE).join(", ")}${used.length > MISSING_INLINE ? " ..." : ""}`
+  return `; walked ${String(walked)} of ${String(total)} stores; all ${String(atRisk ?? 0)} at-risk objects witnessed${by}`
+}
+
 function vanishedDetail(stores: ReadonlyArray<string>): string {
   if (stores.length === 0) return ""
   const shown = stores.slice(0, 5).join(", ")
@@ -2641,6 +2704,8 @@ async function runCustody(
   onPhaseSpend?: (name: string, ms: number) => void,
   /** 37854: the subtraction bound this scan walks with; see {@link CustodyScanOptions.maxSubtractedTips}. */
   maxSubtractedTips = MAX_SUBTRACTED_TIPS,
+  /** #42533: see {@link CustodyScanOptions.witnessWalk}. */
+  witnessWalk: "until-covered" | "every-store" = "until-covered",
 ): Promise<CustodyScan> {
   const remaining = (): number => {
     const left = deadline === undefined ? Number.POSITIVE_INFINITY : deadline - clock()
@@ -2775,6 +2840,13 @@ async function runCustody(
   // 38234 (@cto b0d99f29): the entry's OWN removal, the only set whose borrower refuses the entry itself.
   const custodyOwnRemoval: readonly string[] = ownRemoval
   const buildIndex = async (): Promise<BuiltWitnessIndex> => {
+    // #42533 (@cto c9569057): walk the stores in rank order only until every at-risk object has appeared in one. The
+    // walked stores still answer for each object exactly as a full walk would: its lowest-ranked line is among them.
+    const uncovered = await UncoveredAtRisk.of(
+      components.map((component) => component.atRiskSidecar.path),
+      sidecarDir,
+      deadline === undefined ? { clock } : { deadline, clock },
+    )
     const indexed = await indexWitnessStores(
       stores,
       indexExclusion,
@@ -2793,6 +2865,10 @@ async function runCustody(
       onPhaseEnter,
       onPhaseSpend,
       maxSubtractedTips,
+      witnessWalk === "every-store"
+        ? undefined
+        : async (storeRecords) =>
+            (await asProofDeadline(uncovered.subtract(storeRecords.map((record) => record.fragment.path)))) === 0,
     )
     const width = String(Math.max(1, indexed.records.length)).length
     const merged = await asProofDeadline(
@@ -2804,7 +2880,7 @@ async function runCustody(
         { dir: indexDir, deadline, clock },
       ),
     )
-    return { ...indexed, index: merged }
+    return { ...indexed, atRiskTotal: uncovered.total, index: merged }
   }
   // 37792 (@cto 78e96f64 part 4): the repository each component belongs to. A store may witness a component only
   // when it mirrors that component's repository; `complete` says every component's repository is proved, so a store
@@ -2840,6 +2916,34 @@ async function runCustody(
     }
   }
   const componentRepos = { ids: componentRepoIds, complete: componentReposComplete }
+  /**
+   * #35062: one index per phase for every member with the same key. #42533 (@cto c9569057): an index that stopped
+   * early holds every object's lowest-ranked line only for the objects that had appeared when it stopped, so a later
+   * member reuses it only when its own at-risk objects all appear in it; otherwise it walks again, for its own set,
+   * reusing the fragments the earlier walk paid for.
+   */
+  const sharedIndex = async (scope: CustodyIndexScope): Promise<BuiltWitnessIndex> => {
+    const key = [
+      stores,
+      witnessPolicy?.targetBranch ?? null,
+      [...componentRepoIds].sort(),
+      componentReposComplete,
+      ancestry.allProven,
+      [...ancestry.provenRepos].sort(),
+    ]
+    const shared = await scope.witnessIndex(JSON.stringify(key), buildIndex)
+    if (!shared.stoppedEarly) return shared
+    const own = await UncoveredAtRisk.of(
+      components.map((component) => component.atRiskSidecar.path),
+      sidecarDir,
+      deadline === undefined ? { clock } : { deadline, clock },
+    )
+    if ((await asProofDeadline(own.subtract([shared.index.path]))) === 0) return shared
+    return scope.witnessIndex(
+      JSON.stringify([...key, components.map((component) => component.atRiskSidecar.sha256).sort()]),
+      buildIndex,
+    )
+  }
   // 37792 (@cto 78e96f64 part 2): when ancestry proves every component no witness is needed, so no store-wide
   // `fsck --full` runs at all; the index is still built, because it is what names the leftover objects.
   const ancestry =
@@ -2860,20 +2964,25 @@ async function runCustody(
   // fscked on its behalf; a store also serving an unproven component is still fscked, because that component needs it.
   const skipFsck = ancestry.allProven
   const skipFsckRepos = ancestry.provenRepos
-  const { records, formats, published, unsubtracted, nonWitnesses, fsckStores, foreign, unscoped, corrupt, index } =
-    indexScope === undefined
-      ? await buildIndex()
-      : await indexScope.witnessIndex(
-          JSON.stringify([
-            stores,
-            witnessPolicy?.targetBranch ?? null,
-            [...componentRepoIds].sort(),
-            componentReposComplete,
-            skipFsck,
-            [...skipFsckRepos].sort(),
-          ]),
-          buildIndex,
-        )
+  const {
+    records,
+    formats,
+    published: walkedPublished,
+    unsubtracted,
+    nonWitnesses,
+    fsckStores,
+    foreign,
+    unscoped,
+    corrupt,
+    index,
+    walked,
+    stoppedEarly,
+    atRiskTotal,
+  } = indexScope === undefined ? await buildIndex() : await sharedIndex(indexScope)
+  // #42533 (@cto c9569057): a published tip decides a component only when it is the ONE tip of that repository, and an
+  // early stop never read the later stores' tips, so a partial walk cannot tell one from several. It makes no
+  // ancestry claim: every at-risk object already appeared in a walked store, so the witness join decides each one.
+  const published = stoppedEarly ? [] : walkedPublished
   remaining()
   const witnessWriter = new SidecarWriter(sidecarDir, "txt")
   const missingWriter = new SidecarWriter(sidecarDir, "txt")
@@ -3179,7 +3288,7 @@ async function runCustody(
   }
   return {
     status: "pass",
-    detail: `${witnessCount} at-risk OID(s) each have a named surviving witness across ${stores.length} store(s), ${witnesses.length} distinct identities${rebased.length === 0 ? "" : `, plus ${String(rebased.length)} rebased commit(s) matched by whitespace-sensitive patch-id to the published main graph`}${reachability.length === 0 ? "" : `, plus ${String(reachability.length)} component(s) proven by head ancestry of the published target branch (no patch stream read; ${String(unreferencedCount)} un-witnessed leftover object(s) named, no head reaches them)`}${uncheckedDetail(unchecked)}${unsubtractedDetail(unsubtracted)}${nonWitnessDetail(nonWitnesses)}${vanishedDetail(vanished)}${foreignDetail(foreign)}${unscopedDetail(unscoped)}${corruptDetail(corrupt)}${storeHealthDetail(fsckStores)}${closureDetail(closureNotes)}${fragmentUseDetail(runScope)}`,
+    detail: `${witnessCount} at-risk OID(s) each have a named surviving witness across ${stores.length} store(s), ${witnesses.length} distinct identities${rebased.length === 0 ? "" : `, plus ${String(rebased.length)} rebased commit(s) matched by whitespace-sensitive patch-id to the published main graph`}${reachability.length === 0 ? "" : `, plus ${String(reachability.length)} component(s) proven by head ancestry of the published target branch (no patch stream read; ${String(unreferencedCount)} un-witnessed leftover object(s) named, no head reaches them)`}${uncheckedDetail(unchecked)}${unsubtractedDetail(unsubtracted)}${nonWitnessDetail(nonWitnesses)}${vanishedDetail(vanished)}${foreignDetail(foreign)}${unscopedDetail(unscoped)}${corruptDetail(corrupt)}${storeHealthDetail(fsckStores)}${closureDetail(closureNotes)}${fragmentUseDetail(runScope)}${walkDetail(walked, stores.length, stoppedEarly, atRiskTotal, identities)}`,
     witnesses,
     witnessCount,
     ...(witnessSidecar === undefined ? {} : { witnessSidecar }),
@@ -3273,6 +3382,72 @@ async function commitRoots(
     return { unknown: `log in ${gitDir} did not describe commit root ${missingSubject}` }
   }
   return { roots: [...tips].sort().map((oid) => ({ oid, subject: subjects.get(oid) ?? "" })) }
+}
+
+/**
+ * #42533 (@cto c9569057): the at-risk objects no walked witness store has emitted yet, kept as a sorted sidecar so the
+ * set never has to fit in memory. Each store's fragments are subtracted as the walk reaches it; once nothing is left,
+ * every object's lowest-ranked witness candidate is among the stores already walked.
+ */
+export class UncoveredAtRisk {
+  #path: string
+  #count: number
+  readonly total: number
+  readonly #dir: string
+  readonly #options: Readonly<{ deadline?: number; clock?: () => number }>
+
+  private constructor(ref: SidecarRef, dir: string, options: Readonly<{ deadline?: number; clock?: () => number }>) {
+    this.#path = ref.path
+    this.#count = ref.count
+    this.total = ref.count
+    this.#dir = dir
+    this.#options = options
+  }
+
+  /** The distinct objects of every component's at-risk sidecar (each sorted by OID), one OID per line. */
+  static async of(
+    atRisk: readonly string[],
+    dir: string,
+    options: Readonly<{ deadline?: number; clock?: () => number }> = {},
+  ): Promise<UncoveredAtRisk> {
+    const writer = new SidecarWriter(dir, "txt")
+    await mergeSorted(
+      atRisk.map((path, index) => ({ label: `at-risk-${String(index)}`, lines: readLines(path), keyOf: oidKey })),
+      (key) => writer.add(key),
+      options,
+    )
+    return new UncoveredAtRisk(await writer.finish(), dir, options)
+  }
+
+  get count(): number {
+    return this.#count
+  }
+
+  /** Drops every object one of `fragments` (sorted reachability sidecars) emits; returns how many are left. */
+  async subtract(fragments: readonly string[]): Promise<number> {
+    if (this.#count === 0 || fragments.length === 0) return this.#count
+    const writer = new SidecarWriter(this.#dir, "txt")
+    await mergeSorted(
+      [
+        { label: "uncovered", lines: readLines(this.#path), keyOf: oidKey },
+        ...fragments.map((path, index) => ({
+          label: `fragment-${String(index)}`,
+          lines: readLines(path),
+          keyOf: oidKey,
+        })),
+      ],
+      (key, groups) => {
+        const open = groups.some((group) => group.label === "uncovered" && group.lines.length > 0)
+        const seen = groups.some((group) => group.label !== "uncovered" && group.lines.length > 0)
+        if (open && !seen) writer.add(key)
+      },
+      this.#options,
+    )
+    const left = await writer.finish()
+    this.#path = left.path
+    this.#count = left.count
+    return this.#count
+  }
 }
 
 /**
@@ -3376,6 +3551,7 @@ export async function scanCustody(
       options.onPhaseEnter,
       options.onPhaseSpend,
       options.maxSubtractedTips ?? MAX_SUBTRACTED_TIPS,
+      options.witnessWalk ?? "until-covered",
     )
   } catch (error) {
     return {
