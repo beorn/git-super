@@ -166,6 +166,8 @@ async function atRiskComponent(
   }
   return {
     component: ".git",
+    ledger: "built",
+    rootsDigest: "0".repeat(64),
     effective: rows.length,
     independent: 0,
     atRisk: rows.length,

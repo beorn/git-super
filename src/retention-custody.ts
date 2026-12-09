@@ -38,6 +38,7 @@ import {
   observeRefs,
   refObservationKey,
   type ComponentContents,
+  type ComponentIdentity,
   type GitRun,
   type GitRunOptions,
   type GitStreamFactory,
@@ -2302,7 +2303,8 @@ async function readRemoteSnapshot(
 export async function proveRemoteRedundancy(
   args: Readonly<{
     copyRoot: string
-    component: ComponentContents
+    /** #42533: the proof reads only the component's identity, so both gate-4 readings (built or roots-only) qualify. */
+    component: ComponentIdentity
     run: GitRun
     remaining: () => number
     observations: RefObservations
