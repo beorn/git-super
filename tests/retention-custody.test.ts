@@ -1690,6 +1690,29 @@ describe("retention custody scan — gate 5 (#27443(b))", () => {
     expect(advertisements).toBe(2)
   })
 
+  // #42533: every entry of a pass asked realpath and isObjectDir of every estate store again (~284k per entry on hab1,
+  // 91 s of CPU each). They are facts of the store, so the pass computes them once; a fresh pass computes them again.
+  test("one pass resolves each candidate store path once, and a fresh pass resolves it again", async () => {
+    const { work, primary } = publishedStores("git-super-custody-paths-")
+    const sidecarDir = tmp("git-super-custody-paths-sidecars-")
+    const landed = git(work, ["rev-parse", "HEAD"])
+    const component = { ...(await componentOf([landed], sidecarDir)), gitDir: join(work, ".git") }
+    const scope = new CustodyRunScope()
+    const proof = (runScope: CustodyRunScope) =>
+      scanCustody(work, [component], [join(primary, ".git", "objects")], [], {
+        sidecarDir,
+        witnessPolicy: { targetBranch: "main" },
+        runScope,
+      })
+    const first = await proof(scope)
+    const second = await proof(scope)
+    expect([first.status, second.status]).toEqual(["pass", "pass"])
+    expect(scope.storePathUse).toEqual({ computed: 1, reused: 1 })
+    const held = new CustodyRunScope()
+    expect((await proof(held)).status).toBe("pass")
+    expect(held.storePathUse).toEqual({ computed: 1, reused: 0 })
+  })
+
   test("a remote that cannot be read is unknown and names the remote, never a fallback to local refs", async () => {
     const { work, primary } = publishedStores("git-super-custody-unreachable-")
     writeFileSync(join(work, "b.txt"), "beta\n")

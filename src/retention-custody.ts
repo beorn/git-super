@@ -350,6 +350,19 @@ export class CustodyRunScope {
    * same timeout for every entry; it stays `failed` and never passes for a snapshot.
    */
   readonly remoteSnapshots = new Map<string, RemoteSnapshot>()
+  /**
+   * #42533: each candidate witness path's canonical store and whether it is a Git object directory. These are facts
+   * of the store, not of the entry (93f4ba37), and every entry of a batch asked them of the whole estate again:
+   * ~284k realpath + isObjectDir checks per entry, 91 s of CPU on hab1. A path seen vanished stays vanished for the
+   * pass. A store that vanishes after its facts are kept fails its own read and is excluded, which only keeps more;
+   * the held pass gets a new scope and checks every path again.
+   */
+  readonly storePaths = new Map<
+    string,
+    Readonly<{ vanished: true } | { canonical: string; present: boolean; objectDir: boolean }>
+  >()
+  /** #42533: how many path facts this pass computed; a later entry reuses them. */
+  readonly storePathUse = { computed: 0, reused: 0 }
 }
 
 const HEX40 = /^[0-9a-f]{40}$/u
@@ -1500,7 +1513,7 @@ async function indexWitnessStoresReported(
 }> {
   const records: DurableRefRecord[] = []
   const fsckStores: string[] = []
-  const prior: Array<Readonly<{ store: string; tip: string; plain: boolean }>> = []
+  const prior = new EarlierTips()
   const unsubtracted: string[] = []
   const nonWitnesses: string[] = []
   const foreign: string[] = []
@@ -1603,20 +1616,7 @@ async function indexWitnessStoresReported(
         // did: always this store's own earlier refs; another store's only when both traversals are plain. The object
         // set each ref emits shrinks, but the minimum-rank ref reaching an OID still emits it (none of its subtracted
         // tips are earlier-ranked reachers), so the labeled merge picks the same witness as a full walk.
-        const subtract: string[] = []
-        const seen = new Set<string>()
-        for (
-          let earlierIndex = prior.length - 1;
-          earlierIndex >= 0 && subtract.length < maxSubtractedTips;
-          earlierIndex -= 1
-        ) {
-          const earlier = prior[earlierIndex]
-          if (earlier === undefined) continue
-          if (earlier.store !== store && !(earlier.plain && read.plain)) continue
-          if (seen.has(earlier.tip)) continue
-          seen.add(earlier.tip)
-          subtract.push(earlier.tip)
-        }
+        const subtract = prior.subtractFor(store, read.plain, maxSubtractedTips)
         // 37792 (@cto f66720e5): a walk this store cannot finish is the store's own unreadability, so the store is
         // excluded by name; an expired budget is not, and keeps the entry unknown.
         let fragment: SidecarRef
@@ -1661,7 +1661,7 @@ async function indexWitnessStoresReported(
       // entry unknown; only a store that cannot be read is excluded.
       if (!(error instanceof CorruptStoreError)) throw error
       records.length = mark.records
-      prior.length = mark.prior
+      prior.truncate(mark.prior)
       published.length = mark.published
       unsubtracted.length = mark.unsubtracted
       fsckStores.length = mark.fsckStores
@@ -2674,25 +2674,51 @@ async function runCustody(
   // keep more. Any other failure (EACCES, I/O, a malformed store) stays as before, and the estate facts keep the path.
   const vanished: string[] = []
   const canonical: string[] = []
-  for (const store of witnessStores) {
+  const objectDirs = new Map<string, boolean | undefined>()
+  // #42533: the path facts below are the same for every entry of a pass, so they come from the run scope when there
+  // is one. Without a scope (a single proof) they are read here, exactly as before.
+  const pathFacts = (
+    store: string,
+  ): Readonly<{ vanished: true } | { canonical: string; present: boolean; objectDir: boolean }> => {
+    const kept = runScope?.storePaths.get(store)
+    if (kept !== undefined) {
+      if (runScope !== undefined) runScope.storePathUse.reused += 1
+      return kept
+    }
+    let facts: Readonly<{ vanished: true } | { canonical: string; present: boolean; objectDir: boolean }>
     try {
-      canonical.push(realpathSync(store))
+      const real = realpathSync(store)
+      // 34127 (@dev/11 2026-11-23 live kick): a path that resolved a moment ago and is gone now is vanished — dropped,
+      // never a verdict. One that is still there and is not an object directory stays the hard unknown it always was:
+      // that is corruption, not a moving estate.
+      const present = existsSync(real)
+      facts = { canonical: real, present, objectDir: present && isObjectDir(real) }
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") throw error
-      vanished.push(store)
+      facts = { vanished: true }
     }
+    if (runScope !== undefined) {
+      runScope.storePaths.set(store, facts)
+      runScope.storePathUse.computed += 1
+    }
+    return facts
+  }
+  for (const store of witnessStores) {
+    const facts = pathFacts(store)
+    if ("vanished" in facts) {
+      vanished.push(store)
+      continue
+    }
+    canonical.push(facts.canonical)
+    objectDirs.set(facts.canonical, facts.present ? facts.objectDir : undefined)
   }
   const candidates = [...new Set(canonical)].filter((store) => !removal.some((root) => within(root, store))).sort()
-  // 34127 (@dev/11 2026-11-23 live kick): the same race lands HERE when the path resolved a moment ago and is gone
-  // before it can be checked. A store that is gone joins the vanished list above — dropped, never a verdict. A store
-  // that is still there and is not an object directory stays the hard unknown it always was: that is corruption, not
-  // a moving estate, and calling it vanished would pay three rescans and then mislabel a real proof failure.
   const stores = candidates.filter((store) => {
-    if (existsSync(store)) return true
+    if (objectDirs.get(store) !== undefined) return true
     vanished.push(store)
     return false
   })
-  const badStore = stores.find((store) => !isObjectDir(store))
+  const badStore = stores.find((store) => objectDirs.get(store) !== true)
   if (badStore !== undefined) {
     return {
       status: "unknown",
@@ -3247,6 +3273,69 @@ async function commitRoots(
     return { unknown: `log in ${gitDir} did not describe commit root ${missingSubject}` }
   }
   return { roots: [...tips].sort().map((oid) => ({ oid, subject: subjects.get(oid) ?? "" })) }
+}
+
+/**
+ * The tips earlier stores' walks already emitted, in rank order, indexed so one walk's subtract list costs what it
+ * returns instead of a scan of every earlier tip (#42533: about 4,300 tips per entry made that scan O(tips^2), 57 s of
+ * CPU per entry). A walk subtracts this store's own earlier tips and, when both traversals are plain, every plain
+ * store's: the newest first, each tip once, at most `max`. The list is the one the full backward scan built, so a
+ * fragment's cache key and its walk are unchanged.
+ */
+export class EarlierTips {
+  readonly #tips: Array<Readonly<{ store: string; tip: string; plain: boolean }>> = []
+  readonly #byStore = new Map<string, number[]>()
+  readonly #plain: number[] = []
+  /** How many earlier tips the last `subtractFor` looked at; the cost test reads it. */
+  visited = 0
+
+  get length(): number {
+    return this.#tips.length
+  }
+
+  push(entry: Readonly<{ store: string; tip: string; plain: boolean }>): void {
+    const index = this.#tips.length
+    this.#tips.push(entry)
+    const own = this.#byStore.get(entry.store)
+    if (own === undefined) this.#byStore.set(entry.store, [index])
+    else own.push(index)
+    if (entry.plain) this.#plain.push(index)
+  }
+
+  /** Drops every tip pushed at or after `length` (a store excluded as corrupt takes its tips back out). */
+  truncate(length: number): void {
+    for (let index = this.#tips.length - 1; index >= length; index -= 1) {
+      const entry = this.#tips[index] as Readonly<{ store: string; tip: string; plain: boolean }>
+      const own = this.#byStore.get(entry.store)
+      own?.pop()
+      if (own?.length === 0) this.#byStore.delete(entry.store)
+      if (entry.plain) this.#plain.pop()
+    }
+    this.#tips.length = Math.min(this.#tips.length, length)
+  }
+
+  subtractFor(store: string, plain: boolean, max: number): string[] {
+    const own = this.#byStore.get(store) ?? []
+    const shared = plain ? this.#plain : []
+    const subtract: string[] = []
+    const seen = new Set<string>()
+    let ownAt = own.length - 1
+    let sharedAt = shared.length - 1
+    this.visited = 0
+    while (subtract.length < max && (ownAt >= 0 || sharedAt >= 0)) {
+      const ownIndex = ownAt >= 0 ? (own[ownAt] as number) : -1
+      const sharedIndex = sharedAt >= 0 ? (shared[sharedAt] as number) : -1
+      const index = Math.max(ownIndex, sharedIndex)
+      if (ownIndex === index) ownAt -= 1
+      if (sharedIndex === index) sharedAt -= 1
+      this.visited += 1
+      const tip = (this.#tips[index] as Readonly<{ tip: string }>).tip
+      if (seen.has(tip)) continue
+      seen.add(tip)
+      subtract.push(tip)
+    }
+    return subtract
+  }
 }
 
 /**
