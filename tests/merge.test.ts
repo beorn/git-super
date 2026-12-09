@@ -5237,10 +5237,12 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
     git(submodule, "update-ref", "refs/remotes/origin/main", fixture.alphaBase)
     const local = createLocalGitProcess()
     const network: string[] = []
+    const reports: string[] = []
 
     const result = await superMerge({
       repo: fixture.product,
       commit: "origin/main",
+      report: (line) => reports.push(line),
       git: {
         run: async (request) => {
           const verb = request.args.find((arg, index) => !arg.startsWith("-") && request.args[index - 1] !== "-c")
@@ -5258,6 +5260,7 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
       state: "updated",
     })
     expect(network).toEqual([])
+    expect(reports).toEqual([expect.stringContaining("component main read from refs/remotes/origin/main")])
     const settled = result.gitlinks.find((row) => row.path === "packages/alpha")
     expect(settled).toMatchObject({
       path: "packages/alpha",
@@ -5276,6 +5279,69 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
     expect(git(fixture.product, "ls-tree", "HEAD", "--", "packages/alpha")).toBe(
       `160000 commit ${composed}\tpackages/alpha`,
     )
+    expect(git(fixture.product, "status", "--porcelain=v1")).toBe("")
+  })
+
+  /**
+   * @failure #42930: the catch-up took ANY remote-tracking ref as the published superproject, so
+   *          `git super merge origin/<a task branch>` read that branch's gitlinks as component main, composed
+   *          locally and pushed nothing. Only the remote's own main is the publication; another remote branch keeps
+   *          the remote read, which a seat cannot reach and so refuses loudly.
+   * @level l1
+   * @consumer every seat catching up (/worktree § Catch up to main)
+   */
+  it("reads component main from its remote when the merge names a remote branch that is not main (42930)", async () => {
+    const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-catchup-not-main-"))
+    roots.push(fixtureRoot)
+    const fixture = createProductFixture(fixtureRoot)
+    for (const path of ["packages/alpha", "vendor/beta"]) {
+      git(fixture.product, "config", "--file", ".gitmodules", `submodule.${path}.branch`, "main")
+    }
+    git(fixture.product, "commit", "-q", "-am", "declare component branches")
+    const pins = divergedAlphaPins(
+      fixture,
+      [["main-side.ts", "export const main = 1\n"]],
+      [["change-side.ts", "export const change = 1\n"]],
+    )
+    const submodule = join(fixture.product, "packages/alpha")
+    // Another seat's task branch as fetched: a remote-tracking ref, but not the superproject's published main.
+    git(fixture.product, "update-ref", "refs/remotes/origin/task-other", git(fixture.product, "rev-parse", "main"))
+    git(fixture.product, "switch", "-q", "candidate-diverged-pin")
+    git(submodule, "checkout", "-q", pins.theirs)
+    for (const [path, repository] of [
+      ["packages/alpha", fixture.alpha],
+      ["vendor/beta", fixture.beta],
+    ] as const) {
+      const checkout = join(fixture.product, path)
+      git(checkout, "config", "--unset", `url.${repository}.insteadOf`)
+      git(checkout, "config", "url.github-refused-use-yrd-or-hallo-app://.insteadOf", "https://git-super.test/")
+    }
+    const head = git(fixture.product, "rev-parse", "HEAD")
+    const local = createLocalGitProcess()
+    const network: string[] = []
+
+    const result = await superMerge({
+      repo: fixture.product,
+      commit: "origin/task-other",
+      git: {
+        run: async (request) => {
+          const verb = request.args.find((arg, index) => !arg.startsWith("-") && request.args[index - 1] !== "-c")
+          if (verb === "fetch" || verb === "push" || verb === "ls-remote") {
+            network.push(`git -C ${request.repo} ${request.args.join(" ")}`)
+          }
+          return local.run(request)
+        },
+      },
+    })
+
+    // The task branch's pin is not component main: the merge asks the component remote, as for any other target.
+    expect(network.some((line) => line.startsWith(`git -C ${submodule} `))).toBe(true)
+    expect({ code: result.detail?.code, state: result.state }).toEqual({
+      code: "gitlink-compose-unavailable",
+      state: "failed",
+    })
+    expect(result.detail?.message).toContain("submodule-main-unreadable")
+    expect(git(fixture.product, "rev-parse", "HEAD")).toBe(head)
     expect(git(fixture.product, "status", "--porcelain=v1")).toBe("")
   })
 
@@ -5324,10 +5390,12 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
     git(leafCheckout, "update-ref", "refs/remotes/origin/main", fixture.leafBase)
     const local = createLocalGitProcess()
     const network: string[] = []
+    const reports: string[] = []
 
     const result = await superMerge({
       repo: fixture.product,
       commit: "origin/main",
+      report: (line) => reports.push(line),
       git: {
         run: async (request) => {
           const verb = request.args.find((arg, index) => !arg.startsWith("-") && request.args[index - 1] !== "-c")
@@ -5345,6 +5413,7 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
       state: "updated",
     })
     expect(network).toEqual([])
+    expect(reports).toEqual([expect.stringContaining("component main read from refs/remotes/origin/main")])
     expect(result.descents).toEqual([
       {
         parent: "packages/alpha",

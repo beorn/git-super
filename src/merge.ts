@@ -4294,9 +4294,10 @@ async function publishedSubmoduleMain(
 }
 
 /**
- * The remote-tracking ref `commit` names, when it names one: the published superproject a catch-up merges. A
- * commit named any other way (an object id, a local branch) is not a publication, and its merge reads component
- * mains from their remotes as before.
+ * The superproject's published main, when `commit` names it: `refs/remotes/<remote>/<main>`, where main is the branch
+ * `refs/remotes/<remote>/HEAD` points to, or `main` when that is unset (42930). Any other ref, a remote task branch
+ * included, is not a publication, nor is a commit named any other way (an object id, a local branch); their merge
+ * reads component mains from their remotes as before.
  */
 async function publishedMergeTarget(
   git: GitProcess,
@@ -4306,7 +4307,11 @@ async function publishedMergeTarget(
 ): Promise<string | undefined> {
   const named = await run(git, root, ["rev-parse", "--symbolic-full-name", commit], timeoutMs)
   const ref = named.code === 0 ? named.stdout.trim() : ""
-  return ref.startsWith("refs/remotes/") ? ref : undefined
+  const remote = /^refs\/remotes\/([^/]+)\//.exec(ref)?.[1]
+  if (remote === undefined) return undefined
+  const head = await run(git, root, ["symbolic-ref", "-q", `refs/remotes/${remote}/HEAD`], timeoutMs)
+  const main = head.code === 0 && head.stdout.trim() !== "" ? head.stdout.trim() : `refs/remotes/${remote}/main`
+  return ref === main ? ref : undefined
 }
 
 /**
