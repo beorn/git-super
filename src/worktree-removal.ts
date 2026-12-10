@@ -372,7 +372,7 @@ export async function assertExcludedRemovalCustody(
   const checkout = realpathSync(requested)
   const parents: RemovalParent[] = []
   const candidates = removalBorrowers(commonDir, gitDir, true)
-  const knownAdmins = new Set(candidates.map(({ adminDir }) => adminDir))
+  const knownAdmins = new Map(candidates.map(({ adminDir }) => [adminDir, registrationIdentity(adminDir)]))
   const incomplete = checkIncompleteRemovalBorrowers([checkout], gitDir, commonDir, candidates, report)
   for (const candidate of [{ adminDir: gitDir, name: "target" }, ...candidates]) {
     if (incomplete.has(candidate.adminDir)) continue
@@ -465,9 +465,15 @@ export async function assertExcludedRemovalCustody(
             `worktree registration ${adminDir} gained a HEAD during removal; retry to check its borrower custody`,
           )
         }
-        if (!knownAdmins.has(adminDir)) {
+        const previousIdentity = knownAdmins.get(adminDir)
+        if (previousIdentity === undefined) {
           throw new Error(
             `worktree registration ${adminDir} appeared during removal; retry to check its borrower custody`,
+          )
+        }
+        if (registrationIdentity(adminDir) !== previousIdentity) {
+          throw new Error(
+            `worktree registration ${adminDir} was replaced during removal; retry to check its borrower custody`,
           )
         }
       }
@@ -477,6 +483,11 @@ export async function assertExcludedRemovalCustody(
       }
     },
   }
+}
+
+function registrationIdentity(admin: string): string {
+  const { dev, ino, birthtimeNs } = lstatSync(admin, { bigint: true })
+  return `${dev}:${ino}:${birthtimeNs}`
 }
 
 /** An incomplete registration may be skipped only after proving it cannot borrow from this removal. */

@@ -1506,6 +1506,7 @@ describe("createGitWorktreeStore", () => {
     "common pointer",
     "late",
     "repaired",
+    "replaced",
   ] as const)("checks an incomplete registration during an excluded removal preview with %s", async (custody) => {
     const root = await mkdtemp(join(canonicalTmpdir(), "git-super-incomplete-registration-"))
     try {
@@ -1515,13 +1516,20 @@ describe("createGitWorktreeStore", () => {
       git(fixture.product, ["commit", "-q", "-m", "add excluded component"])
       const target = join(root, "target")
       const unrelated = join(root, "unrelated")
+      const registered = join(root, "registered")
       git(fixture.product, ["worktree", "add", "-q", "--detach", target, "HEAD"])
       git(fixture.product, ["worktree", "add", "-q", "--detach", unrelated, "HEAD"])
+      let registeredAdmin: string | undefined
+      if (custody === "replaced") {
+        git(fixture.product, ["worktree", "add", "-q", "--detach", registered, "HEAD"])
+        registeredAdmin = git(registered, ["rev-parse", "--absolute-git-dir"]).trim()
+      }
       const targetAdmin = git(target, ["rev-parse", "--absolute-git-dir"]).trim()
       const unrelatedAdmin = git(unrelated, ["rev-parse", "--absolute-git-dir"]).trim()
       const borrowerStore = join(unrelatedAdmin, "modules", "vendor", "alpha")
       const alternates = join(borrowerStore, "objects", "info", "alternates")
-      const checkoutLender = custody === "checkout lender" || custody === "late" || custody === "repaired"
+      const checkoutLender =
+        custody === "checkout lender" || custody === "late" || custody === "repaired" || custody === "replaced"
       const targetStore = checkoutLender
         ? join(target, "fixture-lender")
         : join(targetAdmin, "modules", "vendor", "alpha")
@@ -1559,7 +1567,7 @@ describe("createGitWorktreeStore", () => {
       const preservedStore = custody === "no stores" ? privateStore : join(root, "preserved-excluded-store")
       if (preservedStore !== privateStore) await rename(privateStore, preservedStore)
 
-      if (custody === "late" || custody === "repaired") {
+      if (custody === "late" || custody === "repaired" || custody === "replaced") {
         let admissions = 0
         await expect(
           createLocalGitWorktreeStore({ repo: fixture.product }).remove(target, {
@@ -1567,11 +1575,23 @@ describe("createGitWorktreeStore", () => {
             excludedSubmodules: [excluded],
             beforeRemove: async () => {
               if (++admissions !== 2) return
+              if (registeredAdmin !== undefined) {
+                const priorAdmin = join(root, "prior-registration")
+                await rename(registeredAdmin, priorAdmin)
+                await fsPromises.cp(priorAdmin, registeredAdmin, { recursive: true })
+                return
+              }
               await writeFile(alternates, `${join(targetStore, "objects")}\n`)
               if (custody === "repaired") await rename(join(root, "unrelated-HEAD"), join(unrelatedAdmin, "HEAD"))
             },
           }),
-        ).rejects.toThrow(custody === "repaired" ? "gained a HEAD during removal" : "would be removed")
+        ).rejects.toThrow(
+          custody === "replaced"
+            ? "was replaced during removal"
+            : custody === "repaired"
+              ? "gained a HEAD during removal"
+              : "would be removed",
+        )
         expect(admissions).toBe(2)
         expect(existsSync(target)).toBe(true)
         expect(existsSync(unrelated)).toBe(true)
