@@ -39,6 +39,7 @@ import type { GitProcess } from "./process.ts"
 import type { ConsultedRepository, NotCompared } from "./diff.ts"
 import type { Git, WorktreeInspection } from "./worktree.ts"
 import { removalBorrowers, type RemovalBorrower } from "./worktree-administration.ts"
+import { shellQuote } from "./shell-command.ts"
 
 /** What a removal guard needs to know about the store it is about to destroy (28661). */
 export type PrivateStoreCustody = Readonly<{
@@ -354,6 +355,7 @@ export async function assertExcludedRemovalCustody(
   gitDir: string,
   commonDir: string,
   excludedSubmodules: readonly string[] = [],
+  report?: (message: string) => void,
 ): Promise<ExcludedRemovalCustody> {
   validateExcludedSubmodules(excludedSubmodules)
   if (excludedSubmodules.length === 0) {
@@ -362,6 +364,15 @@ export async function assertExcludedRemovalCustody(
   const checkout = realpathSync(requested)
   const parents: RemovalParent[] = []
   for (const candidate of [{ adminDir: gitDir, name: "target" }, ...removalBorrowers(commonDir, gitDir)]) {
+    if (
+      candidate.adminDir !== gitDir &&
+      candidate.adminDir !== commonDir &&
+      !present(join(candidate.adminDir, "HEAD"))
+    ) {
+      const checked = checkIncompleteBorrower(candidate.adminDir, checkout, gitDir)
+      report?.(`skipped unrelated worktree registration ${candidate.adminDir} (missing HEAD); ${checked}`)
+      continue
+    }
     const parentProcess: GitProcess = {
       run: (request) =>
         process.run({ ...request, repo: checkout, args: ["--git-dir", candidate.adminDir, ...request.args] }),
@@ -442,6 +453,73 @@ export async function assertExcludedRemovalCustody(
       .filter((entry) => entry.exclusion?.classification === "absent")
       .map((entry) => entry.path),
     borrowers: parents.filter((entry) => entry.name !== "target"),
+  }
+}
+
+/** An incomplete registration may be skipped only after proving it cannot borrow from this removal. */
+function checkIncompleteBorrower(admin: string, checkout: string, lender: string): string {
+  const pointer = join(admin, "gitdir")
+  let recovery = `inspect ${pointer} for the worktree path and recover it with yrd env close`
+  try {
+    if (!lstatSync(pointer).isFile()) throw new Error(`not a regular pointer file: ${pointer}`)
+    const target = readFileSync(pointer, "utf8").trim()
+    if (isAbsolute(target) && basename(target) === ".git") {
+      recovery = `recover it with yrd env close ${shellQuote(dirname(target))}`
+    }
+  } catch (error) {
+    recovery += ` (${String(error)})`
+  }
+
+  const modules = join(admin, "modules")
+  const rootObjects = join(admin, "objects")
+  try {
+    if (!present(join(lender, "modules")) && !present(join(lender, "objects"))) {
+      return `this removal has no private object stores; ${recovery}`
+    }
+    if (!present(modules) && !present(rootObjects)) return `the registration has no private object stores; ${recovery}`
+
+    const seeds = new Set<string>()
+    const checkStore = (path: string): void => {
+      if (within(checkout, path) || within(lender, path)) throw new Error(`object store ${path} would be removed`)
+    }
+    const addStore = (path: string): void => {
+      const canonical = realpathSync(path)
+      checkStore(path)
+      checkStore(canonical)
+      if (!statSync(canonical).isDirectory()) throw new Error(`unrecognized object store ${path}`)
+      seeds.add(canonical)
+    }
+    if (present(rootObjects)) addStore(rootObjects)
+    if (present(modules)) {
+      if (!lstatSync(modules).isDirectory()) throw new Error(`unrecognized module directory ${modules}`)
+      for (const entry of borrowerEntries(modules, undefined)) {
+        const path = join(entry.parentPath, entry.name)
+        if (entry.name === "objects") addStore(path)
+        else if (entry.name === "commondir" || (entry.isSymbolicLink() && entry.name !== "alternates")) {
+          throw new Error(`unrecognized module store layout at ${path}`)
+        }
+      }
+    }
+    const checked = new Set([...seeds].map((store) => join(store, "info", "alternates")))
+    alternatesLineageSync([...seeds], "", undefined, {
+      strictReads: true,
+      onDeclaration: (_store, declared, canonical) => {
+        checkStore(declared)
+        checkStore(canonical)
+      },
+      onEdge: (_store, target) => checked.add(join(target, "info", "alternates")),
+      onDangling: (store, target) => {
+        throw new Error(`${store} declares an unavailable alternate ${target}`)
+      },
+    })
+    return `checked alternates at ${[...checked].join(", ") || "no object stores found"}; ${recovery}`
+  } catch (error) {
+    throw new Error(
+      `worktree registration ${admin} is missing HEAD; cannot prove borrower custody: ${String(error)}; ${recovery}`,
+      {
+        cause: error,
+      },
+    )
   }
 }
 

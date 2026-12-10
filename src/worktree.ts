@@ -1613,6 +1613,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       gitDir,
       common,
       excludedSubmodules,
+      options.report,
     )
     if (custody.notCompared.some((entry) => entry.reason !== "excluded")) {
       return { gitDir, rehome: undefined, notCompared: custody.notCompared, stores: [] }
