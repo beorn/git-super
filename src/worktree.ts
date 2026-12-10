@@ -1616,7 +1616,13 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       options.report,
     )
     if (custody.notCompared.some((entry) => entry.reason !== "excluded")) {
-      return { gitDir, rehome: undefined, notCompared: custody.notCompared, stores: [] }
+      return {
+        gitDir,
+        rehome: undefined,
+        notCompared: custody.notCompared,
+        stores: [],
+        recheckIncompleteBorrowers: custody.recheckIncompleteBorrowers,
+      }
     }
     // Every destructive removal walks the slot's own `modules/` inventory, whether or not any submodule is
     // excluded: a store no HEAD declaration names is destroyed with the slot, so positive value preserves it.
@@ -1636,6 +1642,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       rehome,
       notCompared: [...custody.notCompared, ...rehome.notCompared],
       stores,
+      recheckIncompleteBorrowers: custody.recheckIncompleteBorrowers,
     }
   }
   /**
@@ -2737,6 +2744,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           }
           // Shared mutation must never proceed without reacquiring the root writer after custody proof.
           if (mutationLease === undefined) throw new Error(`${path}: root writer lease is not held before removal`)
+          prepared.recheckIncompleteBorrowers()
           if (removeOptions.noRehome === true) {
             const borrowers = await rehome.inspect()
             if (borrowers.length > 0) {
@@ -2786,6 +2794,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             )
           }
           await admitCaller()
+          prepared.recheckIncompleteBorrowers()
 
           // Target-only two-phase removal (#27551, CTO ruling beadc3d2):
           // Phase 1 (under mutation lock):

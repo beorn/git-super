@@ -346,6 +346,7 @@ type ExcludedRemovalCustody = Readonly<{
   /** Excluded paths with no declaration identity at HEAD and nothing on disk: a store here stays unclaimed. */
   unclaimedExclusions: readonly string[]
   borrowers: readonly RemovalParent[]
+  recheckIncompleteBorrowers: () => void
 }>
 
 export async function assertExcludedRemovalCustody(
@@ -359,20 +360,21 @@ export async function assertExcludedRemovalCustody(
 ): Promise<ExcludedRemovalCustody> {
   validateExcludedSubmodules(excludedSubmodules)
   if (excludedSubmodules.length === 0) {
-    return { notCompared: [], declaredPaths: [], excludedStores: [], unclaimedExclusions: [], borrowers: [] }
+    return {
+      notCompared: [],
+      declaredPaths: [],
+      excludedStores: [],
+      unclaimedExclusions: [],
+      borrowers: [],
+      recheckIncompleteBorrowers: () => undefined,
+    }
   }
   const checkout = realpathSync(requested)
   const parents: RemovalParent[] = []
-  for (const candidate of [{ adminDir: gitDir, name: "target" }, ...removalBorrowers(commonDir, gitDir)]) {
-    if (
-      candidate.adminDir !== gitDir &&
-      candidate.adminDir !== commonDir &&
-      !present(join(candidate.adminDir, "HEAD"))
-    ) {
-      const checked = checkIncompleteBorrower(candidate.adminDir, checkout, gitDir)
-      report?.(`skipped unrelated worktree registration ${candidate.adminDir} (missing HEAD); ${checked}`)
-      continue
-    }
+  const candidates = removalBorrowers(commonDir, gitDir)
+  const incomplete = checkIncompleteRemovalBorrowers(checkout, gitDir, commonDir, candidates, report)
+  for (const candidate of [{ adminDir: gitDir, name: "target" }, ...candidates]) {
+    if (incomplete.has(candidate.adminDir)) continue
     const parentProcess: GitProcess = {
       run: (request) =>
         process.run({ ...request, repo: checkout, args: ["--git-dir", candidate.adminDir, ...request.args] }),
@@ -453,17 +455,50 @@ export async function assertExcludedRemovalCustody(
       .filter((entry) => entry.exclusion?.classification === "absent")
       .map((entry) => entry.path),
     borrowers: parents.filter((entry) => entry.name !== "target"),
+    recheckIncompleteBorrowers() {
+      const current = removalBorrowers(commonDir, gitDir)
+      for (const { adminDir } of current) {
+        if (incomplete.has(adminDir) && present(join(adminDir, "HEAD"))) {
+          throw new Error(
+            `worktree registration ${adminDir} gained a HEAD during removal; retry to check its borrower custody`,
+          )
+        }
+      }
+      for (const admin of checkIncompleteRemovalBorrowers(checkout, gitDir, commonDir, current, report, incomplete)) {
+        incomplete.add(admin)
+      }
+    },
   }
 }
 
 /** An incomplete registration may be skipped only after proving it cannot borrow from this removal. */
-function checkIncompleteBorrower(admin: string, checkout: string, lender: string): string {
+function checkIncompleteRemovalBorrowers(
+  checkout: string,
+  lender: string,
+  common: string,
+  candidates: readonly RemovalBorrower[],
+  report?: (message: string) => void,
+  previouslyReported?: ReadonlySet<string>,
+): Set<string> {
+  const incomplete = new Set<string>()
+  for (const { adminDir } of candidates) {
+    if (adminDir === lender || adminDir === common || present(join(adminDir, "HEAD"))) continue
+    const checked = checkIncompleteBorrower(adminDir, checkout, lender, common)
+    if (!previouslyReported?.has(adminDir)) {
+      report?.(`skipped unrelated worktree registration ${adminDir} (missing HEAD); ${checked}`)
+    }
+    incomplete.add(adminDir)
+  }
+  return incomplete
+}
+
+function checkIncompleteBorrower(admin: string, checkout: string, lender: string, common: string): string {
   const pointer = join(admin, "gitdir")
   let recovery = `inspect ${pointer} for the worktree path and recover it with yrd env close`
   try {
     if (!lstatSync(pointer).isFile()) throw new Error(`not a regular pointer file: ${pointer}`)
-    const target = readFileSync(pointer, "utf8").trim()
-    if (isAbsolute(target) && basename(target) === ".git") {
+    const target = resolve(admin, readFileSync(pointer, "utf8").trim())
+    if (basename(target) === ".git") {
       recovery = `recover it with yrd env close ${shellQuote(dirname(target))}`
     }
   } catch (error) {
@@ -473,22 +508,29 @@ function checkIncompleteBorrower(admin: string, checkout: string, lender: string
   const modules = join(admin, "modules")
   const rootObjects = join(admin, "objects")
   try {
-    if (!present(join(lender, "modules")) && !present(join(lender, "objects"))) {
-      return `this removal has no private object stores; ${recovery}`
+    const commonPointer = join(admin, "commondir")
+    if (present(commonPointer)) {
+      if (!lstatSync(commonPointer).isFile()) throw new Error(`unrecognized common directory pointer ${commonPointer}`)
+      const declared = readFileSync(commonPointer, "utf8").trim()
+      if (declared !== common && declared !== relative(admin, common)) {
+        throw new Error(`unrecognized common directory ${declared} in ${commonPointer}`)
+      }
     }
-    if (!present(modules) && !present(rootObjects)) return `the registration has no private object stores; ${recovery}`
 
     const seeds = new Set<string>()
-    const checkStore = (path: string): void => {
-      if (within(checkout, path) || within(lender, path)) throw new Error(`object store ${path} would be removed`)
+    const checkStore = (declared: string, canonical: string): void => {
+      for (const path of [declared, canonical]) {
+        if (within(checkout, path) || within(lender, path)) throw new Error(`object store ${path} would be removed`)
+      }
+      if (declared !== canonical) throw new Error(`redirected object store ${declared} resolves to ${canonical}`)
     }
     const addStore = (path: string): void => {
       const canonical = realpathSync(path)
-      checkStore(path)
-      checkStore(canonical)
+      checkStore(path, canonical)
       if (!statSync(canonical).isDirectory()) throw new Error(`unrecognized object store ${path}`)
       seeds.add(canonical)
     }
+    addStore(join(common, "objects"))
     if (present(rootObjects)) addStore(rootObjects)
     if (present(modules)) {
       if (!lstatSync(modules).isDirectory()) throw new Error(`unrecognized module directory ${modules}`)
@@ -503,9 +545,17 @@ function checkIncompleteBorrower(admin: string, checkout: string, lender: string
     const checked = new Set([...seeds].map((store) => join(store, "info", "alternates")))
     alternatesLineageSync([...seeds], "", undefined, {
       strictReads: true,
-      onDeclaration: (_store, declared, canonical) => {
-        checkStore(declared)
-        checkStore(canonical)
+      onDeclaration: (_store, declared, canonical, raw) => {
+        if (
+          raw
+            .trim()
+            .replace(/^(?:\.\.?\/)+/u, "")
+            .split("/")
+            .includes("..")
+        ) {
+          throw new Error(`unrecognized traversal in alternate ${JSON.stringify(raw)}`)
+        }
+        checkStore(declared, canonical)
       },
       onEdge: (_store, target) => checked.add(join(target, "info", "alternates")),
       onDangling: (store, target) => {

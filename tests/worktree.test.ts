@@ -1495,81 +1495,118 @@ describe("createGitWorktreeStore", () => {
     }
   })
 
-  it.each(["no stores", "independent", "borrowing", "unreadable"] as const)(
-    "checks an incomplete registration during an excluded removal preview with %s",
-    async (custody) => {
-      const root = await mkdtemp(join(canonicalTmpdir(), "git-super-incomplete-registration-"))
-      try {
-        const fixture = createProductFixture(root)
-        const excluded = "vendor/private"
-        git(fixture.product, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", fixture.alpha, excluded])
-        git(fixture.product, ["commit", "-q", "-m", "add excluded component"])
-        const target = join(root, "target")
-        const unrelated = join(root, "unrelated")
-        git(fixture.product, ["worktree", "add", "-q", "--detach", target, "HEAD"])
-        git(fixture.product, ["worktree", "add", "-q", "--detach", unrelated, "HEAD"])
-        const targetAdmin = git(target, ["rev-parse", "--absolute-git-dir"]).trim()
-        const unrelatedAdmin = git(unrelated, ["rev-parse", "--absolute-git-dir"]).trim()
-        const borrowerStore = join(unrelatedAdmin, "modules", "vendor", "alpha")
-        const alternates = join(borrowerStore, "objects", "info", "alternates")
-        if (custody !== "no stores") {
-          const targetStore = join(targetAdmin, "modules", "vendor", "alpha")
-          git(fixture.product, ["clone", "-q", "--bare", fixture.alpha, targetStore])
-          const reference = custody === "borrowing" ? targetStore : fixture.alpha
-          git(fixture.product, ["clone", "-q", "--bare", "--shared", reference, borrowerStore])
-          if (custody === "unreadable") {
-            await rename(alternates, `${alternates}.original`)
-            await symlink(`${alternates}.missing`, alternates)
-          }
+  it.each([
+    "no stores",
+    "independent",
+    "borrowing",
+    "unreadable",
+    "checkout lender",
+    "redirected",
+    "late",
+    "repaired",
+  ] as const)("checks an incomplete registration during an excluded removal preview with %s", async (custody) => {
+    const root = await mkdtemp(join(canonicalTmpdir(), "git-super-incomplete-registration-"))
+    try {
+      const fixture = createProductFixture(root)
+      const excluded = "vendor/private"
+      git(fixture.product, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", fixture.alpha, excluded])
+      git(fixture.product, ["commit", "-q", "-m", "add excluded component"])
+      const target = join(root, "target")
+      const unrelated = join(root, "unrelated")
+      git(fixture.product, ["worktree", "add", "-q", "--detach", target, "HEAD"])
+      git(fixture.product, ["worktree", "add", "-q", "--detach", unrelated, "HEAD"])
+      const targetAdmin = git(target, ["rev-parse", "--absolute-git-dir"]).trim()
+      const unrelatedAdmin = git(unrelated, ["rev-parse", "--absolute-git-dir"]).trim()
+      const borrowerStore = join(unrelatedAdmin, "modules", "vendor", "alpha")
+      const alternates = join(borrowerStore, "objects", "info", "alternates")
+      const checkoutLender = custody === "checkout lender" || custody === "late" || custody === "repaired"
+      const targetStore = checkoutLender
+        ? join(target, "fixture-lender")
+        : join(targetAdmin, "modules", "vendor", "alpha")
+      await writeFile(join(fixture.product, ".git", "info", "exclude"), "\n/fixture-lender\n", { flag: "a" })
+      if (custody !== "no stores") {
+        git(fixture.product, ["clone", "-q", "--bare", fixture.alpha, targetStore])
+        const reference = custody === "borrowing" || custody === "checkout lender" ? targetStore : fixture.alpha
+        git(fixture.product, ["clone", "-q", "--bare", "--shared", reference, borrowerStore])
+        if (custody === "unreadable") {
+          await rename(alternates, `${alternates}.original`)
+          await symlink(`${alternates}.missing`, alternates)
         }
-        await rename(join(unrelatedAdmin, "HEAD"), join(root, "unrelated-HEAD"))
-        const privateStore = git(fixture.product, [
-          "rev-parse",
-          "--path-format=absolute",
-          "--git-path",
-          `modules/${excluded}`,
-        ]).trim()
-        const privateSnapshot = objectStoreSnapshot(privateStore)
-        const preservedStore = custody === "no stores" ? privateStore : join(root, "preserved-excluded-store")
-        if (preservedStore !== privateStore) await rename(privateStore, preservedStore)
+        if (custody === "redirected") {
+          const hop = join(target, "fixture-lender")
+          const alias = join(root, "outside-alias")
+          await symlink(join(fixture.alpha, ".git", "objects"), hop)
+          await symlink(hop, alias)
+          await writeFile(alternates, `${alias}\n`)
+        }
+      }
+      await rename(join(unrelatedAdmin, "HEAD"), join(root, "unrelated-HEAD"))
+      const privateStore = git(fixture.product, [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        `modules/${excluded}`,
+      ]).trim()
+      const privateSnapshot = objectStoreSnapshot(privateStore)
+      const preservedStore = custody === "no stores" ? privateStore : join(root, "preserved-excluded-store")
+      if (preservedStore !== privateStore) await rename(privateStore, preservedStore)
 
-        let stderr = ""
-        const code = await runCli(
-          [
-            "--repo",
-            fixture.product,
-            "worktree",
-            "remove",
-            target,
-            "--retain",
-            retainRoot(root),
-            "--local-only",
-            "--exclude-submodule",
-            excluded,
-            "--dry-run",
-          ],
-          { write: () => undefined },
-          {
-            write: (text) => {
-              stderr += text
+      if (custody === "late" || custody === "repaired") {
+        let admissions = 0
+        await expect(
+          createLocalGitWorktreeStore({ repo: fixture.product }).remove(target, {
+            localOnly: true,
+            excludedSubmodules: [excluded],
+            beforeRemove: async () => {
+              if (++admissions !== 2) return
+              await writeFile(alternates, `${join(targetStore, "objects")}\n`)
+              if (custody === "repaired") await rename(join(root, "unrelated-HEAD"), join(unrelatedAdmin, "HEAD"))
             },
-          },
-        )
-
-        expect(code, stderr).toBe(custody === "borrowing" || custody === "unreadable" ? 2 : 0)
-        expect(stderr).toContain(unrelatedAdmin)
-        expect(stderr).toContain("missing HEAD")
-        expect(stderr).toContain("yrd env close")
-        if (custody === "independent" || custody === "unreadable") expect(stderr).toContain(alternates)
-        if (custody === "borrowing") expect(stderr).toContain("would be removed")
+          }),
+        ).rejects.toThrow(custody === "repaired" ? "gained a HEAD during removal" : "would be removed")
+        expect(admissions).toBe(2)
         expect(existsSync(target)).toBe(true)
         expect(existsSync(unrelated)).toBe(true)
-        expect(objectStoreSnapshot(preservedStore)).toEqual(privateSnapshot)
-      } finally {
-        await rm(root, { recursive: true, force: true })
+        return
       }
-    },
-  )
+
+      let stderr = ""
+      const code = await runCli(
+        [
+          "--repo",
+          fixture.product,
+          "worktree",
+          "remove",
+          target,
+          "--retain",
+          retainRoot(root),
+          "--local-only",
+          "--exclude-submodule",
+          excluded,
+          "--dry-run",
+        ],
+        { write: () => undefined },
+        {
+          write: (text) => {
+            stderr += text
+          },
+        },
+      )
+
+      expect(code, stderr).toBe(custody === "independent" || custody === "no stores" ? 0 : 2)
+      expect(stderr).toContain(unrelatedAdmin)
+      expect(stderr).toContain("missing HEAD")
+      expect(stderr).toContain("yrd env close")
+      if (custody === "independent" || custody === "unreadable") expect(stderr).toContain(alternates)
+      if (custody === "borrowing" || custody === "checkout lender") expect(stderr).toContain("would be removed")
+      if (custody === "redirected") expect(stderr).toContain("redirected object store")
+      expect(existsSync(target)).toBe(true)
+      expect(existsSync(unrelated)).toBe(true)
+      expect(objectStoreSnapshot(preservedStore)).toEqual(privateSnapshot)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 
   /**
    * @failure The removal CLI drops the shared exclusion or omits named preserved-store observations (27058 AC3/AC5).
