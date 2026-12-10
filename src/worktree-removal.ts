@@ -573,8 +573,9 @@ function checkIncompleteBorrower(
       strictReads: true,
       onRead(file, content) {
         // Git gives whitespace and quoted entries pathname semantics that this metadata walk does not model.
-        if (content.includes("\0") || content.includes("\ufffd"))
+        if (content.includes("\0") || content.includes("\ufffd")) {
           throw new Error(`unrecognized alternate encoding in ${file}`)
+        }
         for (const line of content.split("\n")) {
           if (line.startsWith("#")) continue
           if (line !== line.trim() || line.startsWith('"')) {
