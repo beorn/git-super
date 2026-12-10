@@ -20,7 +20,8 @@ import { appendFile, link, lstat, readFile, rm, rmdir, writeFile } from "node:fs
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { tmpdir } from "node:os"
-import { explainIncompleteCensus, inspectPathHolderCensus, isStrictlyInside } from "removely"
+import * as removely from "removely"
+import type { PathHolderCensus } from "removely"
 import { acquireExclusive, DEFAULT_MUTATION_LOCK_WAIT_MS, type WriterLock } from "./exclusive.ts"
 import {
   acquireRemovalWriterLeases,
@@ -91,6 +92,15 @@ export type Git = ReturnType<typeof createGit>
 type NestedCheckout = NonNullable<WorktreeRemovalProof["nestedCheckouts"]>[number]
 type NestedCheckoutIdentity = Pick<NestedCheckout, "path" | "component" | "sha" | "insideRoot">
 
+const { inspectPathHolderCensus, isStrictlyInside } = removely
+// The standalone package still pins Removely 0.5. Incomplete reads remain a refusal there.
+const { explainIncompleteCensus } = removely as {
+  explainIncompleteCensus?: (census: PathHolderCensus) => {
+    exempted: readonly string[]
+    unexplained: readonly { pid?: number; cause: string }[]
+  }
+}
+
 async function inspectNestedCheckoutHolders(
   candidates: readonly NestedCheckoutIdentity[],
   execution: RemovalExecution,
@@ -113,14 +123,19 @@ async function inspectNestedCheckoutHolders(
     const scopeExclusions = ["other hosts and containers", "processes entering after the census"]
     if (census?.coverage.platform === "linux") {
       scopeExclusions.push(`other-UID processes: ${census.coverage.processes.excluded}, not inspected`)
-      const { exempted, unexplained } = explainIncompleteCensus(census)
-      scopeExclusions.push(...exempted)
-      if (unexplained.length > 0) {
-        const pids = unexplained.flatMap(({ pid }) => (pid === undefined ? [] : [pid]))
-        refusal =
-          pids.length > 0
-            ? `census incomplete: ${pids.length} ${pids.length === 1 ? "PID" : "PIDs"} unreadable (${pids.join(", ")})`
-            : `census incomplete: ${unexplained.map(({ cause }) => cause).join(", ")}`
+      if (!census.coverage.complete) {
+        const explanation = explainIncompleteCensus?.(census)
+        const unexplained = explanation?.unexplained ?? census.coverage.unreadable ?? []
+        scopeExclusions.push(...(explanation?.exempted ?? []))
+        if (explanation === undefined || unexplained.length > 0) {
+          const pids = unexplained.flatMap(({ pid }) => (pid === undefined ? [] : [pid]))
+          refusal =
+            pids.length > 0
+              ? `census incomplete: ${pids.length} ${pids.length === 1 ? "PID" : "PIDs"} unreadable (${pids.join(", ")})`
+              : "census incomplete"
+          if (explanation === undefined) refusal += ": this Removely version cannot explain census gaps"
+          else if (pids.length === 0) refusal += `: ${explanation.unexplained.map(({ cause }) => cause).join(", ")}`
+        }
       }
     }
     if (refusal !== undefined) refusals.push(`${candidate.path}: ${refusal}; checkout kept`)
