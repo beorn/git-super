@@ -205,9 +205,9 @@ export type BatchWindow = Readonly<{
   walkedDirs: number
   /**
    * #43140 (@cto cdf0aac0): when the run's one unpruned opening estate scan finished. It covers what the delta pruned;
-   * absent when the batch scanned its own estate for this window.
+   * a standalone batch's own scan is its opening scan.
    */
-  openingScanAt?: string
+  openingScanAt: string
   /** #33010 (@cto a6752202): recorded stores outside the selection that vanished since the scan: counted, not a stop. */
   vanishedStores: number
   /**
@@ -810,6 +810,9 @@ export async function retireRetainedBatch(
   // the fresh authority for everything else, and the held re-verification re-reads each entry before its delete.
   const readEstate = reportEstate ?? scanEstate
   const scan = await readEstate(borrowerScanRoots, entries, options.scanBounds ?? BATCH_ESTATE_BOUNDS, Date.now, record)
+  // #43140 (@cto cdf0aac0): the run's opening scan. A chunk driver names when its one injected scan ran; a standalone
+  // batch's scan is its own opening scan, so every window's delta proof can say what covers the class it pruned.
+  const openingScanAt = options.openingEstateScanAt?.() ?? new Date(Date.now()).toISOString()
   const scanFinished = monotonic()
   if (proofBudgetAfterScan !== undefined) {
     proofBudgetMs = proofBudgetAfterScan(scanFinished)
@@ -1671,14 +1674,13 @@ export async function retireRetainedBatch(
       for (const lease of ownerLeases.reverse()) lease.release()
       commonLease?.release()
     }
-    const openingScanAt = options.openingEstateScanAt?.()
     windows.push({
       entries: windowEntries,
       delta: deltaStatus,
       deltaMs,
       holdMs: Math.round(monotonic() - heldFrom),
       ...deltaCounts,
-      ...(openingScanAt === undefined ? {} : { openingScanAt }),
+      openingScanAt,
       vanishedOwners,
       vanishedMidRun,
     })

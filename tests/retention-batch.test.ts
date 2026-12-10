@@ -2636,4 +2636,54 @@ describe("retired-namespace ageing (#34127)", () => {
       rmSync(join(fixtureRoot, ".retired"), { recursive: true, force: true })
     }
   }, 120_000)
+
+  // #43140 (@cto cdf0aac0): each window's delta proof must name the class it did not inspect and the opening estate
+  // scan that covers it, on the real CLI line — the JSON window is not the operator's proof.
+  it("the CLI apply prints the pruned class and the opening scan that covers it (#43140)", async () => {
+    // The CLI reads the wall clock; make the fixtures eligible without a test clock, as their retainUntil is two days out.
+    for (const name of readdirSync(root)) {
+      const manifest = join(root, name, "manifest.json")
+      const parsed = JSON.parse(readFileSync(manifest, "utf8")) as { retainUntil: string }
+      writeFileSync(manifest, JSON.stringify({ ...parsed, retainUntil: new Date(Date.now() - 60_000).toISOString() }))
+    }
+    let output = ""
+    let errors = ""
+    const code = await runCli(
+      [
+        "--repo",
+        dirname(common),
+        "worktree",
+        "retention",
+        "retire-batch",
+        "--root",
+        root,
+        "--common",
+        common,
+        "--namespace",
+        fixtureRoot,
+        "--artifact-dir",
+        join(fixtureRoot, "artifacts"),
+        "--apply",
+        ...readdirSync(root)
+          .sort()
+          .map((name) => join(root, name)),
+      ],
+      {
+        write: (value) => {
+          output += value
+        },
+      },
+      {
+        write: (value) => {
+          errors += value
+        },
+      },
+    )
+    expect(code, errors).toBe(0)
+    const line = output.split("\n").find((row) => row.startsWith("lease hold "))
+    if (line === undefined) throw new Error(`stdout=${output}\nstderr=${errors}`)
+    expect(line, output).toMatch(
+      /pruned: [\w.,]+, \d+ directories, covered by the opening estate scan at \d{4}-\d{2}-\d{2}T[\d:.]+Z; entries \d+$/u,
+    )
+  }, 120_000)
 })
