@@ -2221,8 +2221,11 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           )
         }
         const removedNested: string[] = []
+        if (nested.length > 0) {
+          if (removeOptions.dryRun !== true) await admitCaller()
+          prepared.recheckIncompleteBorrowers(nested.map(({ path: checkoutPath }) => checkoutPath))
+        }
         if (removeOptions.dryRun === true) return
-        if (nested.length > 0) await admitCaller()
         for (const entry of nested) {
           checkRemovalExecution(execution)
           // A component whose own checkout carries initialized submodules (km and its vendors) makes plain

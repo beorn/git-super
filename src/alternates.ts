@@ -36,6 +36,7 @@ export function alternatesLineageSync(
   policy?: Readonly<{ allowedObjects: ReadonlySet<string> }>,
   observation?: Readonly<{
     strictReads: true
+    onRead?: (file: string, content: string) => void
     onDeclaration?: (store: string, declaredPath: string, canonicalPath: string, rawLine: string) => void
     onEdge: (store: string, target: string) => void
     onDangling: (store: string, target: string, rawLine: string) => void
@@ -85,6 +86,7 @@ export function alternatesLineageSync(
       // silent-fallback-allow: a store with no alternates file borrows nothing; it ends its branch of the lineage
       return
     }
+    observation?.onRead?.(file, content)
     const declarations: Array<{ entry: string; rawLine: string; declaredPath: string }> = []
     alternateEntries(content, store, policy === undefined, (entry, rawLine, declaredPath) => {
       declarations.push({ entry, rawLine, declaredPath })

@@ -1502,6 +1502,8 @@ describe("createGitWorktreeStore", () => {
     "unreadable",
     "checkout lender",
     "redirected",
+    "whitespace",
+    "common pointer",
     "late",
     "repaired",
   ] as const)("checks an incomplete registration during an excluded removal preview with %s", async (custody) => {
@@ -1539,7 +1541,13 @@ describe("createGitWorktreeStore", () => {
           await symlink(hop, alias)
           await writeFile(alternates, `${alias}\n`)
         }
+        if (custody === "whitespace") {
+          const donor = join(fixture.alpha, ".git", "objects")
+          await symlink(join(targetStore, "objects"), `${donor} `)
+          await writeFile(alternates, `${donor} \n`)
+        }
       }
+      if (custody === "common pointer") await writeFile(join(unrelatedAdmin, "commondir"), "../.. \n")
       await rename(join(unrelatedAdmin, "HEAD"), join(root, "unrelated-HEAD"))
       const privateStore = git(fixture.product, [
         "rev-parse",
@@ -1600,6 +1608,8 @@ describe("createGitWorktreeStore", () => {
       if (custody === "independent" || custody === "unreadable") expect(stderr).toContain(alternates)
       if (custody === "borrowing" || custody === "checkout lender") expect(stderr).toContain("would be removed")
       if (custody === "redirected") expect(stderr).toContain("redirected object store")
+      if (custody === "whitespace") expect(stderr).toContain("unrecognized alternate entry")
+      if (custody === "common pointer") expect(stderr).toContain("unrecognized common directory")
       expect(existsSync(target)).toBe(true)
       expect(existsSync(unrelated)).toBe(true)
       expect(objectStoreSnapshot(preservedStore)).toEqual(privateSnapshot)

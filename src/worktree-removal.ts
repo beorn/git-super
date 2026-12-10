@@ -346,7 +346,7 @@ type ExcludedRemovalCustody = Readonly<{
   /** Excluded paths with no declaration identity at HEAD and nothing on disk: a store here stays unclaimed. */
   unclaimedExclusions: readonly string[]
   borrowers: readonly RemovalParent[]
-  recheckIncompleteBorrowers: () => void
+  recheckIncompleteBorrowers: (additionalRemovalRoots?: readonly string[]) => void
 }>
 
 export async function assertExcludedRemovalCustody(
@@ -371,8 +371,9 @@ export async function assertExcludedRemovalCustody(
   }
   const checkout = realpathSync(requested)
   const parents: RemovalParent[] = []
-  const candidates = removalBorrowers(commonDir, gitDir)
-  const incomplete = checkIncompleteRemovalBorrowers(checkout, gitDir, commonDir, candidates, report)
+  const candidates = removalBorrowers(commonDir, gitDir, true)
+  const knownAdmins = new Set(candidates.map(({ adminDir }) => adminDir))
+  const incomplete = checkIncompleteRemovalBorrowers([checkout], gitDir, commonDir, candidates, report)
   for (const candidate of [{ adminDir: gitDir, name: "target" }, ...candidates]) {
     if (incomplete.has(candidate.adminDir)) continue
     const parentProcess: GitProcess = {
@@ -455,16 +456,23 @@ export async function assertExcludedRemovalCustody(
       .filter((entry) => entry.exclusion?.classification === "absent")
       .map((entry) => entry.path),
     borrowers: parents.filter((entry) => entry.name !== "target"),
-    recheckIncompleteBorrowers() {
-      const current = removalBorrowers(commonDir, gitDir)
+    recheckIncompleteBorrowers(additionalRemovalRoots = []) {
+      const current = removalBorrowers(commonDir, gitDir, true)
       for (const { adminDir } of current) {
-        if (incomplete.has(adminDir) && present(join(adminDir, "HEAD"))) {
+        if (!present(join(adminDir, "HEAD"))) continue
+        if (incomplete.has(adminDir)) {
           throw new Error(
             `worktree registration ${adminDir} gained a HEAD during removal; retry to check its borrower custody`,
           )
         }
+        if (!knownAdmins.has(adminDir)) {
+          throw new Error(
+            `worktree registration ${adminDir} appeared during removal; retry to check its borrower custody`,
+          )
+        }
       }
-      for (const admin of checkIncompleteRemovalBorrowers(checkout, gitDir, commonDir, current, report, incomplete)) {
+      const roots = [checkout, ...additionalRemovalRoots.map((root) => realpathSync(root))]
+      for (const admin of checkIncompleteRemovalBorrowers(roots, gitDir, commonDir, current, report, incomplete)) {
         incomplete.add(admin)
       }
     },
@@ -473,7 +481,7 @@ export async function assertExcludedRemovalCustody(
 
 /** An incomplete registration may be skipped only after proving it cannot borrow from this removal. */
 function checkIncompleteRemovalBorrowers(
-  checkout: string,
+  checkoutRoots: readonly string[],
   lender: string,
   common: string,
   candidates: readonly RemovalBorrower[],
@@ -483,7 +491,7 @@ function checkIncompleteRemovalBorrowers(
   const incomplete = new Set<string>()
   for (const { adminDir } of candidates) {
     if (adminDir === lender || adminDir === common || present(join(adminDir, "HEAD"))) continue
-    const checked = checkIncompleteBorrower(adminDir, checkout, lender, common)
+    const checked = checkIncompleteBorrower(adminDir, checkoutRoots, lender, common)
     if (!previouslyReported?.has(adminDir)) {
       report?.(`skipped unrelated worktree registration ${adminDir} (missing HEAD); ${checked}`)
     }
@@ -492,7 +500,12 @@ function checkIncompleteRemovalBorrowers(
   return incomplete
 }
 
-function checkIncompleteBorrower(admin: string, checkout: string, lender: string, common: string): string {
+function checkIncompleteBorrower(
+  admin: string,
+  checkoutRoots: readonly string[],
+  lender: string,
+  common: string,
+): string {
   const pointer = join(admin, "gitdir")
   let recovery = `inspect ${pointer} for the worktree path and recover it with yrd env close`
   try {
@@ -511,7 +524,7 @@ function checkIncompleteBorrower(admin: string, checkout: string, lender: string
     const commonPointer = join(admin, "commondir")
     if (present(commonPointer)) {
       if (!lstatSync(commonPointer).isFile()) throw new Error(`unrecognized common directory pointer ${commonPointer}`)
-      const declared = readFileSync(commonPointer, "utf8").trim()
+      const declared = readFileSync(commonPointer, "utf8").replace(/[\r\n]+$/u, "")
       if (declared !== common && declared !== relative(admin, common)) {
         throw new Error(`unrecognized common directory ${declared} in ${commonPointer}`)
       }
@@ -520,7 +533,9 @@ function checkIncompleteBorrower(admin: string, checkout: string, lender: string
     const seeds = new Set<string>()
     const checkStore = (declared: string, canonical: string): void => {
       for (const path of [declared, canonical]) {
-        if (within(checkout, path) || within(lender, path)) throw new Error(`object store ${path} would be removed`)
+        if (checkoutRoots.some((root) => within(root, path)) || within(lender, path)) {
+          throw new Error(`object store ${path} would be removed`)
+        }
       }
       if (declared !== canonical) throw new Error(`redirected object store ${declared} resolves to ${canonical}`)
     }
@@ -545,6 +560,17 @@ function checkIncompleteBorrower(admin: string, checkout: string, lender: string
     const checked = new Set([...seeds].map((store) => join(store, "info", "alternates")))
     alternatesLineageSync([...seeds], "", undefined, {
       strictReads: true,
+      onRead(file, content) {
+        // Git gives whitespace and quoted entries pathname semantics that this metadata walk does not model.
+        if (content.includes("\0") || content.includes("\ufffd"))
+          throw new Error(`unrecognized alternate encoding in ${file}`)
+        for (const line of content.split("\n")) {
+          if (line.startsWith("#")) continue
+          if (line !== line.trim() || line.startsWith('"')) {
+            throw new Error(`unrecognized alternate entry in ${file}: ${JSON.stringify(line)}`)
+          }
+        }
+      },
       onDeclaration: (_store, declared, canonical, raw) => {
         if (
           raw
