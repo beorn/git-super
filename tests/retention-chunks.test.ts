@@ -228,6 +228,26 @@ describe("chunked retained retirement (#34127)", () => {
     }
   })
 
+  /**
+   * @failure #43136: on 2026-12-09 an apply run spent 1,419 s of its 1,433 s batch on a report pass's estate scan, then
+   *   gave the fresh apply scan the 95 s left; it stopped, and 0 of 13,113 eligible stores retired. The report scan
+   *   authorizes nothing under --apply (only the fresh scan does), so it is dropped there; @cto d95b3916.
+   */
+  it("an apply run makes no report pass, scans fresh once per chunk, and reports scan and proof time (#43136)", async () => {
+    const config = options()
+    vi.mocked(retireRetainedBatch).mockClear()
+    vi.mocked(scanEstate).mockClear()
+    const result = await retireRetainedBatchInChunks(config)
+    expect(result.retired).toBe(3)
+    expect(vi.mocked(retireRetainedBatch).mock.calls.map(([batch]) => batch.apply)).toEqual([true, true, true])
+    expect(vi.mocked(scanEstate).mock.calls.map(([, entries]) => entries)).toEqual(
+      config.entries.map((entry) => [entry]),
+    )
+    const scanMs = result.chunks.reduce((sum, chunk) => sum + chunk.scan.ms, 0)
+    expect(result.stages).toEqual({ chunks: 3, scanMs, proofMs: expect.any(Number) })
+    expect(result.stages?.proofMs).toBeGreaterThan(0)
+  }, 120_000)
+
   it("rescans candidate chunks and keeps a lender whose borrower appeared after the shared scan", async () => {
     const config = options()
     const [first, lateLender, knownLender] = config.entries as [string, string, string]
@@ -254,10 +274,11 @@ describe("chunked retained retirement (#34127)", () => {
       ])
       expect(result.rows[1]?.reason).toContain(late)
       expect(existsSync(join(lateLender, "manifest.json"))).toBe(true)
+      // #43136 (@cto d95b3916): no report pass under --apply, so every chunk's scan is its own fresh one.
       expect(vi.mocked(scanEstate).mock.calls.map(([, entries]) => entries)).toEqual([
-        config.entries,
         [first],
         [lateLender],
+        [knownLender],
       ])
     } finally {
       rmSync(outside, { recursive: true, force: true })

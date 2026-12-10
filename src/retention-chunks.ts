@@ -16,8 +16,9 @@
  *    the entry it stopped at in the cursor file, and the next run begins after it and wraps, so every entry is examined
  *    within as many nights as the estate has chunks.
  *
- * Report proofs share their discovery scan. Apply runs the normal batch proof against a fresh scan when the report
- * finds a retirement candidate. The shared scan does not authorize deletion.
+ * Report proofs share their discovery scan, which authorizes no deletion. An apply run makes no report pass (#43136,
+ * @cto d95b3916): each chunk runs the normal batch proof against its own fresh scan, because the lease-held delta finds a
+ * new borrower only to DELTA_DISCOVERY_DEPTH, so a scan cannot be carried from one chunk to the next (#43140).
  */
 import { randomUUID } from "node:crypto"
 import { readFileSync, renameSync, writeFileSync, mkdirSync } from "node:fs"
@@ -93,6 +94,11 @@ export type RetentionChunkResult = Readonly<{
    * half of it, so the estate's growth shows before it starves every proof again. Absent when no chunk ran.
    */
   estateScan?: EstateScanBudget
+  /**
+   * #43136 (@cto e9b97e3e): where the run's time went, summed over its chunks. `scanMs` is the estate scans, `proofMs`
+   * the rest of each chunk (gates, leases, held re-verify, deletes). The caller adds its own stages (yrd: the rank walk).
+   */
+  stages?: Readonly<{ chunks: number; scanMs: number; proofMs: number }>
 }>
 
 export type EstateScanBudget = Readonly<{ ms: number; alternatesFiles: number; budgetMs?: number; warning?: string }>
@@ -158,41 +164,6 @@ function rotate(entries: readonly string[], cursor: Cursor | undefined): readonl
   return [...entries.slice(at + 1), ...entries.slice(0, at + 1)]
 }
 
-async function applyReportedChunk(
-  report: RetentionBatchResult,
-  remaining: () => number,
-  apply: () => Promise<RetentionBatchResult>,
-): Promise<RetentionBatchResult> {
-  const hasCandidates =
-    (report.candidates?.length ?? 0) > 0 || report.retiredAged?.some((row) => row.outcome === "would-retire") === true
-  if (!hasCandidates) return report
-  const canApply = report.stoppedKind === undefined || report.stoppedKind === "deadline"
-  if (canApply && remaining() > 0) {
-    // Fresh discovery can find borrowers outside the held delta's search. Use only the fresh proof for retirement.
-    const applied = await apply()
-    return report.bytesEvidence === undefined
-      ? applied
-      : { ...applied, bytesEvidence: report.bytesEvidence + (applied.bytesEvidence ?? 0) }
-  }
-  const stopped = canApply ? "proof-deadline: no time remains for a fresh apply scan" : report.stopped
-  if (stopped === undefined) throw new Error("retained report rejected apply without a reason")
-  return {
-    ...report,
-    stopped,
-    stoppedKind: canApply ? "deadline" : (report.stoppedKind ?? "stop"),
-    rows: report.rows.map((row) =>
-      row.outcome === "would-retire" ? { ...row, outcome: "kept", reason: stopped } : row,
-    ),
-    ...(report.retiredAged === undefined
-      ? {}
-      : {
-          retiredAged: report.retiredAged.map((row) =>
-            row.outcome === "would-retire" ? { ...row, outcome: "skipped", reason: stopped } : row,
-          ),
-        }),
-  }
-}
-
 export async function retireRetainedBatchInChunks(options: RetentionChunkOptions): Promise<RetentionChunkResult> {
   const monotonic = options.monotonic ?? (() => performance.now())
   const started = monotonic()
@@ -227,6 +198,8 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
   // shift voided. It draws on the same deadline: a shift never lengthens the run or its hold on the estate leases.
   let reprove: readonly string[] | undefined
   let reproved = 0
+  let scanMs = 0
+  let proofMs = 0
   let shiftedUnresolved: string | undefined
   while (at < ordered.length || reprove !== undefined) {
     const left = remaining()
@@ -255,20 +228,24 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
     }
     const apply = () => retireRetainedBatch({ ...batch, scanBounds: remainingScanBounds() }, proofBudgetAfterScan)
     let chunk: RetentionBatchResult
-    if (isReproof) {
+    const chunkStarted = monotonic()
+    // #43136 (@cto d95b3916): under --apply the fresh scan is the only one that may authorize a delete, so a report pass
+    // first was a second full estate scan that proved nothing (12-09: 1,419 s of a 1,433 s batch). Each apply chunk, and
+    // each re-proof, scans afresh: the delta finds a new borrower only to DELTA_DISCOVERY_DEPTH (#43140).
+    if (isReproof || options.apply === true) {
       chunk = await apply()
     } else {
       const report = await retireRetainedBatch(
         {
           ...batch,
           apply: false,
-          artifactDir: options.apply === true ? join(options.artifactDir, "report") : options.artifactDir,
+          artifactDir: options.artifactDir,
           scanBounds: remainingScanBounds(),
         },
         proofBudgetAfterScan,
         readReportEstate,
       )
-      chunk = options.apply === true ? await applyReportedChunk(report, remaining, apply) : report
+      chunk = report
     }
     const retiredPaths = chunk.rows.filter((row) => row.outcome === "retired").map((row) => row.entry)
     for (const aged of chunk.retiredAged ?? []) {
@@ -278,6 +255,8 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
       reportScan = forgetRetiredEstatePaths(reportScan, retiredPaths)
     }
     chunks.push(chunk)
+    scanMs += chunk.scan.ms
+    proofMs += Math.max(0, Math.round(monotonic() - chunkStarted) - chunk.scan.ms)
     rows.push(...chunk.rows)
     examined += chunk.rows.length
     retired += chunk.rows.filter((row) => row.outcome === "retired").length
@@ -353,5 +332,6 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
     ...(stopped === undefined ? {} : { stopped }),
     ...(chunks[0]?.retiredAged === undefined ? {} : { retiredAged: chunks[0].retiredAged }),
     ...(chunks[0] === undefined ? {} : { estateScan: estateScanBudget(chunks[0].scan, options.deadlineMs) }),
+    stages: { chunks: chunks.length, scanMs, proofMs },
   }
 }
