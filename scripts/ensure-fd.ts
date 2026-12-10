@@ -6,10 +6,12 @@ import { $ } from "bun"
 
 if (Bun.which("fd") !== null) process.exit(0)
 
-if (process.env.CI !== "true") {
+// Only on a GitHub Actions runner: CI=true alone is set by other runners and by a hand-run `CI=true bun run check`,
+// and nothing may ever sudo apt on hab1 or a dev host (@cto e02454db).
+if (process.env.CI !== "true" || process.env.GITHUB_ACTIONS !== "true") {
   process.stderr.write(
     "ensure-fd: fd not found on PATH. The estate walk and its tests need it; flake.nix declares it (pkgs.fd), " +
-      "so enter the dev shell. CI runners install fd-find on their own.\n",
+      "so enter the dev shell. GitHub Actions runners install fd-find on their own.\n",
   )
   process.exit(1)
 }
