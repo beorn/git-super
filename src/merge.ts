@@ -3684,12 +3684,20 @@ async function planGitlinks(
       // for a nested gitlink is declared in its parent component, not in km.
       const fetched = prefetched.get(entry.path)
       if (fetched?.ok === false) throw fetched.error
-      const parentPublished =
-        nested && knownMains?.published !== undefined ? parentMainPins?.get(entry.path) : undefined
+      const publishedRef = knownMains?.published
+      const parentPublished = nested && publishedRef !== undefined ? parentMainPins?.get(entry.path) : undefined
       const published =
         parentPublished === undefined
           ? undefined
           : await publishedSubmoduleMain(git, repository, submodule, entry, parentPublished, timeoutMs)
+      if (publishedRef !== undefined && parentPublished !== undefined && published === undefined) {
+        const line =
+          `git-super merge: could not resolve ${path} at ${parentPublished} locally from its parent pin for ${publishedRef}. ` +
+          `Falling back to the configured main at ${entry.url}. If that read fails, restore the exact commit and its ` +
+          `history in ${submodule} from a verified local component store, then retry this merge.\n`
+        if (report === undefined) process.stderr.write(line)
+        else report(line)
+      }
       const read =
         predecessor === undefined
           ? (fetched?.main ??
@@ -4392,7 +4400,7 @@ async function seedPublishedMains(
   }
   const line =
     `git-super merge: component main read from ${ref} ${target.slice(0, 12)} gitlinks for ${String(seeded)} ` +
-    `component(s), no remote asked` +
+    `root component(s)` +
     (fromRemote.length === 0 ? "" : `; read from their remotes: ${fromRemote.join(", ")}`) +
     "\n"
   if (report === undefined) process.stderr.write(line)

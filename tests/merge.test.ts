@@ -5393,6 +5393,27 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
     const local = createLocalGitProcess()
     const network: string[] = []
     const reports: string[] = []
+    const missingReports: string[] = []
+    const headBefore = git(fixture.product, "rev-parse", "HEAD")
+    const refused = await superMerge({
+      repo: fixture.product,
+      commit: "origin/main",
+      report: (line) => missingReports.push(line),
+      git: {
+        run: (request) =>
+          request.repo === leafCheckout && request.args.includes(`${fixture.leafBase}^{commit}`)
+            ? Promise.resolve({ code: 1, stdout: "", stderr: "published commit unavailable in the local leaf store" })
+            : local.run(request),
+      },
+    })
+    expect(refused.state).toBe("failed")
+    expect(git(fixture.product, "rev-parse", "HEAD")).toBe(headBefore)
+    expect(missingReports).toEqual([
+      expect.stringContaining("root component(s)"),
+      expect.stringContaining(`packages/alpha/apps/maddoc at ${fixture.leafBase}`),
+    ])
+    expect(missingReports[1]).toContain("https://git-super.test/owned/leaf.git")
+    expect(missingReports[1]).toContain("local component store")
 
     const result = await superMerge({
       repo: fixture.product,
