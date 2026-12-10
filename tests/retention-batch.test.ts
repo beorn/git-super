@@ -1793,7 +1793,7 @@ describe("retention retirement batch (#33010)", async () => {
       const module = git(join(lending, "vendor", "dep"), ["rev-parse", "--absolute-git-dir"])
       writeFileSync(join(module, "objects", "info", "alternates"), `${join(owner, "objects")}\n`, { flag: "a" })
       let errors = ""
-      const stderr = { write: (value: string) => void (errors += value) } as unknown as Parameters<typeof runCli>[2]
+      const stderr = { write: (value: string) => void (errors += value) }
       expect(
         await runCli(["--repo", product, "worktree", "remove", lending, "--retain", root], sink(), stderr),
         errors,
