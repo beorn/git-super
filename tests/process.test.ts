@@ -347,6 +347,11 @@ describe("GitProcess", () => {
         ) {
           continue
         }
+        // #42533: the estate walk's directory lister is fd, not Git, so it has no Git authentication to own. Only that
+        // one call is exempt: retention-estate.ts spawning its `fd` executable parameter.
+        if (file === "retention-estate.ts" && operation === "spawn" && call.arguments[0]?.getText(source) === "fd") {
+          continue
+        }
         if (file === "git-authentication.ts" && operation === "spawnSync") {
           let owner: ts.Node | undefined = call.parent
           while (owner !== undefined && !ts.isArrowFunction(owner)) {
