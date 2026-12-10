@@ -52,6 +52,7 @@ import {
   type EstateBorrower,
   type EstateScan,
   type EstateScanBounds,
+  type EstateWalkRecord,
 } from "./retention-estate.ts"
 import { pointers, proofFacts } from "./retention-remove.ts"
 import { CustodyRunScope } from "./retention-custody.ts"
@@ -99,6 +100,18 @@ export type RetentionBatchOptions = Readonly<{
   targetBranch?: string
   /** Test seam: the batch scan bounds; production uses {@link BATCH_ESTATE_BOUNDS}. */
   scanBounds?: EstateScanBounds
+  /**
+   * #43140 (@cto cdf0aac0): the run's walk record. The chunk driver keeps one for the whole run, so every chunk's
+   * unlimited-depth delta compares against the same known estate instead of rediscovering it; absent, the batch makes
+   * its own from its scan.
+   */
+  estateRecord?: EstateWalkRecord
+  /**
+   * #43140 (@cto cdf0aac0): names when the run's one unpruned opening estate scan finished, so each window's delta
+   * proof can name the pruned class it did not inspect and say the opening scan covers it. A function because a chunk's
+   * window is built after that chunk's own injected scan ran. Absent, the batch scanned its own estate.
+   */
+  openingEstateScanAt?: () => string | undefined
   /** Test seam: runs between the scan and the first lease window, as a writer with no lease would. */
   afterScan?: () => void
   /**
@@ -184,10 +197,17 @@ export type BatchWindow = Readonly<{
   filesRead: number
   /** Stores the scan never saw that the delta classified as churn: counted, never a stop. */
   discoveredStores: number
+  /** #43140 (@cto cdf0aac0): the pruned build-output names this window's delta did not inspect, sorted. */
+  prunedNames: readonly string[]
   /** Directories past the discovery depth or inside a pruned build output: not visited, and counted. */
   prunedDirs: number
   /** Directories the discovery walk read. */
   walkedDirs: number
+  /**
+   * #43140 (@cto cdf0aac0): when the run's one unpruned opening estate scan finished. It covers what the delta pruned;
+   * a standalone batch's own scan is its opening scan.
+   */
+  openingScanAt: string
   /** #33010 (@cto a6752202): recorded stores outside the selection that vanished since the scan: counted, not a stop. */
   vanishedStores: number
   /**
@@ -783,10 +803,16 @@ export async function retireRetainedBatch(
   }
 
   // ---- One shared scan, recorded for the delta ------------------------------------------------
-  const record = newEstateWalkRecord()
+  const record = options.estateRecord ?? newEstateWalkRecord()
   const scanStarted = monotonic()
-  const readEstate = apply ? scanEstate : (reportEstate ?? scanEstate)
+  // #43140 (@cto cdf0aac0): an injected opening scan is used under --apply too. It is the run's ONE proof for the
+  // pruned-name class (which the delta never revisits); the unlimited-depth estateDelta inside every lease window stays
+  // the fresh authority for everything else, and the held re-verification re-reads each entry before its delete.
+  const readEstate = reportEstate ?? scanEstate
   const scan = await readEstate(borrowerScanRoots, entries, options.scanBounds ?? BATCH_ESTATE_BOUNDS, Date.now, record)
+  // #43140 (@cto cdf0aac0): the run's opening scan. A chunk driver names when its one injected scan ran; a standalone
+  // batch's scan is its own opening scan, so every window's delta proof can say what covers the class it pruned.
+  const openingScanAt = options.openingEstateScanAt?.() ?? new Date(Date.now()).toISOString()
   const scanFinished = monotonic()
   if (proofBudgetAfterScan !== undefined) {
     proofBudgetMs = proofBudgetAfterScan(scanFinished)
@@ -1392,6 +1418,7 @@ export async function retireRetainedBatch(
       filesStatted: 0,
       filesRead: 0,
       discoveredStores: 0,
+      prunedNames: [] as readonly string[],
       prunedDirs: 0,
       walkedDirs: 0,
       vanishedStores: 0,
@@ -1494,6 +1521,7 @@ export async function retireRetainedBatch(
           filesStatted: delta.filesStatted,
           filesRead: delta.filesRead,
           discoveredStores: delta.discoveredStores,
+          prunedNames: delta.prunedNames,
           prunedDirs: delta.prunedDirs,
           walkedDirs: delta.walkedDirs,
           vanishedStores: delta.vanishedStores,
@@ -1652,6 +1680,7 @@ export async function retireRetainedBatch(
       deltaMs,
       holdMs: Math.round(monotonic() - heldFrom),
       ...deltaCounts,
+      openingScanAt,
       vanishedOwners,
       vanishedMidRun,
     })

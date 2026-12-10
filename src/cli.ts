@@ -59,10 +59,12 @@ import {
 
 /** #33010 (@cto): the window's own receipt, so the delta's "< 10 s" target is read off a real apply, not inferred. */
 function windowLine(window: BatchWindow): string {
+  const pruned = window.prunedNames.length === 0 ? "none" : window.prunedNames.join(",")
   return (
     `lease hold ${String(window.holdMs)}ms; delta ${window.delta} ${String(window.deltaMs)}ms; ` +
     `statted ${String(window.filesStatted)} read ${String(window.filesRead)}; ` +
-    `new stores ${String(window.discoveredStores)} walked ${String(window.walkedDirs)} pruned ${String(window.prunedDirs)}; ` +
+    `new stores ${String(window.discoveredStores)} walked ${String(window.walkedDirs)}; ` +
+    `pruned: ${pruned}, ${String(window.prunedDirs)} directories, covered by the opening estate scan at ${window.openingScanAt}; ` +
     `entries ${String(window.entries.length)}`
   )
 }

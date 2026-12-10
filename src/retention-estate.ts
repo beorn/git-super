@@ -797,18 +797,32 @@ export function forgetRetiredEstatePaths(scan: EstateScan, retired: readonly str
   }
 }
 
+/**
+ * #43140 (@cto cdf0aac0): drop a live walk record's paths beneath stores this run verified it removed, so every later
+ * chunk's delta never stats the gone alternates files and never counts the run's own retirements as vanished stores.
+ */
+export function forgetRetiredEstateRecord(record: EstateWalkRecord, retired: readonly string[]): void {
+  const removed = estateSelection(retired)
+  for (const file of record.alternates.keys()) if (removed(dirname(dirname(file)))) record.alternates.delete(file)
+  for (const link of record.objectLinks.keys()) if (removed(link)) record.objectLinks.delete(link)
+  for (const dir of record.registries.keys()) if (removed(dir)) record.registries.delete(dir)
+}
+
 function compareUnreadable(left: UnreadableRegistry, right: UnreadableRegistry): number {
   return left.path < right.path ? -1 : left.path > right.path ? 1 : 0
 }
 
 /**
- * How deep below a namespace root the lease window looks for a store the census never saw (#33010). Measured on the
- * live estate 2026-11-25: 4 levels = 161,218 directories in 4.1 s, 5 = 283,657 in 16.3 s, 6 = 429,434 in 28.7 s, and
- * the window's whole budget is 10 s. Every directory beyond this depth is COUNTED in `prunedDirs`, never skipped
- * silently. The gap is a store FIRST created deeper than this below a root; a store that existed at the scan is
- * covered by its own alternates stamp however deep it sits.
+ * How deep below a namespace root the lease window looks for a store the census never saw (#33010, #43140).
+ * #43140 (@cto cdf0aac0): unlimited. Measured on the live estate 2026-12-10 on the delta roots (/hh/dev, /hh/var/wt,
+ * retained-modules): depth 4 = 489,232 directories walked in 3-11 s with 1,253,470 pruned; unlimited = 3,384,521
+ * walked with 7,264 pruned in 14-15 s warm, inside the 180 s scan budget and a 60 s lease. Depth 4 (161,218
+ * directories in 4.1 s on 2026-11-25) hid a store FIRST created deeper than it. Pruning is by NAME only now
+ * (`DELTA_DISCOVERY_PRUNED`): a store born under one of those names stays invisible at any depth, and that class is
+ * covered once per apply by the opening estate scan. Every directory this walk does not visit is COUNTED in
+ * `prunedDirs`, never skipped silently.
  */
-export const DELTA_DISCOVERY_DEPTH = 4
+export const DELTA_DISCOVERY_DEPTH = Number.POSITIVE_INFINITY
 
 /**
  * Directories a window never descends into while it looks for a store it never census'd (#33010). A clone that
@@ -850,6 +864,11 @@ export type EstateDelta =
       discoveredStores: number
       /** Directories past the discovery depth or inside a pruned build output: not visited, and said so. */
       prunedDirs: number
+      /**
+       * #43140 (@cto cdf0aac0): the pruned build-output names the walk met, sorted. What it did not inspect is named,
+       * and the opening estate scan covers that class once per apply.
+       */
+      prunedNames: readonly string[]
       /** Directories the discovery walk read. */
       walkedDirs: number
       /**
@@ -918,6 +937,7 @@ export async function estateDelta(
     let changedDirs = 0
     let discoveredStores = 0
     let prunedDirs = 0
+    const prunedNames = new Set<string>()
     let walkedDirs = 0
     let vanishedStores = 0
     const absentNow = new Set<string>()
@@ -1095,6 +1115,7 @@ export async function estateDelta(
         if (!child.isDirectory() || child.isSymbolicLink()) continue
         if (DELTA_DISCOVERY_PRUNED.has(child.name) || depth + 1 > depthLimit) {
           prunedDirs += 1
+          if (DELTA_DISCOVERY_PRUNED.has(child.name)) prunedNames.add(child.name)
           continue
         }
         queue.push({ path: childPath, depth: depth + 1 })
@@ -1114,6 +1135,7 @@ export async function estateDelta(
       filesRead,
       discoveredStores,
       prunedDirs,
+      prunedNames: [...prunedNames].sort(),
       walkedDirs,
       vanishedStores,
     }

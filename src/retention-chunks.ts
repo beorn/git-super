@@ -17,8 +17,10 @@
  *    within as many nights as the estate has chunks.
  *
  * Report proofs share their discovery scan, which authorizes no deletion. An apply run makes no report pass (#43136,
- * @cto d95b3916): each chunk runs the normal batch proof against its own fresh scan, because the lease-held delta finds a
- * new borrower only to DELTA_DISCOVERY_DEPTH, so a scan cannot be carried from one chunk to the next (#43140).
+ * @cto d95b3916), and its ONE unpruned opening estate scan is shared by every chunk (#43140, @cto cdf0aac0): that scan
+ * is the run's only witness for the pruned build-output class, which the lease-held delta never revisits. Between chunks
+ * the unlimited-depth delta is the fresh authority for everything else, and the held re-verification re-reads each entry
+ * before its delete.
  */
 import { randomUUID } from "node:crypto"
 import { readFileSync, renameSync, writeFileSync, mkdirSync } from "node:fs"
@@ -32,6 +34,8 @@ import {
 import {
   BATCH_ESTATE_BOUNDS,
   forgetRetiredEstatePaths,
+  forgetRetiredEstateRecord,
+  newEstateWalkRecord,
   projectEstateRemoval,
   scanEstate,
   type EstateScan,
@@ -69,8 +73,6 @@ export type RetentionChunkResult = Readonly<{
   rows: readonly BatchRow[]
   /** Set on a time stop, naming what the next run will do; never a failure on its own. */
   stopped?: string
-  /** #33010 (@cto c9e2666a): entries a census shift kept that the run re-proved once on a fresh scan. */
-  reproved: number
   /**
    * #33010 (@cto a6752202): recorded stores outside the selection that vanished, and outside owners whose Git directory
    * was gone at the lease, summed over every window of every chunk: counted churn, never a stop.
@@ -82,7 +84,7 @@ export type RetentionChunkResult = Readonly<{
    * every chunk. Any skip makes the run partial, never complete.
    */
   skippedVanished: number
-  /** Every chunk's own byte figures summed (a re-proof's plan included), so a caller reads one total for the run. */
+  /** Every chunk's own byte figures summed, so a caller reads one total for the run. */
   bytesPlanned: number
   bytesEvidence: number
   bytesSharedLinked?: number
@@ -173,12 +175,33 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
   const chunkSize = Math.max(1, Math.floor(options.chunkSize ?? DEFAULT_CHUNK_SIZE))
   const cursorFile = options.cursorFile ?? join(options.artifactDir, "cursor.json")
   const ordered = rotate(options.entries, readCursor(cursorFile))
+  // #43140: one walk record for the whole run, so each chunk's unlimited-depth delta compares against the same known
+  // estate instead of rediscovering every store.
+  const estateRecord = newEstateWalkRecord()
   let reportScan: EstateScan | undefined
+  let reportScanAt: string | undefined
   const readReportEstate: typeof scanEstate = async (roots, entries, bounds, clock, record) => {
-    reportScan ??= await scanEstate(roots, ordered, bounds, clock, record)
+    if (reportScan === undefined) {
+      reportScanAt = new Date((clock ?? Date.now)()).toISOString()
+      reportScan = await scanEstate(roots, ordered, bounds, clock, record)
+    }
     const view = projectEstateRemoval(reportScan, entries)
     const census = view.detail === reportScan.detail ? "" : `; run census: ${reportScan.detail}`
-    return { ...view, detail: `shared report scan: ${view.detail}${census}` }
+    return { ...view, detail: `shared report scan at ${String(reportScanAt)}: ${view.detail}${census}` }
+  }
+  // #43140 (@cto cdf0aac0): under --apply the ONE unpruned opening scan covers the pruned-name class for the whole run.
+  // Every chunk reuses it, projected to that chunk's removal set; a store born under node_modules after it is the
+  // Assumed blind spot the ruling accepted, and the node_modules case in the chunks test proves the pre-apply one.
+  let openingScan: EstateScan | undefined
+  let openingScanAt: string | undefined
+  const readOpeningEstate: typeof scanEstate = async (roots, entries, bounds, clock, record) => {
+    if (openingScan === undefined) {
+      openingScanAt = new Date((clock ?? Date.now)()).toISOString()
+      openingScan = await scanEstate(roots, ordered, bounds, clock, record)
+    }
+    const view = projectEstateRemoval(openingScan, entries)
+    const census = view.detail === openingScan.detail ? "" : `; run census: ${openingScan.detail}`
+    return { ...view, detail: `opening estate scan at ${String(openingScanAt)}: ${view.detail}${census}` }
   }
 
   const chunks: RetentionBatchResult[] = []
@@ -193,23 +216,16 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
   let bytesSharedLinked = 0
   let bytesUnreadable = 0
   let at = 0
-  // #33010 (@cto c9e2666a): the entries a census shift kept, re-proved ONCE on a fresh scan before the run moves on.
-  // A re-proof is a new batch with its own scan, delta and held re-verification, so nothing is deleted on the proof the
-  // shift voided. It draws on the same deadline: a shift never lengthens the run or its hold on the estate leases.
-  let reprove: readonly string[] | undefined
-  let reproved = 0
   let scanMs = 0
   let proofMs = 0
   let shiftedUnresolved: string | undefined
-  while (at < ordered.length || reprove !== undefined) {
+  while (at < ordered.length) {
     const left = remaining()
     if (left <= 0) {
-      stopped = `deadline: ${String(ordered.length - at)} of ${String(ordered.length)} entries not examined${reprove === undefined ? "" : ` and ${String(reprove.length)} shifted entr(ies) not re-proved`}; the next run starts after ${String(ordered[Math.min(at, ordered.length - 1)] as string)}`
+      stopped = `deadline: ${String(ordered.length - at)} of ${String(ordered.length)} entries not examined; the next run starts after ${String(ordered[Math.min(at, ordered.length - 1)] as string)}`
       break
     }
-    const isReproof = reprove !== undefined
-    const slice = reprove ?? ordered.slice(at, at + chunkSize)
-    reprove = undefined
+    const slice = ordered.slice(at, at + chunkSize)
     const chunksLeft = Math.max(1, Math.ceil((ordered.length - at) / chunkSize))
     // #34127: only the first chunk ages `.retired`, so one run ages once and reports one row per directory.
     const { retiredMaxAgeMs, ...perChunk } = options
@@ -220,19 +236,25 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
       entries: slice,
       // #42533 (@cto c9569057 condition 1): no entry of this run witnesses another, whichever chunk it falls in.
       witnessExclusion: ordered,
+      estateRecord,
     }
     const remainingScanBounds = () => ({ ...scanBounds, scanMs: Math.min(remaining(), scanBounds.scanMs) })
     const proofBudgetAfterScan = (scanFinishedAt: number): number => {
       const proofTimeLeft = deadline === undefined ? Number.POSITIVE_INFINITY : Math.max(0, deadline - scanFinishedAt)
       return Math.min(proofTimeLeft, Math.max(MIN_CHUNK_MS, Math.floor(proofTimeLeft / chunksLeft)))
     }
-    const apply = () => retireRetainedBatch({ ...batch, scanBounds: remainingScanBounds() }, proofBudgetAfterScan)
+    const apply = () =>
+      retireRetainedBatch(
+        { ...batch, scanBounds: remainingScanBounds(), openingEstateScanAt: () => openingScanAt },
+        proofBudgetAfterScan,
+        readOpeningEstate,
+      )
     let chunk: RetentionBatchResult
     const chunkStarted = monotonic()
-    // #43136 (@cto d95b3916): under --apply the fresh scan is the only one that may authorize a delete, so a report pass
-    // first was a second full estate scan that proved nothing (12-09: 1,419 s of a 1,433 s batch). Each apply chunk, and
-    // each re-proof, scans afresh: the delta finds a new borrower only to DELTA_DISCOVERY_DEPTH (#43140).
-    if (isReproof || options.apply === true) {
+    // #43136 (@cto d95b3916): under --apply a report pass first was a second full estate scan that proved nothing
+    // (12-09: 1,419 s of a 1,433 s batch). #43140 (@cto cdf0aac0): the one unpruned opening scan is the run's proof for
+    // the pruned class, and the unlimited-depth delta re-checks the rest under every chunk's lease, so no chunk rescans.
+    if (options.apply === true) {
       chunk = await apply()
     } else {
       const report = await retireRetainedBatch(
@@ -241,6 +263,7 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
           apply: false,
           artifactDir: options.artifactDir,
           scanBounds: remainingScanBounds(),
+          openingEstateScanAt: () => reportScanAt,
         },
         proofBudgetAfterScan,
         readReportEstate,
@@ -254,6 +277,10 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
     if (reportScan !== undefined && retiredPaths.length > 0) {
       reportScan = forgetRetiredEstatePaths(reportScan, retiredPaths)
     }
+    if (openingScan !== undefined && retiredPaths.length > 0) {
+      openingScan = forgetRetiredEstatePaths(openingScan, retiredPaths)
+    }
+    if (retiredPaths.length > 0) forgetRetiredEstateRecord(estateRecord, retiredPaths)
     chunks.push(chunk)
     scanMs += chunk.scan.ms
     proofMs += Math.max(0, Math.round(monotonic() - chunkStarted) - chunk.scan.ms)
@@ -265,30 +292,16 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
     bytesEvidence += chunk.bytesEvidence ?? 0
     bytesSharedLinked += chunk.bytesSharedLinked ?? 0
     bytesUnreadable += chunk.bytesUnreadable ?? 0
-    if (!isReproof) {
-      at += slice.length
-      const last = slice[slice.length - 1] as string
-      nextCursor = at < ordered.length ? last : null
-      writeCursor(cursorFile, { lastExamined: last })
-    }
+    at += slice.length
+    const last = slice[slice.length - 1] as string
+    nextCursor = at < ordered.length ? last : null
+    writeCursor(cursorFile, { lastExamined: last })
     options.afterChunk?.(chunk)
     if (chunk.stoppedKind === "shifted") {
-      // The entries this shift kept (each carries the shift as its reason), re-proved once; a second shift on the same
-      // entries leaves them kept, named, for the next run, and the run moves on to the rest.
-      const kept = chunk.rows.filter((row) => row.outcome === "kept" && row.reason === chunk.stopped)
-      if (!isReproof && kept.length > 0) {
-        const again = new Set(kept.map((row) => row.entry))
-        for (let i = rows.length - 1; i >= 0; i -= 1) {
-          if (again.has((rows[i] as BatchRow).entry)) rows.splice(i, 1)
-        }
-        examined -= again.size
-        // The re-proof proves them again; count each entry's proof once, so provedButUnreached stays per entry.
-        proved -= (chunk.candidates ?? []).filter((entry) => again.has(entry)).length
-        reproved += again.size
-        reprove = [...again]
-      } else {
-        shiftedUnresolved = chunk.stopped
-      }
+      // #43140 (@cto cdf0aac0): the delta already kept every entry this chunk would have deleted, and there is no
+      // re-proof — the run's one opening scan cannot see a borrower that appeared after it. The shift stays named, the
+      // run moves on to the next chunk, and the run is partial.
+      shiftedUnresolved = chunk.stopped
       continue
     }
     // A condition stop ends the run: a held lease or a partial retirement is not something to keep sweeping past.
@@ -321,7 +334,6 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
     nextCursor,
     chunks,
     rows,
-    reproved,
     vanishedStores: windows.reduce((sum, window) => sum + window.vanishedStores, 0),
     vanishedOwners: windows.reduce((sum, window) => sum + window.vanishedOwners.length, 0),
     skippedVanished,

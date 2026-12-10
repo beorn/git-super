@@ -233,53 +233,52 @@ describe("chunked retained retirement (#34127)", () => {
    *   gave the fresh apply scan the 95 s left; it stopped, and 0 of 13,113 eligible stores retired. The report scan
    *   authorizes nothing under --apply (only the fresh scan does), so it is dropped there; @cto d95b3916.
    */
-  it("an apply run makes no report pass, scans fresh once per chunk, and reports scan and proof time (#43136)", async () => {
+  /**
+   * @failure #43140 (@cto cdf0aac0): an apply run rescanned the whole estate for EVERY chunk (the lease-held delta found
+   *   a new borrower only to depth 4, so a scan could not be carried between chunks). One unpruned opening scan now
+   *   covers the run, and the unlimited-depth delta is the fresh authority between chunks.
+   */
+  it("an apply run makes no report pass, scans once for the whole run, and reports scan and proof time (#43136)", async () => {
     const config = options()
     vi.mocked(retireRetainedBatch).mockClear()
     vi.mocked(scanEstate).mockClear()
     const result = await retireRetainedBatchInChunks(config)
     expect(result.retired).toBe(3)
     expect(vi.mocked(retireRetainedBatch).mock.calls.map(([batch]) => batch.apply)).toEqual([true, true, true])
-    expect(vi.mocked(scanEstate).mock.calls.map(([, entries]) => entries)).toEqual(
-      config.entries.map((entry) => [entry]),
-    )
+    // One opening scan over every entry this run may retire; each chunk is proved against its projection.
+    expect(vi.mocked(scanEstate).mock.calls.map(([, entries]) => entries)).toEqual([config.entries])
     const scanMs = result.chunks.reduce((sum, chunk) => sum + chunk.scan.ms, 0)
     expect(result.stages).toEqual({ chunks: 3, scanMs, proofMs: expect.any(Number) })
     expect(result.stages?.proofMs).toBeGreaterThan(0)
   }, 120_000)
 
-  it("rescans candidate chunks and keeps a lender whose borrower appeared after the shared scan", async () => {
+  it("keeps a lender whose borrower appeared between chunks, on the delta's word with no second scan", async () => {
     const config = options()
-    const [first, lateLender, knownLender] = config.entries as [string, string, string]
+    const [first, lateLender] = config.entries as [string, string, string]
     const outside = join(fixtureRoot, "between-chunk-borrowers")
-    const known = join(outside, "known", "objects")
     const late = join(outside, "one", "two", "three", "four", "five", "objects")
-    const borrow = (objects: string, lender: string): void => {
-      mkdirSync(join(objects, "info"), { recursive: true })
-      writeFileSync(join(objects, "info", "alternates"), join(lender, "modules", "vendor", "dep", "objects") + "\n")
-    }
-    borrow(known, knownLender)
     vi.mocked(scanEstate).mockClear()
     try {
       const result = await retireRetainedBatchInChunks({
         ...config,
         afterChunk: (chunk) => {
-          if (chunk.rows.some((row) => row.entry === first && row.outcome === "retired")) borrow(late, lateLender)
+          if (!chunk.rows.some((row) => row.entry === first && row.outcome === "retired")) return
+          mkdirSync(join(late, "info"), { recursive: true })
+          writeFileSync(
+            join(late, "info", "alternates"),
+            join(lateLender, "modules", "vendor", "dep", "objects") + "\n",
+          )
         },
       })
-      expect(result.rows.map(({ entry, outcome }) => [entry, outcome])).toEqual([
-        [first, "retired"],
-        [lateLender, "kept"],
-        [knownLender, "kept"],
-      ])
-      expect(result.rows[1]?.reason).toContain(late)
+      // #43140: the delta reaches the borrower at depth 5 under its own unlimited walk. It names `lateLender`, which is
+      // kept, and the shift ends that chunk; no chunk rescans the estate for it.
+      const lateRow = result.rows.find((row) => row.entry === lateLender)
+      expect(lateRow?.outcome).toBe("kept")
+      expect(lateRow?.reason).toContain(late)
       expect(existsSync(join(lateLender, "manifest.json"))).toBe(true)
-      // #43136 (@cto d95b3916): no report pass under --apply, so every chunk's scan is its own fresh one.
-      expect(vi.mocked(scanEstate).mock.calls.map(([, entries]) => entries)).toEqual([
-        [first],
-        [lateLender],
-        [knownLender],
-      ])
+      expect(result.rows.find((row) => row.entry === first)?.outcome).toBe("retired")
+      expect(result.outcome).toBe("partial")
+      expect(vi.mocked(scanEstate).mock.calls.map(([, entries]) => entries)).toEqual([config.entries])
     } finally {
       rmSync(outside, { recursive: true, force: true })
     }
@@ -295,6 +294,39 @@ describe("chunked retained retirement (#34127)", () => {
     const calls = vi.mocked(retireRetainedBatch).mock.calls
     expect(calls.map(([batch]) => batch.entries)).toEqual(config.entries.map((entry) => [entry]))
     for (const [batch] of calls) expect(batch.witnessExclusion).toEqual(config.entries)
+  }, 120_000)
+
+  /**
+   * @failure #43140 (@cto cdf0aac0) acceptance, second case: the delta prunes node_modules at every depth, so a borrower
+   *   there is invisible to it. One made BEFORE the run must still be caught — by the run's one unpruned opening scan.
+   */
+  it("keeps a lender borrowed from under node_modules before the apply, on the opening scan", async () => {
+    const config = options()
+    const borrowed = config.entries[0] as string
+    const outside = join(fixtureRoot, "node-modules-borrower")
+    const store = join(outside, "node_modules", "static-vendor", "objects")
+    mkdirSync(join(store, "info"), { recursive: true })
+    writeFileSync(join(store, "info", "alternates"), join(borrowed, "modules", "vendor", "dep", "objects") + "\n")
+    vi.mocked(scanEstate).mockClear()
+    try {
+      const result = await retireRetainedBatchInChunks(config)
+      const row = result.rows.find((candidate) => candidate.entry === borrowed)
+      expect(
+        row?.outcome,
+        JSON.stringify(result.rows.map((candidate) => [basename(candidate.entry), candidate.outcome])),
+      ).toBe("kept")
+      expect(row?.reason).toContain("static-vendor")
+      expect(existsSync(join(borrowed, "manifest.json"))).toBe(true)
+      expect(result.retired).toBe(2)
+      // The opening scan is the only scan; the window proof names the class its delta did not inspect and the scan that covers it.
+      expect(vi.mocked(scanEstate).mock.calls.map(([, entries]) => entries)).toEqual([config.entries])
+      const window = result.chunks
+        .flatMap((chunk) => chunk.windows)
+        .find((candidate) => candidate.prunedNames.includes("node_modules"))
+      expect(window?.openingScanAt).toMatch(/^\d{4}-\d{2}-\d{2}T/u)
+    } finally {
+      rmSync(outside, { recursive: true, force: true })
+    }
   }, 120_000)
 
   it("the next run begins after the cursor and wraps, so a kept head cannot starve the tail", async () => {
@@ -313,10 +345,11 @@ describe("chunked retained retirement (#34127)", () => {
 
   /**
    * @failure #33010 (@cto c9e2666a): one census shift ended every remaining chunk, so on a host where yrd-submit
-   *          worktrees come and go all night a run retired 0. The shifted chunk is now re-proved ONCE on a fresh scan:
-   *          that scan sees the new borrower, keeps the entry it borrows, and the rest retire on their own fresh proofs.
+   *          worktrees come and go all night a run retired 0.
+   * @failure #43140 (@cto cdf0aac0): with one opening scan there is no fresh re-proof. A shift keeps its chunk, names
+   *          it, and the run moves on to the next chunk, so one mid-run borrower cannot end the whole run.
    */
-  it("a census shift re-proves its chunk once on a fresh scan, keeping the borrowed entry and retiring the rest", async () => {
+  it("a census shift keeps its chunk and the run moves on without a rescan", async () => {
     const [first] = readdirSync(root).sort() as [string]
     const result = await retireRetainedBatchInChunks(
       options({
@@ -324,7 +357,6 @@ describe("chunked retained retirement (#34127)", () => {
         // A writer with no lease opens a borrower of a SELECTED entry between the scan and the held window, which
         // the reference-scoped delta must catch (#33010 @cto 2026-11-25: a new store borrowing nothing selected is
         // churn, and this one borrows an entry this chunk deletes).
-        // Written once, after the first scan: the re-proof's fresh scan finds it already there, as a real borrower is.
         afterScan: () => {
           const alternates = join(fixtureRoot, "revived-owner", "objects", "info", "alternates")
           if (existsSync(alternates)) return
@@ -334,23 +366,23 @@ describe("chunked retained retirement (#34127)", () => {
       }),
     )
     expect(result.chunks[0]?.stoppedKind, JSON.stringify(result.chunks.map((chunk) => chunk.stopped))).toBe("shifted")
-    expect(result.reproved).toBe(2)
-    // The fresh scan sees the revived owner borrowing `first`: kept, and still on disk. The others retire.
+    // The shift keeps the borrowed entry and its chunk-mate; the next chunk retires the third on its own delta.
     expect(result.rows.find((row) => row.entry === join(root, first))?.outcome, JSON.stringify(result.rows)).toBe(
       "kept",
     )
     expect(
       readdirSync(root),
       JSON.stringify(result.rows.map((row) => [basename(row.entry), row.outcome, row.reason.slice(0, 200)])),
-    ).toEqual([first])
-    expect(result.retired).toBe(2)
-    // Each entry is counted once, its re-proof replacing the row the shift left.
+    ).toHaveLength(2)
+    expect(result.retired).toBe(1)
     expect(result.examined).toBe(3)
+    expect(result.outcome).toBe("partial")
+    // Each entry is counted once: a shift never leaves two rows for one entry.
     expect(new Set(result.rows.map((row) => row.entry)).size).toBe(result.rows.length)
   }, 120_000)
 
-  // A shift is the only stop a chunk re-proves; any other condition (here the common owner's writer lease file is gone,
-  // so the window cannot exclude writers) still ends the run before anything is deleted.
+  // A shift lets the run move on; any other condition (here the common owner's writer lease file is gone, so the window
+  // cannot exclude writers) still ends the run before anything is deleted.
   it("a condition stop other than a shift still ends the run", async () => {
     const lock = join(common, "yrd-worktree-mutations", "writer.lock")
     const aside = `${lock}.aside`
