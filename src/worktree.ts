@@ -20,7 +20,7 @@ import { appendFile, link, lstat, readFile, rm, rmdir, writeFile } from "node:fs
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { tmpdir } from "node:os"
-import { inspectPathHolderCensus, isStrictlyInside } from "removely"
+import { explainIncompleteCensus, inspectPathHolderCensus, isStrictlyInside } from "removely"
 import { acquireExclusive, DEFAULT_MUTATION_LOCK_WAIT_MS, type WriterLock } from "./exclusive.ts"
 import {
   acquireRemovalWriterLeases,
@@ -97,13 +97,12 @@ async function inspectNestedCheckoutHolders(
 ) {
   const observations: NestedCheckout[] = []
   const refusals: string[] = []
-  const scopeExclusions = ["other hosts and containers", "processes entering after the census"]
   for (const candidate of candidates) {
     checkRemovalExecution(execution)
     const censusAt = new Date().toISOString()
     let refusal: string | undefined
     const census = await inspectPathHolderCensus(candidate.path, {
-      scope: "all-visible",
+      scope: "same-uid",
       ...(execution.signal === undefined ? {} : { signal: execution.signal }),
       ...(execution.remainingMs === undefined ? {} : { deadlineMs: Math.min(2_000, execution.remainingMs()) }),
     }).catch((error: unknown) => {
@@ -111,11 +110,18 @@ async function inspectNestedCheckoutHolders(
       return undefined
     })
     checkRemovalExecution(execution)
-    if (census !== undefined && !census.coverage.complete) {
-      const pids = census.coverage.platform === "linux" ? census.coverage.unreadable?.map(({ pid }) => pid) : undefined
-      refusal = pids?.length
-        ? `census incomplete: ${pids.length} ${pids.length === 1 ? "PID" : "PIDs"} unreadable (${pids.join(", ")})`
-        : "census incomplete"
+    const scopeExclusions = ["other hosts and containers", "processes entering after the census"]
+    if (census?.coverage.platform === "linux") {
+      scopeExclusions.push(`other-UID processes: ${census.coverage.processes.excluded}, not inspected`)
+      const { exempted, unexplained } = explainIncompleteCensus(census)
+      scopeExclusions.push(...exempted)
+      if (unexplained.length > 0) {
+        const pids = unexplained.flatMap(({ pid }) => (pid === undefined ? [] : [pid]))
+        refusal =
+          pids.length > 0
+            ? `census incomplete: ${pids.length} ${pids.length === 1 ? "PID" : "PIDs"} unreadable (${pids.join(", ")})`
+            : `census incomplete: ${unexplained.map(({ cause }) => cause).join(", ")}`
+      }
     }
     if (refusal !== undefined) refusals.push(`${candidate.path}: ${refusal}; checkout kept`)
     const holders: NestedCheckout["holders"][number][] = []

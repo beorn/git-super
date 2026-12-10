@@ -115,16 +115,16 @@ describe("#37579 nested component worktree outside the removed parent", () => {
         holders: [],
         coverage: {
           platform: "linux",
-          scope: "all-visible",
+          scope: "same-uid",
           procRoot: "/proc",
           complete: false,
           processes: {
-            enumerated: 1,
+            enumerated: 2,
             sameUid: 0,
             otherUid: 1,
             admitted: 1,
             inspected: 1,
-            excluded: 0,
+            excluded: 1,
             zombie: 0,
             sourceDenied: 1,
             sourceUnanswered: 0,
@@ -154,9 +154,15 @@ describe("#37579 nested component worktree outside the removed parent", () => {
           },
         }),
       ).rejects.toThrow(`${external}: census incomplete: 1 PID unreadable (12345); checkout kept`)
-      expect(inspectPathHolderCensus).toHaveBeenCalledWith(external, expect.objectContaining({ scope: "all-visible" }))
+      expect(inspectPathHolderCensus).toHaveBeenCalledWith(external, expect.objectContaining({ scope: "same-uid" }))
       expect(proof?.nestedCheckouts).toMatchObject([
-        { path: external, disposition: "refused", holders: [], refusal: "census incomplete: 1 PID unreadable (12345)" },
+        {
+          path: external,
+          disposition: "refused",
+          holders: [],
+          refusal: "census incomplete: 1 PID unreadable (12345)",
+          scopeExclusions: expect.arrayContaining(["other-UID processes: 1, not inspected"]),
+        },
       ])
       expect(existsSync(join(target, ".git"))).toBe(true)
       expect(existsSync(join(external, ".git"))).toBe(true)
