@@ -212,6 +212,25 @@ describe("retained entry ranking (#34920)", async () => {
     ])
   })
 
+  /**
+   * @failure The walk re-sorted its entries by name, so a soft deadline measured the same lexical prefix every night
+   *   and the caller's oldest-expiry window was never the one ranked (#43145, @cto 4b135650).
+   */
+  test("walks entries in the caller's order, so the deadline cuts the caller's window, not a lexical prefix", async () => {
+    const { paths } = entries({ a: 10, b: 10, c: 10 })
+    let now = 0
+    const ranking = await rankRetainedEntries([paths.c!, paths.a!, paths.b!], {
+      deadlineMs: 15,
+      monotonic: () => now,
+      measure: async (roots) => {
+        now += 10
+        return measureRetainedBytes(roots)
+      },
+    })
+    expect(ranking.ranked.map((row) => row.entry).sort()).toEqual([paths.a, paths.c].sort())
+    expect(ranking.unmeasured).toEqual([{ entry: paths.b, reason: "deadline" }])
+  })
+
   function sinkInto(lines: string[]): { write(chunk: string): boolean } {
     return {
       write(chunk: string): boolean {
