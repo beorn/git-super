@@ -228,6 +228,7 @@ describe("retention estate scan — gate 3 (#27443(b))", async () => {
         filesRead: 0,
         discoveredStores: 0,
         prunedDirs: 1,
+        prunedNames: ["node_modules"],
         walkedDirs: expect.any(Number),
         vanishedStores: 0,
       })
@@ -236,6 +237,19 @@ describe("retention estate scan — gate 3 (#27443(b))", async () => {
     test("a new store borrowing a selected entry ends the batch, naming the alternates file", async () => {
       const { namespace, lender, record, scan } = await scene()
       const repo = join(namespace, "deep", "repo", ".git", "objects")
+      borrow(repo, lender)
+      const delta = await estateDelta(record, scan, { selected: [lender] })
+      expect(delta.status).toBe("changed")
+      expect(delta.status === "changed" && delta.detail).toContain(join(repo, "info", "alternates"))
+    })
+
+    // #43140 (@cto cdf0aac0): discovery walks at unlimited depth, so a store FIRST created below the old depth 4 is
+    // found by the delta instead of forcing a fresh estate scan between chunks.
+    test("a new store born deeper than the old depth 4 ends the batch", async () => {
+      const { namespace, lender, record, scan } = await scene()
+      const parent = join(namespace, "d1", "d2", "d3", "d4", "d5")
+      mkdirSync(parent, { recursive: true })
+      const repo = objectDir(parent, ".")
       borrow(repo, lender)
       const delta = await estateDelta(record, scan, { selected: [lender] })
       expect(delta.status).toBe("changed")
