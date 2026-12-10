@@ -334,6 +334,37 @@ describe("bounded synchronous Git (tryGit timeout)", () => {
     expect(() => inspectRemovalStatus(repo, [], -1)).toThrow(/positive number/u)
   })
 
+  test("path custody returns ignored entries with derivability and off-remote refs as data (#43883)", () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-path-custody-"))
+    roots.push(root)
+    const repo = join(root, "repo")
+    mkdirSync(repo)
+    git(repo, "init", "-q", "-b", "main")
+    writeFileSync(join(repo, "a.txt"), "a\n")
+    writeFileSync(join(repo, ".gitignore"), "node_modules/\nsecret.log\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "base")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    mkdirSync(join(repo, "node_modules"))
+    writeFileSync(join(repo, "node_modules", "x.js"), "x\n")
+    writeFileSync(join(repo, "secret.log"), "s\n")
+
+    const clean = inspectRemovalStatus(repo, [], 60_000, { derivable: { dirs: ["node_modules/"] } })
+    expect(clean.records).toEqual([])
+    expect(clean.derivable).toEqual({ dirs: ["node_modules/"] })
+    expect(clean.offRemote).toBeUndefined()
+    const byPath = new Map((clean.ignored ?? []).map((entry) => [entry.path, entry.derivable]))
+    expect(byPath.get("node_modules/x.js")).toBe(true)
+    expect(byPath.get("secret.log")).toBe(false)
+
+    // A local commit no remote-tracking ref reaches is off-remote data, never a silent pass.
+    writeFileSync(join(repo, "b.txt"), "b\n")
+    git(repo, "add", "b.txt")
+    git(repo, "commit", "-q", "-m", "local")
+    const advanced = inspectRemovalStatus(repo, [], 60_000, { derivable: { dirs: ["node_modules/"] } })
+    expect(advanced.offRemote?.some((entry) => entry.reason.includes("remote-tracking refs do not contain"))).toBe(true)
+  })
+
   test("normal status is unaffected by the timeout scope (no bound leaks out)", () => {
     const root = mkdtempSync(join(canonicalTmpdir(), "git-super-removal-scope-"))
     roots.push(root)

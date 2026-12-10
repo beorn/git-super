@@ -27,7 +27,13 @@ import { tryAcquireFlock, type FlockHandle } from "@bearly/flock"
 import { fileLockHolders, formatLockHolders } from "@bearly/flock/holders"
 import { spawnNativeGitSync } from "./native-git.ts"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
-import { classifyExcludedPath, inspectExcludedCheckout, superStatus, type SuperStatusResult } from "./status.ts"
+import {
+  classifyExcludedPath,
+  inspectExcludedCheckout,
+  superStatus,
+  type IgnoredAllowlist,
+  type SuperStatusResult,
+} from "./status.ts"
 import { driveAsync, driveSync, statusWithGit, type Traversal } from "./status-traversal.ts"
 import { readCommitSubmodules, readPrivateSubmodules, type SelectedCommitSubmodules } from "./commit-graph.ts"
 import type { PrivateGitProjection } from "./private-git-projection.ts"
@@ -941,9 +947,10 @@ export function inspectRemovalStatus(
   path: string,
   excludedSubmodules: readonly string[] = [],
   timeoutMs: number | undefined = DEFAULT_REMOVAL_STATUS_TIMEOUT_MS,
+  custody: PathCustodyOptions = {},
 ): SuperStatusResult {
   const status = withGitTimeout(timeoutMs, () => superStatus({ repo: path, excludedSubmodules }))
-  return admitOnRemoteSelections(knownRemovalStatus(path, status))
+  return admitOnRemoteSelections(knownRemovalStatus(path, status), custody)
 }
 
 /** Internal supplied-port counterpart; public synchronous inspection retains its native driver. */
@@ -951,12 +958,13 @@ export async function inspectRemovalStatusWithGit(
   git: Git,
   path: string,
   excludedSubmodules: readonly string[] = [],
+  custody: PathCustodyOptions = {},
 ): Promise<SuperStatusResult> {
   const status = knownRemovalStatus(
     path,
     await statusWithGit({ repo: path, excludedSubmodules }, git, DEFAULT_REMOVAL_STATUS_TIMEOUT_MS),
   )
-  return driveAsync(admitOnRemoteSelectionsTraversal(status), git, DEFAULT_REMOVAL_STATUS_TIMEOUT_MS)
+  return driveAsync(admitOnRemoteSelectionsTraversal(status, custody), git, DEFAULT_REMOVAL_STATUS_TIMEOUT_MS)
 }
 
 function knownRemovalStatus(path: string, status: SuperStatusResult): SuperStatusResult {
@@ -1119,12 +1127,36 @@ function* componentSelectionOnRemote(
   return { onRemote: true, headPin: headPin.stdout.trim(), indexPin: indexPin.stdout.trim() }
 }
 
-/** Drop gitlink records that are on the component remote. They are class `on-remote`, not dirt (31031). */
-export function admitOnRemoteSelections(status: SuperStatusResult): SuperStatusResult {
-  return driveSync(admitOnRemoteSelectionsTraversal(status))
+/** What a path-custody read proves beyond gitlink records: ignored entries and live refs/HEAD against the remote. */
+export type PathCustodyOptions = Readonly<{ derivable?: IgnoredAllowlist }>
+
+/** True when an ignored path is a build product the allowlist calls derivable (its loss is not a loss). */
+function ignoredIsDerivable(path: string, allow: IgnoredAllowlist | undefined): boolean {
+  if (allow === undefined) return false
+  const normalized = path.replace(/\/+$/u, "")
+  const underDir = (allow.dirs ?? []).some((dir) => {
+    const base = dir.replace(/\/+$/u, "")
+    return normalized === base || normalized.startsWith(`${base}/`)
+  })
+  return (
+    underDir ||
+    (allow.paths ?? []).includes(normalized) ||
+    (allow.suffixes ?? []).some((suffix) => normalized.endsWith(suffix))
+  )
 }
 
-function* admitOnRemoteSelectionsTraversal(status: SuperStatusResult): Traversal<SuperStatusResult> {
+/** Drop gitlink records that are on the component remote. They are class `on-remote`, not dirt (31031). */
+export function admitOnRemoteSelections(
+  status: SuperStatusResult,
+  custody: PathCustodyOptions = {},
+): SuperStatusResult {
+  return driveSync(admitOnRemoteSelectionsTraversal(status, custody))
+}
+
+function* admitOnRemoteSelectionsTraversal(
+  status: SuperStatusResult,
+  custody: PathCustodyOptions = {},
+): Traversal<SuperStatusResult> {
   const onRemote = [...(status.onRemote ?? [])]
   const offRemote: { record: string; reason: string }[] = []
   const records: string[] = []
@@ -1156,8 +1188,84 @@ function* admitOnRemoteSelectionsTraversal(status: SuperStatusResult): Traversal
     }
     records.push(record)
   }
+  // #43883 (@cto 2026-12-10): the one path-custody read also carries what the gitlink records cannot see — ignored
+  // entries (classified by the derivable allowlist), skip-worktree/assume-unchanged index flags, and live refs/HEAD
+  // no remote-tracking ref contains. Returned as data, never a summary boolean. This is the data the dev updater's
+  // stray-checkout retirement and every removal caller refuse on.
+  const root = status.consultedRepositories.find((entry) => entry.path === ".")?.root
+  let ignored: readonly Readonly<{ path: string; derivable: boolean }>[] | undefined
+  if (root !== undefined && custody.derivable !== undefined) {
+    const ignoredRead = yield* gitText(root, [
+      "--no-optional-locks",
+      "-c",
+      "status.renames=false",
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=all",
+      "--ignored",
+      "--ignore-submodules=all",
+    ])
+    if (ignoredRead.code !== 0) {
+      offRemote.push({
+        record: `ignored:${root}`,
+        reason: `${root}: cannot read ignored entries (git exit ${ignoredRead.code}: ${ignoredRead.stderr}); preserve and resolve before removal`,
+      })
+    } else {
+      ignored = ignoredRead.stdout
+        .split("\0")
+        .filter((field) => field.startsWith("!! "))
+        .map((field) => {
+          const path = field.slice(3)
+          return { path, derivable: ignoredIsDerivable(path, custody.derivable) }
+        })
+    }
+    const flagsRead = yield* gitText(root, ["--literal-pathspecs", "ls-files", "-v", "-z"])
+    if (flagsRead.code !== 0) {
+      offRemote.push({
+        record: `index:${root}`,
+        reason: `${root}: cannot read index flags (git exit ${flagsRead.code}: ${flagsRead.stderr}); preserve and resolve before removal`,
+      })
+    } else {
+      for (const entry of flagsRead.stdout.split("\0").filter(Boolean)) {
+        if (entry[0] !== "H") {
+          offRemote.push({
+            record: `index:${entry.slice(2)}`,
+            reason: `${root} has a skip-worktree or assume-unchanged entry: ${entry.slice(2)}`,
+          })
+        }
+      }
+    }
+    const allRefs = yield* gitText(root, ["rev-list", "--all", "--not", "--remotes", "--"])
+    if (allRefs.code !== 0) {
+      offRemote.push({
+        record: `refs:${root}`,
+        reason: `${root}: cannot read local refs against the remote (git exit ${allRefs.code}: ${allRefs.stderr}); preserve and resolve before removal`,
+      })
+    } else if (allRefs.stdout.trim() !== "") {
+      offRemote.push({
+        record: `refs:${root}`,
+        reason: `${root} holds local commits its remote-tracking refs do not contain`,
+      })
+    }
+    const headRef = yield* gitText(root, ["rev-list", "-1", "HEAD", "--not", "--remotes", "--"])
+    if (headRef.code !== 0) {
+      offRemote.push({
+        record: `HEAD:${root}`,
+        reason: `${root}: cannot read HEAD against the remote (git exit ${headRef.code}: ${headRef.stderr}); preserve and resolve before removal`,
+      })
+    } else if (headRef.stdout.trim() !== "") {
+      offRemote.push({ record: `HEAD:${root}`, reason: `${root} HEAD is not on any remote-tracking ref` })
+    }
+  }
   const { offRemote: previousOffRemote, ...unchanged } = status
-  if (onRemote.length === (status.onRemote ?? []).length && offRemote.length === 0 && previousOffRemote === undefined) {
+  const unchangedAdmission =
+    onRemote.length === (status.onRemote ?? []).length &&
+    offRemote.length === 0 &&
+    previousOffRemote === undefined &&
+    ignored === undefined &&
+    custody.derivable === undefined
+  if (unchangedAdmission) {
     return status
   }
   return {
@@ -1165,6 +1273,8 @@ function* admitOnRemoteSelectionsTraversal(status: SuperStatusResult): Traversal
     records,
     ...(onRemote.length > 0 ? { onRemote } : {}),
     ...(offRemote.length > 0 ? { offRemote } : {}),
+    ...(ignored !== undefined ? { ignored } : {}),
+    ...(custody.derivable !== undefined ? { derivable: custody.derivable } : {}),
   }
 }
 

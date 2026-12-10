@@ -63,6 +63,13 @@ export function classifyExcludedPath(
   return { classification: declared ? "declared" : absent ? "absent" : "unclassified", parents, checkout }
 }
 
+/** The derivable allowlist a path-custody read classifies ignored entries against: build products whose loss is not a loss. */
+export type IgnoredAllowlist = Readonly<{
+  dirs?: readonly string[]
+  paths?: readonly string[]
+  suffixes?: readonly string[]
+}>
+
 export type SuperStatusResult = Readonly<{
   records: readonly string[]
   /** Gitlink selections whose index pin, checkout, and module-store refs are on the component's remote default branch. Not dirt. Present only after a removal census. */
@@ -84,6 +91,10 @@ export type SuperStatusResult = Readonly<{
     reason: string
     gitDir?: string
   }>[]
+  /** Ignored entries in the inspected root, each marked derivable (a build product) or not. Present after a path-custody read. */
+  ignored?: readonly Readonly<{ path: string; derivable: boolean }>[]
+  /** The derivable allowlist a path-custody read applied, echoed as data. */
+  derivable?: IgnoredAllowlist
 }>
 
 export function superStatus(options: SuperStatusOptions): SuperStatusResult {
