@@ -286,15 +286,6 @@ async function commandResult(
 
 // Only these existing operations interpret superproject topology. Ordinary Git
 // commands are delegated by default; there is no registry of native commands.
-/** A whole number of minutes, at least 1, or a loud refusal naming the flag and the value given. */
-function wholeMinutes(value: string, flag: string): number {
-  const minutes = /^\d+$/u.test(value) ? Number(value) : Number.NaN
-  if (!Number.isSafeInteger(minutes) || minutes < 1) {
-    throw new Error(`${flag} takes a whole number of minutes, at least 1; got ${JSON.stringify(value)}`)
-  }
-  return minutes
-}
-
 const ENRICHED_COMMANDS = new Set(["diff", "status", "merge-base", "merge", "pull", "push", "worktree"])
 const OWNED_WORKTREE_SUBCOMMANDS = new Set(["add", "remove", "retention", "private-store"])
 
@@ -319,7 +310,7 @@ function inputObjects(command: string, args: readonly string[]): readonly { argu
       options = false
     } else if (options && arg.startsWith("-")) {
       if (
-        ["-m", "--message", "-b", "-B", "--expected-head", "--expected-branch", "--main-refresh-max-age"].includes(arg)
+        ["-m", "--message", "-b", "-B", "--expected-head", "--expected-branch"].includes(arg)
       ) {
         index += 1
       } else if (
@@ -727,10 +718,6 @@ async function runInvocation(
       "with --no-fetch, read unchanged Equal child mains locally without a refresh age bound",
     )
     .option(
-      "--main-refresh-max-age <minutes>",
-      "with --no-fetch, reuse an unchanged Equal child main refreshed within this many minutes (default 10)",
-    )
-    .option(
       "--no-retain-pins",
       "preview only: write no refs/git-super/pins and push no composed child; the caller keeps custody of the result",
     )
@@ -754,9 +741,6 @@ async function runInvocation(
             : { excludedSubmodules: options.excludeSubmodule }),
           ...(options.fetch === false ? { noFetch: true } : {}),
           ...(options.unboundedLocalMain === true ? { unboundedLocalMain: true } : {}),
-          ...(options.mainRefreshMaxAge === undefined
-            ? {}
-            : { mainRefreshMaxAgeMinutes: wholeMinutes(String(options.mainRefreshMaxAge), "--main-refresh-max-age") }),
           ...(options.retainPins === false ? { retainPins: false } : {}),
         },
         json: globals.json === true,

@@ -6335,7 +6335,7 @@ describe("git super merge — bounded reuse of untouched Equal child mains (2562
     expect(result.unboundedLocalMains).toBeUndefined()
   })
 
-  it("refreshes untouched Equal mains once per ten minutes, including unchanged refs with logging disabled", async () => {
+  it("reuses untouched Equal mains from their refresh stamp without an age bound, even with logging disabled", async () => {
     const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-25626-nofetch-"))
     roots.push(fixtureRoot)
     const fixture = createProductFixture(fixtureRoot)
@@ -6367,16 +6367,16 @@ describe("git super merge — bounded reuse of untouched Equal child mains (2562
     expect(reads).toEqual([])
     expect(git(fixture.product, "rev-parse", "HEAD:packages/alpha")).toBe(fixture.alphaBase)
 
-    // Fake only the reader's clock: the real Git refresh stamp remains wall time.
-    const afterTtl = candidateWithRootChange(fixture, "candidate-after-ttl")
+    // No age bound (census row 326): the same stamp is reused however much wall time has passed.
+    const later = candidateWithRootChange(fixture, "candidate-much-later")
     vi.useFakeTimers({ toFake: ["Date"] })
     try {
-      vi.setSystemTime(Date.now() + 601_000)
-      expect(
-        await superMerge({ repo: fixture.product, commit: afterTtl, noFetch: true, git: recording }),
-      ).toMatchObject({ state: "updated" })
-      expect(reads.sort()).toEqual(["packages/alpha", "vendor/beta"])
-      expect(git(fixture.product, "rev-parse", "HEAD:packages/alpha")).toBe(advanced)
+      vi.setSystemTime(Date.now() + 86_400_000)
+      expect(await superMerge({ repo: fixture.product, commit: later, noFetch: true, git: recording })).toMatchObject({
+        state: "updated",
+      })
+      expect(reads).toEqual([])
+      expect(git(fixture.product, "rev-parse", "HEAD:packages/alpha")).toBe(fixture.alphaBase)
     } finally {
       vi.useRealTimers()
     }
@@ -6465,24 +6465,19 @@ describe("git super merge — bounded reuse of untouched Equal child mains (2562
     const firstResult = await superMerge({ repo: first, commit: candidate, noFetch: true, git: recording })
     expect(firstResult, JSON.stringify(firstResult)).toMatchObject({ state: "updated" })
     expect(refreshed).toEqual([])
-    const advanced = advanceRepository(fixture.alpha, "alpha.ts", "export const alpha = 2\n")
     const second = join(fixtureRoot, "round-two")
     vi.useFakeTimers({ toFake: ["Date"] })
     try {
-      vi.setSystemTime(Date.now() + 601_000)
+      // No age bound (census row 326): a day later the shared refresh stamp still answers without a read.
+      vi.setSystemTime(Date.now() + 86_400_000)
       expect(
         await superWorktreeAdd({ repo: fixture.product, path: second, commit: head, reference: fixture.product }),
       ).toMatchObject({ state: "updated" })
       expect(await superMerge({ repo: second, commit: candidate, noFetch: true, git: recording })).toMatchObject({
         state: "updated",
       })
-      expect(refreshed.sort()).toEqual(
-        [
-          git(join(fixture.product, "packages/alpha"), "rev-parse", "--absolute-git-dir"),
-          git(join(fixture.product, "vendor/beta"), "rev-parse", "--absolute-git-dir"),
-        ].sort(),
-      )
-      expect(git(second, "rev-parse", "HEAD:packages/alpha")).toBe(advanced)
+      expect(refreshed).toEqual([])
+      expect(git(second, "rev-parse", "HEAD:packages/alpha")).toBe(fixture.alphaBase)
     } finally {
       vi.useRealTimers()
     }
