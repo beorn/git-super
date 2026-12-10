@@ -4,6 +4,7 @@
  * GIT_TRACE2_EVENT never reached git: 294/294 Hightea rounds and 230/231 hh-dev rounds (2026-12-08) counted zero
  * git processes beside 49-55 s of timed remote calls.
  * @level l2 @consumer Yrd's round remote-calls count
+ * @reach fs-walk <fixture-only: readdirSync lists the test's own mkdtemp trace2 capture dir>
  */
 import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
