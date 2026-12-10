@@ -143,7 +143,7 @@
     "lint": "oxlint src tests scripts",
     "format": "oxfmt --check .",
     "fix": "oxfmt --write . && oxlint --fix src tests scripts",
-    "check": "bun run test && bun run typecheck && bun run lint && bun run format",
+    "check": "bun scripts/ensure-fd.ts && bun run test && bun run typecheck && bun run lint && bun run format",
     "build": "tsdown"
   },
   "dependencies": {
