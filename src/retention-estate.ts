@@ -637,7 +637,8 @@ type EstateListing =
   | { readonly status: "refused"; readonly detail: string }
 
 const FD_ERROR_LINE = /^\[fd error\]: (.+): ([^:]+) \(os error (\d+)\)$/
-const FD_SEARCH_PATH_LINE = /^\[fd error\]: Search path "(.+)" is not a directory\.$/
+// fd 10.5 quotes the path with "…"; fd 10.3 (Ubuntu's fd-find, the GitHub runner's) with '…' (#42533).
+const FD_SEARCH_PATH_LINE = /^\[fd error\]: Search path (["'])(.+)\1 is not a directory\.$/
 const FD_NO_SEARCH_PATH_LINE = "[fd error]: No valid search paths given."
 
 /**
@@ -703,7 +704,7 @@ async function listEstateEntries(
         if (searchPath !== null) {
           // A listed root that is no longer a directory: gone, or replaced (a file, a dangling link). Named like a
           // directory read that failed, so the walk's vanished policy decides it.
-          const path = searchPath[1] as string
+          const path = searchPath[2] as string
           const gone = lstatSync(path, { throwIfNoEntry: false }) === undefined
           errors.push({
             path,
