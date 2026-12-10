@@ -183,6 +183,10 @@ async function lstatOrAbsent(path: string): Promise<Stats | undefined> {
  * The walker ignores ENOENT, so an entry that is missing, or that disappears or is replaced while it is walked, would
  * read as a measured zero. Each entry is therefore lstat-ed before and after its walk and listed unmeasured with the
  * reason unless both name the same directory.
+ *
+ * Entries are walked in the caller's order, never re-sorted (#43145, @cto 4b135650): the caller orders them oldest
+ * expiry first from its own rotating cursor, so a soft deadline measures the window it chose, not a lexical prefix
+ * that comes up again every night.
  */
 export async function rankRetainedEntries(
   entries: readonly string[],
@@ -194,7 +198,7 @@ export async function rankRetainedEntries(
   const ranked: RankedRetainedEntry[] = []
   const unmeasured: { entry: string; reason: UnmeasuredReason }[] = []
   let deadlineHit = false
-  for (const entry of [...entries].sort()) {
+  for (const entry of entries) {
     if (deadlineHit || monotonic() - started >= options.deadlineMs) {
       deadlineHit = true
       unmeasured.push({ entry, reason: "deadline" })
