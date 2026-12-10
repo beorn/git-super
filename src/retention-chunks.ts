@@ -239,7 +239,7 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
         {
           ...batch,
           apply: false,
-          artifactDir: options.apply === true ? join(options.artifactDir, "report") : options.artifactDir,
+          artifactDir: options.artifactDir,
           scanBounds: remainingScanBounds(),
         },
         proofBudgetAfterScan,
