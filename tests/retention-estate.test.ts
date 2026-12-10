@@ -675,6 +675,23 @@ describe("estate walk listed by fd (#42533)", () => {
     )
   })
 
+  // #42533: the GitHub runner's fd-find 10.3 names a replaced search path in single quotes, where fd 10.5 uses double
+  // quotes; the run at git-super 8a70fad4 read it as "a line it cannot place" and failed the namespace-root case.
+  test.each(['"', "'"])("reads fd's not-a-directory search path quoted with %s as ENOTDIR", async (quote) => {
+    const namespace = tmp("git-super-estate-quoted-")
+    // A real directory passes the walk's own pre-check; the fake fd then names it, as fd does for a root replaced
+    // between that check and its own read.
+    const replaced = namespace
+    const dir = tmp("git-super-fake-fd-")
+    const fd = join(dir, "fd")
+    const line = `[fd error]: Search path ${quote}${replaced}${quote} is not a directory.`
+    writeFileSync(fd, `#!/bin/sh\nprintf '%s\\n' ${JSON.stringify(line)} >&2\nexit 1\n`, { mode: 0o755 })
+    const scan = await scanEstate([replaced], [], { ...BATCH_ESTATE_BOUNDS, fd })
+    expect(scan.status).toBe("unknown")
+    expect(scan.detail).toContain("ENOTDIR")
+    expect(scan.detail).not.toContain("cannot place")
+  })
+
   test.each([
     ["exits non-zero without naming a directory", "exit 3", "exited 3 without naming a directory"],
     ["writes an error line the walk cannot place", "echo 'something odd' >&2", "a line it cannot place"],
