@@ -149,13 +149,13 @@
   "dependencies": {
     "@bearly/flock": "0.2.3",
     "@bearly/pacing": "^0.2.0",
-    "@silvery/command": "0.30.0",
-    "@silvery/commander": "0.30.0",
+    "@silvery/command": "0.31.1",
+    "@silvery/commander": "0.31.1",
     "gitomic": "^0.11.0",
     "loggily": "^0.14.0",
     "react": "19.3.1",
     "removely": "0.5.0",
-    "silvery": "0.30.0"
+    "silvery": "0.31.1"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
