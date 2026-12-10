@@ -797,6 +797,17 @@ export function forgetRetiredEstatePaths(scan: EstateScan, retired: readonly str
   }
 }
 
+/**
+ * #43140 (@cto cdf0aac0): drop a live walk record's paths beneath stores this run verified it removed, so every later
+ * chunk's delta never stats the gone alternates files and never counts the run's own retirements as vanished stores.
+ */
+export function forgetRetiredEstateRecord(record: EstateWalkRecord, retired: readonly string[]): void {
+  const removed = estateSelection(retired)
+  for (const file of record.alternates.keys()) if (removed(dirname(dirname(file)))) record.alternates.delete(file)
+  for (const link of record.objectLinks.keys()) if (removed(link)) record.objectLinks.delete(link)
+  for (const dir of record.registries.keys()) if (removed(dir)) record.registries.delete(dir)
+}
+
 function compareUnreadable(left: UnreadableRegistry, right: UnreadableRegistry): number {
   return left.path < right.path ? -1 : left.path > right.path ? 1 : 0
 }
