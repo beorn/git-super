@@ -111,6 +111,10 @@ describe("#37579 nested component worktree outside the removed parent", () => {
       const { fixture, target, external } = nestedFixture(root)
       const unavailable = { exited: 0, denied: 0, missing: 0, ambiguous: 0, unanswered: 0 }
       const source = { readable: 0, notApplicable: 0, unavailable }
+      const dependency = await vi.importActual<typeof import("removely")>("removely")
+      const refusal =
+        "census incomplete: 1 PID unreadable (12345)" +
+        ("explainIncompleteCensus" in dependency ? "" : ": this Removely version cannot explain census gaps")
       vi.mocked(inspectPathHolderCensus).mockResolvedValue({
         holders: [],
         coverage: {
@@ -153,14 +157,14 @@ describe("#37579 nested component worktree outside the removed parent", () => {
             },
           },
         }),
-      ).rejects.toThrow(`${external}: census incomplete: 1 PID unreadable (12345); checkout kept`)
+      ).rejects.toThrow(`${external}: ${refusal}; checkout kept`)
       expect(inspectPathHolderCensus).toHaveBeenCalledWith(external, expect.objectContaining({ scope: "same-uid" }))
       expect(proof?.nestedCheckouts).toMatchObject([
         {
           path: external,
           disposition: "refused",
           holders: [],
-          refusal: "census incomplete: 1 PID unreadable (12345)",
+          refusal,
           scopeExclusions: expect.arrayContaining(["other-UID processes: 1, not inspected"]),
         },
       ])

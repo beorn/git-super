@@ -94,12 +94,13 @@ type NestedCheckoutIdentity = Pick<NestedCheckout, "path" | "component" | "sha" 
 
 const { inspectPathHolderCensus, isStrictlyInside } = removely
 // The standalone package still pins Removely 0.5. Incomplete reads remain a refusal there.
-const { explainIncompleteCensus } = removely as {
-  explainIncompleteCensus?: (census: PathHolderCensus) => {
-    exempted: readonly string[]
-    unexplained: readonly { pid?: number; cause: string }[]
-  }
-}
+const explainIncompleteCensus =
+  "explainIncompleteCensus" in removely
+    ? (removely.explainIncompleteCensus as (census: PathHolderCensus) => {
+        exempted: readonly string[]
+        unexplained: readonly { pid?: number; cause: string }[]
+      })
+    : undefined
 
 async function inspectNestedCheckoutHolders(
   candidates: readonly NestedCheckoutIdentity[],
