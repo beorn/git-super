@@ -316,7 +316,9 @@ function inputObjects(command: string, args: readonly string[]): readonly { argu
       } // The remaining words are paths, not revisions.
       options = false
     } else if (options && arg.startsWith("-")) {
-      if (["-m", "--message", "-b", "-B", "--expected-head", "--expected-branch", "--main-refresh-max-age"].includes(arg)) {
+      if (
+        ["-m", "--message", "-b", "-B", "--expected-head", "--expected-branch", "--main-refresh-max-age"].includes(arg)
+      ) {
         index += 1
       } else if (
         ![

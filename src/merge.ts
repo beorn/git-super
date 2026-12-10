@@ -3441,7 +3441,16 @@ async function planGitlinks(
 
   const rootMerged = await readCommitSubmodules(git, root, tree)
   if (rootMerged.length === 0) {
-    return { added: [], settlements: plans, checkouts: [], stores, descents: [], mains, unboundedLocalMains, reusedMains }
+    return {
+      added: [],
+      settlements: plans,
+      checkouts: [],
+      stores,
+      descents: [],
+      mains,
+      unboundedLocalMains,
+      reusedMains,
+    }
   }
   const rootRemote = await rootPushIdentity(git, root)
   const rootBefore = new Map((await readCommitSubmodules(git, root, head)).map((entry) => [entry.path, entry.target]))
