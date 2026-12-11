@@ -38,7 +38,9 @@
     "./worktree": "./src/worktree.ts",
     "./worktree-home": "./src/worktree-home.ts",
     "./archive-ref": "./src/archive-ref.ts",
-    "./merge-base": "./src/merge-base.ts"
+    "./merge-base": "./src/merge-base.ts",
+    "./diff": "./src/diff.ts",
+    "./git": "./src/git.ts"
   },
   "publishConfig": {
     "exports": {
