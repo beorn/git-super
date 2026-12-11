@@ -656,13 +656,14 @@ function* statusRepository(
   consulted: ConsultedRepository,
   indexFile?: string,
   excludedSubmodules: readonly string[] = [],
+  readIgnored = false,
 ): Traversal<SuperStatusResult> {
   const gitlinks = yield* readIndexGitlinks(root, indexFile)
   const indexed = new Map(gitlinks.map(({ path, indexPin }) => [path, indexPin]))
   const head = yield* headGitlinks(root)
   const paths = [...new Set([...head.keys(), ...indexed.keys()])].sort((left, right) => left.localeCompare(right))
   const checkedOutGitlinks = new Set<string>()
-  const rootRecords = parsePorcelain(
+  const rootPorcelain = parsePorcelain(
     yield* gitText(
       root,
       [
@@ -674,10 +675,15 @@ function* statusRepository(
         "-z",
         "--untracked-files=all",
         "--ignore-submodules=all",
+        ...(readIgnored ? ["--ignored"] : []),
       ],
       indexFile,
     ),
   ).map((record) => prefixPorcelain(record, prefix))
+  const rootRecords = rootPorcelain.filter((record) => !record.startsWith("!! "))
+  const ignored = readIgnored
+    ? rootPorcelain.filter((record) => record.startsWith("!! ")).map((record) => record.slice(3))
+    : undefined
   // --ignore-submodules=all suppresses staged pins too. Read the index without consulting child checkouts.
   const staged = nulFields(
     yield* gitText(
@@ -910,6 +916,7 @@ function* statusRepository(
     uninitializedSubmodules,
     submoduleProblems,
     notCompared: [...new Map(notCompared.map((entry) => [`${entry.path}\0${entry.reason}`, entry])).values()],
+    ...(ignored === undefined ? {} : { ignoredPaths: ignored }),
   }
 }
 
@@ -931,5 +938,6 @@ export function* statusTraversal(options: SuperStatusOptions): Traversal<SuperSt
     { path: ".", root, ...(indexFile === undefined ? {} : { indexFile }) },
     indexFile,
     options.excludedSubmodules,
+    options.readIgnored === true,
   )
 }
