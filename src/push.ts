@@ -607,6 +607,17 @@ function porcelainRow(line: string): PorcelainRow | undefined {
   const [, flag = "", source = "", destination = "", summary = ""] = match
   return { flag, source, destination, summary }
 }
+/**
+ * The rejection rows a failed push printed to its porcelain stdout, verbatim. A remote's own reason — a missing
+ * GitHub `workflows` permission, a server hook — appears only there, never in the `error: failed to push some refs`
+ * line stderr keeps.
+ */
+function rejectionReport(rows: Iterable<PorcelainRow>): string {
+  const rejected = [...rows].filter((row) => row.flag === "!")
+  return rejected.length === 0
+    ? ""
+    : `\n${rejected.map((row) => `${row.source}:${row.destination} ${row.summary}`).join("\n")}`
+}
 /** Flags of a ref the push left holding its source: fast-forward, forced, deleted, new, already up to date. */
 const PUSHED_FLAGS: ReadonlySet<string> = new Set([" ", "+", "-", "*", "="])
 /** The summary git prints, untranslated, for a ref whose `--force-with-lease` expectation the remote no longer held. */
@@ -751,7 +762,7 @@ async function applyGroup(
           "push-refs",
           pushed.timedOut === true
             ? `git push timed out in ${group.repository}`
-            : `git push failed in ${group.repository} (exit ${pushed.code})${pushed.stderr ? `\n${pushed.stderr}` : ""}`,
+            : `git push failed in ${group.repository} (exit ${pushed.code})${rejectionReport(rows?.values() ?? [])}${pushed.stderr ? `\n${pushed.stderr}` : ""}`,
           {
             remedy: "Inspect the exact repository/ref result and remote evidence before retrying.",
           },
@@ -2229,10 +2240,10 @@ async function pushLeasedChild(
     ...child.refspecs,
   ]
   const pushed = await git.run({ repo: child.repository, args })
-  const reported = new Map<string, { flag: string; summary: string }>()
+  const reported = new Map<string, PorcelainRow>()
   for (const line of pushed.stdout.split(/\r?\n/u)) {
     const row = porcelainRow(line)
-    if (row !== undefined) reported.set(row.destination, { flag: row.flag, summary: row.summary })
+    if (row !== undefined) reported.set(row.destination, row)
   }
   let failure: GitResultDetail | undefined
   if (pushed.code !== 0 || pushed.timedOut === true || pushed.failure !== undefined) {
@@ -2260,7 +2271,7 @@ async function pushLeasedChild(
         "leased-child-push",
         pushed.timedOut === true
           ? `git push timed out in ${child.repository}`
-          : `git push failed in ${child.repository} (exit ${pushed.code})${pushed.stderr ? `\n${pushed.stderr}` : ""}`,
+          : `git push failed in ${child.repository} (exit ${pushed.code})${rejectionReport(reported.values())}${pushed.stderr ? `\n${pushed.stderr}` : ""}`,
         { remedy: "Inspect the exact repository/ref result and remote evidence before retrying." },
       )
     }

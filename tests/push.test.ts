@@ -1526,6 +1526,37 @@ describe("explicit recursive push mechanics", () => {
     expect(result).toMatchObject({ state: "failed", partial: false, detail: { code, phase: "push-refs" } })
   })
 
+  test("keeps the remote's own rejection line from the push's porcelain report", async () => {
+    const { repository, remote, source } = pushFixture("remote-rejected")
+    const local = createLocalGitProcess()
+    const reason =
+      "refusing to allow a GitHub App to create or update workflow `.github/workflows/release.yml` without `workflows` permission"
+    const failing: GitProcess = {
+      run: (request) =>
+        request.args[0] === "push"
+          ? Promise.resolve({
+              code: 1,
+              stdout: `To ${remote}\n!\t${source}:refs/heads/main\t[remote rejected] (${reason})\nDone\n`,
+              stderr: `error: failed to push some refs to '${remote}'`,
+            })
+          : local.run(request),
+    }
+
+    const result = await pushRefUpdates({
+      root: repository,
+      updates: [update(repository, remote, source, { state: "missing" })],
+      git: failing,
+    })
+
+    expect(result, JSON.stringify(result)).toMatchObject({
+      state: "failed",
+      partial: false,
+      detail: { code: "push-rejected", phase: "push-refs" },
+    })
+    expect(result.detail?.message).toContain(`[remote rejected] (${reason})`)
+    expect(result.repositories[0]?.refs[0]?.detail?.message).toContain(`[remote rejected] (${reason})`)
+  })
+
   test("reports a bounded push timeout", async () => {
     const { repository, remote, source } = pushFixture("timeout")
     const local = createLocalGitProcess()
