@@ -1151,6 +1151,189 @@ function ignoredIsDerivable(path: string, allow: IgnoredAllowlist | undefined): 
   )
 }
 
+/**
+ * #44145: a worktree opened before a submodule was removed from the superproject keeps its old submodule checkout as
+ * an untracked nested repository (`?? <path>/`). When the superproject history proves `<path>` was once a submodule
+ * (`160000` gitlink), prove by content whether the leftover checkout is safe to discard: clean working tree,
+ * readable remote-tracking refs, HEAD and every local branch reachable from those remote-tracking refs, and no stash.
+ * Otherwise refuse and name exactly what is unique. Unrelated untracked nested repositories return
+ * `not-removed-submodule` so they stay ordinary dirt.
+ */
+function* removedSubmoduleLeftoverOnRemote(
+  parentRoot: string,
+  relPath: string,
+): Traversal<
+  { kind: "not-removed-submodule" } | { kind: "closable"; head: string } | { kind: "refused"; reason: string }
+> {
+  const checkout = join(parentRoot, relPath)
+  const dirStat = lstatSync(checkout, { throwIfNoEntry: false })
+  if (dirStat === undefined || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    return { kind: "not-removed-submodule" }
+  }
+  const gitMarker = lstatSync(join(checkout, ".git"), { throwIfNoEntry: false })
+  if (gitMarker === undefined) {
+    return { kind: "not-removed-submodule" }
+  }
+  const history = yield* gitText(parentRoot, [
+    "--literal-pathspecs",
+    "log",
+    "-n",
+    "1",
+    "-m",
+    "--diff-filter=D",
+    "--raw",
+    "--no-abbrev",
+    "--format=",
+    "--",
+    relPath,
+  ])
+  if (history.code !== 0) {
+    return {
+      kind: "refused",
+      reason: `${relPath}: cannot read superproject history to verify removed submodule (git exit ${history.code}: ${history.stderr}); inspect before removal`,
+    }
+  }
+  const wasSubmodule = history.stdout
+    .split("\n")
+    .some((line) => /^:160000 000000 [0-9a-f]+ 0+ D\t/u.test(line) && line.slice(line.indexOf("\t") + 1) === relPath)
+  if (!wasSubmodule) {
+    return { kind: "not-removed-submodule" }
+  }
+  const porcelain = yield* gitText(checkout, [
+    "--no-optional-locks",
+    "status",
+    "--porcelain=v1",
+    "--untracked-files=all",
+    "--ignore-submodules=none",
+  ])
+  if (porcelain.code !== 0) {
+    return {
+      kind: "refused",
+      reason: `${relPath}: cannot read leftover removed-submodule checkout status in ${checkout} (git exit ${porcelain.code}: ${porcelain.stderr}); inspect before removal`,
+    }
+  }
+  const dirtyEntries = porcelain.stdout.split("\n").filter((line) => line.length > 0)
+  if (dirtyEntries.length > 0) {
+    const shown = dirtyEntries
+      .slice(0, 5)
+      .map((line) => line.trim())
+      .join(", ")
+    const more = dirtyEntries.length > 5 ? ` (+${String(dirtyEntries.length - 5)} more)` : ""
+    return {
+      kind: "refused",
+      reason: `${relPath}: leftover removed-submodule checkout has uncommitted or untracked changes (${shown}${more})`,
+    }
+  }
+  const remotes = yield* gitText(checkout, ["for-each-ref", "--format=%(refname)", "refs/remotes"])
+  if (remotes.code !== 0) {
+    return {
+      kind: "refused",
+      reason: `${relPath}: cannot read remote-tracking refs in ${checkout} (git exit ${remotes.code}: ${remotes.stderr}); inspect before removal`,
+    }
+  }
+  if (remotes.stdout.trim() === "") {
+    return {
+      kind: "refused",
+      reason: `${relPath}: leftover removed-submodule checkout has no remote-tracking refs in ${checkout}; cannot prove commits are on its remote`,
+    }
+  }
+  const head = yield* gitText(checkout, ["rev-parse", "--verify", "HEAD^{commit}"])
+  if (head.code !== 0) {
+    return {
+      kind: "refused",
+      reason: `${relPath}: cannot read HEAD in ${checkout} (git exit ${head.code}: ${head.stderr}); inspect before removal`,
+    }
+  }
+  const headSha = head.stdout.trim()
+  const unpushedHead = yield* gitText(checkout, [
+    "log",
+    "--format=%h %s",
+    "-n",
+    "5",
+    "HEAD",
+    "--not",
+    "--remotes",
+    "--",
+  ])
+  if (unpushedHead.code !== 0) {
+    return {
+      kind: "refused",
+      reason: `${relPath}: cannot compare HEAD ${headSha.slice(0, 12)} against remote-tracking refs in ${checkout} (git exit ${unpushedHead.code}: ${unpushedHead.stderr}); inspect before removal`,
+    }
+  }
+  const unpushedHeadLines = unpushedHead.stdout.split("\n").filter((line) => line.trim() !== "")
+  if (unpushedHeadLines.length > 0) {
+    return {
+      kind: "refused",
+      reason: `${relPath}: leftover removed-submodule checkout HEAD ${headSha.slice(0, 12)} has unpushed commit(s) not on any remote (${unpushedHeadLines.join("; ")})`,
+    }
+  }
+  const branches = yield* gitText(checkout, ["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads"])
+  if (branches.code !== 0) {
+    return {
+      kind: "refused",
+      reason: `${relPath}: cannot read local branches in ${checkout} (git exit ${branches.code}: ${branches.stderr}); inspect before removal`,
+    }
+  }
+  for (const line of branches.stdout.split("\n")) {
+    if (line.trim() === "") continue
+    const space = line.lastIndexOf(" ")
+    const branchName = space < 0 ? "" : line.slice(0, space)
+    const oid = space < 0 ? "" : line.slice(space + 1).trim()
+    if (branchName === "" || oid === "") {
+      return {
+        kind: "refused",
+        reason: `${relPath}: unreadable local branch entry ${JSON.stringify(line)} in ${checkout}; inspect before removal`,
+      }
+    }
+    const unpushedBranch = yield* gitText(checkout, [
+      "log",
+      "--format=%h %s",
+      "-n",
+      "5",
+      oid,
+      "--not",
+      "--remotes",
+      "--",
+    ])
+    if (unpushedBranch.code !== 0) {
+      return {
+        kind: "refused",
+        reason: `${relPath}: cannot compare local branch ${branchName} (${oid.slice(0, 12)}) against remote-tracking refs in ${checkout} (git exit ${unpushedBranch.code}: ${unpushedBranch.stderr}); inspect before removal`,
+      }
+    }
+    const unpushedBranchLines = unpushedBranch.stdout.split("\n").filter((entry) => entry.trim() !== "")
+    if (unpushedBranchLines.length > 0) {
+      return {
+        kind: "refused",
+        reason: `${relPath}: leftover removed-submodule checkout local branch ${branchName} (${oid.slice(0, 12)}) has unpushed commit(s) not on any remote (${unpushedBranchLines.join("; ")})`,
+      }
+    }
+  }
+  const hasStash = yield* gitText(checkout, ["reflog", "exists", "refs/stash"])
+  if (hasStash.code === 0) {
+    const stashEntries = yield* gitText(checkout, ["reflog", "show", "--format=%h %gd %gs", "-n", "5", "refs/stash"])
+    if (stashEntries.code !== 0) {
+      return {
+        kind: "refused",
+        reason: `${relPath}: leftover removed-submodule checkout has an unreadable stash reflog in ${checkout} (git exit ${stashEntries.code}: ${stashEntries.stderr})`,
+      }
+    }
+    const shown = stashEntries.stdout.split("\n").filter((line) => line.trim() !== "")
+    return {
+      kind: "refused",
+      reason: `${relPath}: leftover removed-submodule checkout has stash entries (${shown.length === 0 ? "refs/stash" : shown.join("; ")})`,
+    }
+  }
+  if (hasStash.code !== 1) {
+    return {
+      kind: "refused",
+      reason: `${relPath}: cannot check refs/stash in ${checkout} (git exit ${hasStash.code}: ${hasStash.stderr}); inspect before removal`,
+    }
+  }
+  return { kind: "closable", head: headSha }
+}
+
 /** Drop gitlink records that are on the component remote. They are class `on-remote`, not dirt (31031). */
 export function admitOnRemoteSelections(
   status: SuperStatusResult,
@@ -1191,6 +1374,17 @@ function* admitOnRemoteSelectionsTraversal(
         continue
       }
       offRemote.push({ record, reason: selection.reason })
+    } else if (component === undefined && parent !== undefined && record.startsWith("?? ") && path.endsWith("/")) {
+      const relPath = path.slice(0, -1)
+      const leftover = yield* removedSubmoduleLeftoverOnRemote(parent.root, relPath)
+      if (leftover.kind === "closable") {
+        const label = `on-remote removed-submodule ${relPath} ${leftover.head}`
+        if (!onRemote.includes(label)) onRemote.push(label)
+        continue
+      }
+      if (leftover.kind === "refused") {
+        offRemote.push({ record, reason: leftover.reason })
+      }
     }
     records.push(record)
   }
