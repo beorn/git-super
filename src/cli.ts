@@ -286,7 +286,6 @@ async function commandResult(
 
 // Only these existing operations interpret superproject topology. Ordinary Git
 // commands are delegated by default; there is no registry of native commands.
-/** A whole number of minutes, at least 1, or a loud refusal naming the flag and the value given. */
 const ENRICHED_COMMANDS = new Set(["diff", "status", "merge-base", "merge", "pull", "push", "worktree"])
 const OWNED_WORKTREE_SUBCOMMANDS = new Set(["add", "remove", "retention", "private-store"])
 
