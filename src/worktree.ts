@@ -41,7 +41,7 @@ import {
   type WorktreeRemovalProof,
   type WorktreeRetention,
 } from "./worktree-removal.ts"
-export { inspectRemovalStatus, type PathCustodyOptions } from "./worktree-removal.ts"
+export { inspectRemovalStatus, inspectRemovalStatusWithGit, type PathCustodyOptions } from "./worktree-removal.ts"
 import { compactRetainedModules, type CompactionResult } from "./retention-compact.ts"
 import {
   describeVerdict,
