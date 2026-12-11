@@ -1148,7 +1148,7 @@ async function mergeObserved(
       new Map(visiblePlans.filter((plan) => plan.state === "raised").map((plan) => [plan.path, plan.landingPin])),
       timeoutMs,
       planned.stores,
-      planned.mains,
+      published === undefined ? planned.mains : new Map([...knownMains.known, ...planned.mains]),
       excludedSubmodules,
       options.predecessor,
     )
@@ -4369,8 +4369,8 @@ async function publishedMergeTarget(
 }
 
 /**
- * Every owned root gitlink of the published `target`, as its component main (42806). One stderr line names the
- * source, and the paths that still read their remote, so the change of authority is never silent.
+ * Read owned component mains from the published target's gitlinks (42806). Freezing the push also traverses the
+ * children of a parent the merge plan settles at main, so capture the published nested pins too (43806).
  */
 async function seedPublishedMains(
   git: GitProcess,
@@ -4382,25 +4382,34 @@ async function seedPublishedMains(
   timeoutMs: number,
   report: ((line: string) => void) | undefined,
 ): Promise<void> {
-  const entries = await readCommitSubmodules(git, root, target)
-  if (entries.length === 0) return
+  const rootEntries = await readCommitSubmodules(git, root, target)
+  if (rootEntries.length === 0) return
   const rootRemote = await rootPushIdentity(git, root)
   const fromRemote: string[] = []
-  let seeded = 0
-  for (const entry of entries) {
-    if (isSubmoduleExcluded(entry.path, excludedSubmodules)) continue
-    if (entry.url === undefined || !sameHostedOwner(rootRemote, entry.url)) continue
-    const main = await publishedSubmoduleMain(git, root, join(root, entry.path), entry, entry.target, timeoutMs)
-    if (main === undefined) {
-      fromRemote.push(entry.path)
-      continue
+  let rootCount = 0
+  let nestedCount = 0
+  const seed = async (parent: string, prefix: string, entries: readonly CommitSubmodule[]): Promise<void> => {
+    for (const entry of entries) {
+      const path = prefix === "" ? entry.path : `${prefix}/${entry.path}`
+      if (isSubmoduleExcluded(path, excludedSubmodules)) continue
+      if (entry.url === undefined || !sameHostedOwner(rootRemote, entry.url)) continue
+      const child = join(parent, entry.path)
+      const main = await publishedSubmoduleMain(git, parent, child, entry, entry.target, timeoutMs)
+      if (main === undefined) {
+        fromRemote.push(path)
+        continue
+      }
+      known.set(path, main)
+      if (prefix === "") rootCount++
+      else nestedCount++
+      await seed(child, path, await readCommitSubmodules(git, child, main.oid))
     }
-    known.set(entry.path, main)
-    seeded++
   }
+  await seed(root, "", rootEntries)
   const line =
-    `git-super merge: component main read from ${ref} ${target.slice(0, 12)} gitlinks for ${String(seeded)} ` +
+    `git-super merge: component main read from ${ref} ${target.slice(0, 12)} gitlinks for ${String(rootCount)} ` +
     `root component(s)` +
+    (nestedCount === 0 ? "" : ` and ${String(nestedCount)} nested component(s)`) +
     (fromRemote.length === 0 ? "" : `; read from their remotes: ${fromRemote.join(", ")}`) +
     "\n"
   if (report === undefined) process.stderr.write(line)

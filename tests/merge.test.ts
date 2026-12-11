@@ -5452,6 +5452,76 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
     ])
   })
 
+  /**
+   * @failure #43806: an owned nested pin under a parent already settled at its published main is absent from the
+   *          merge plan's descent reads, so freezing the catch-up asks the child's GitHub remote for its branch.
+   * @level l1
+   * @consumer a seat catching up a worktree while its direct GitHub access is refused
+   */
+  it("freezes nested published pins even when the parent needs no descent to settle (43806)", async () => {
+    const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-catchup-frozen-nested-"))
+    roots.push(fixtureRoot)
+    const fixture = createNestedProductFixture(fixtureRoot)
+    const alphaPath = "packages/alpha"
+    const leafPath = "apps/maddoc"
+    const alpha = join(fixture.product, alphaPath)
+    const leaf = join(alpha, leafPath)
+    const baseAlpha = git(alpha, "rev-parse", "HEAD")
+    const task = "task-root-only"
+    candidateWithRootChange(fixture, task)
+
+    const publishedLeaf = advanceRepository(fixture.leaf, "landed.ts", "export const landed = true\n")
+    checkoutPin(alpha, leafPath, publishedLeaf)
+    git(alpha, "add", leafPath)
+    git(alpha, "commit", "-q", "-m", "alpha publishes the new leaf pin")
+    const publishedAlpha = git(alpha, "rev-parse", "HEAD")
+    git(fixture.product, "add", alphaPath)
+    git(fixture.product, "commit", "-q", "-m", "main publishes the new alpha pin")
+    const published = git(fixture.product, "rev-parse", "HEAD")
+    git(fixture.product, "update-ref", "refs/remotes/origin/main", published)
+    git(fixture.product, "switch", "-q", task)
+    git(alpha, "checkout", "-q", baseAlpha)
+    git(leaf, "checkout", "-q", fixture.leafBase)
+    git(fixture.product, "config", "submodule.packages/alpha.branch", "main")
+    git(fixture.product, "config", "submodule.vendor/beta.branch", "main")
+    git(alpha, "config", "submodule.apps/maddoc.branch", "main")
+    for (const [checkout, repository] of [
+      [alpha, fixture.alpha],
+      [join(fixture.product, "vendor/beta"), fixture.beta],
+      [leaf, fixture.leaf],
+    ]) {
+      git(checkout, "config", "--unset", `url.${repository}.insteadOf`)
+      git(checkout, "config", "url.github-refused-use-yrd-or-hallo-app://.insteadOf", "https://git-super.test/")
+    }
+
+    const network: string[] = []
+    const local = createLocalGitProcess()
+    const result = await superMerge({
+      repo: fixture.product,
+      commit: "origin/main",
+      git: {
+        run(request) {
+          if (request.args.some((arg) => arg === "fetch" || arg === "push" || arg === "ls-remote")) {
+            network.push(`${request.repo}: ${request.args.join(" ")}`)
+          }
+          return local.run(request)
+        },
+      },
+    })
+
+    expect(result.state, JSON.stringify(result.detail)).toBe("updated")
+    expect(network).toEqual([])
+    expect(git(fixture.product, "rev-parse", "HEAD^2")).toBe(published)
+    expect(git(alpha, "rev-parse", `HEAD:${leafPath}`)).toBe(publishedLeaf)
+    const encoded = git(fixture.product, "log", "-1", `--format=%(trailers:key=${PUSH_INTENT_TRAILER},valueonly)`)
+    const nested = decodePushIntent(encoded).children.find((row) => row.path === `${alphaPath}/${leafPath}`)
+    expect(nested).toMatchObject({
+      pin: publishedLeaf,
+      publication: { expectedDestination: { state: "oid", oid: publishedLeaf } },
+    })
+    expect(git(fixture.product, "rev-parse", `HEAD:${alphaPath}`)).toBe(publishedAlpha)
+  })
+
   /** @failure #39580: retaining a composed pin is a network push, but it ran under the merge's 30 s per-call bound,
    *          so a slow push to the component remote was killed and the merge refused as gitlink-compose-unavailable
    *          with "terminated by signal SIGTERM"; a rerun then succeeded. */
