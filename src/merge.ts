@@ -189,7 +189,7 @@ export type SuperMergeStepResult = Readonly<{ name: SuperMergeStepName; ms: numb
 /** An unchanged pin compared with a local child main without an age bound. */
 export type SuperMergeUnboundedLocalMain = Readonly<{ path: string; pin: string; store: string }>
 /** An untouched Equal child main read from its store's refresh, ageSeconds old, without asking its remote. */
-export type SuperMergeReusedMain = Readonly<{ path: string; pin: string; ageSeconds: number; maxAgeSeconds: number }>
+export type SuperMergeReusedMain = Readonly<{ path: string; pin: string; ageSeconds: number }>
 
 export type SuperMergeResult = GitSuperResult &
   Readonly<{
@@ -233,17 +233,12 @@ export type SuperMergeOptions = Readonly<{
   /** Reports writer-lock contention and unavailable refresh-cache evidence. */
   report?: (line: string) => void
   /**
-   * Reuse untouched Equal child mains observed within ten minutes in their
-   * persistent stores. Moved or non-Equal pins always fetch fresh.
+   * Reuse an untouched Equal child main from its refresh stamp in its persistent
+   * store at any age. Moved or non-Equal pins always fetch fresh.
    */
   noFetch?: boolean
   /** With noFetch, classify unchanged Equal pins from local main regardless of refresh age. */
   unboundedLocalMain?: boolean
-  /**
-   * With noFetch, how old (in minutes) an untouched Equal main's refresh may be and still be reused. Default 10.
-   * A longer age keeps the raise of a main moved outside the caller, only later (#43222, @cto 896b6d32).
-   */
-  mainRefreshMaxAgeMinutes?: number
   excludedSubmodules?: readonly string[]
   preserveConflicts?: boolean
   continue?: boolean
@@ -438,21 +433,6 @@ async function mergeUnderLock(
     // Pending native state takes precedence over every mode's prospective interpretation.
     if (pending !== undefined && !options.continue) {
       return refuse("merge-already-pending", "A native merge is already pending.")
-    }
-    const maxAge = options.mainRefreshMaxAgeMinutes
-    if (maxAge !== undefined && (!Number.isSafeInteger(maxAge) || maxAge < 1 || !options.noFetch)) {
-      const result = failed(
-        root,
-        [],
-        obviousDetail(
-          "main-refresh-max-age-invalid",
-          `git super merge --main-refresh-max-age ${String(maxAge)} needs a whole number of minutes, at least 1, with --no-fetch.`,
-          "Pass a whole number of minutes together with --no-fetch, or omit --main-refresh-max-age for the 10-minute default.",
-          "Rerun with --no-fetch --main-refresh-max-age <minutes>.",
-          "the caller",
-        ),
-      )
-      return pending === undefined ? result : unchangedPending(result, pending, options.excludedSubmodules)
     }
     if (options.unboundedLocalMain && !options.noFetch) {
       const result = failed(
@@ -974,7 +954,6 @@ async function mergeObserved(
       options.unboundedLocalMain,
       options.report,
       excludedSubmodules,
-      MINUTE_MS * (options.mainRefreshMaxAgeMinutes ?? MAIN_REFRESH_TTL_MINUTES),
       retainPins,
       knownMains,
     )
@@ -1014,7 +993,6 @@ async function mergeObserved(
         options.unboundedLocalMain,
         options.report,
         excludedSubmodules,
-        MINUTE_MS * (options.mainRefreshMaxAgeMinutes ?? MAIN_REFRESH_TTL_MINUTES),
         retainPins,
         knownMains,
       )
@@ -3425,7 +3403,6 @@ async function planGitlinks(
   unboundedLocalMain: boolean | undefined,
   report: ((line: string) => void) | undefined,
   excludedSubmodules: readonly string[],
-  mainRefreshMaxAgeMs: number,
   retainPins: boolean,
   knownMains?: MergeMains,
 ): Promise<GitlinkPlans> {
@@ -3628,7 +3605,6 @@ async function planGitlinks(
           noFetch && before.get(entry.path) === entry.target,
           unboundedLocalMain,
           report,
-          mainRefreshMaxAgeMs,
         ).then(
           (main) => {
             knownMains?.known.set(entry.path, main)
@@ -3711,7 +3687,6 @@ async function planGitlinks(
               noFetch && !changedByMerge,
               unboundedLocalMain,
               report,
-              mainRefreshMaxAgeMs,
             )))
           : await frozenPredecessorMain(git, repository, submodule, entry, path, predecessor)
       if (read === undefined) {
@@ -4010,8 +3985,6 @@ async function mergeApplicationFailure(
 
 /** At most this many child mains are fetched at once; the cap push's plan reads use. */
 const MAIN_FETCH_CONCURRENCY = 4
-const MINUTE_MS = 60_000
-const MAIN_REFRESH_TTL_MINUTES = 10
 const MAIN_REFRESH_MESSAGE = "git-super component-main refresh"
 
 /** A child main as read from its remote: which remote, which branch, and the commit it named. */
@@ -4024,7 +3997,7 @@ type SubmoduleMain = Readonly<{
   store?: string
   unboundedLocalMain?: boolean
   /** Set when the read reused a recent refresh stamp instead of fetching. */
-  reused?: Readonly<{ ageSeconds: number; maxAgeSeconds: number }>
+  reused?: Readonly<{ ageSeconds: number }>
 }>
 
 type CheckedPredecessor = Readonly<{
@@ -4425,7 +4398,6 @@ async function fetchSubmoduleMain(
   noFetch?: boolean,
   unboundedLocalMain?: boolean,
   report?: (line: string) => void,
-  maxAgeMs: number = MINUTE_MS * MAIN_REFRESH_TTL_MINUTES,
 ): Promise<SubmoduleMain> {
   const local = await readLocalSubmoduleMain(git, superproject, submodule, entry, timeoutMs)
   const { branch, ref, alternate, owner, origin, sameOrigin, source, resolveArgs } = local
@@ -4480,8 +4452,8 @@ async function fetchSubmoduleMain(
         const age = Date.now() - Number(timestamp) * 1000
         if (!Number.isFinite(age) || age < 0) warn("invalid refresh clock", selector ?? "")
         else {
-          fresh = message === refreshMessage && oid === resolved.stdout.trim() && age < maxAgeMs
-          if (fresh) reused = { ageSeconds: Math.round(age / 1000), maxAgeSeconds: Math.round(maxAgeMs / 1000) }
+          fresh = message === refreshMessage && oid === resolved.stdout.trim()
+          if (fresh) reused = { ageSeconds: Math.round(age / 1000) }
         }
       }
     }

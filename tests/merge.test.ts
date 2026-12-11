@@ -5496,9 +5496,11 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
 
     const network: string[] = []
     const local = createLocalGitProcess()
+    const reports: string[] = []
     const result = await superMerge({
       repo: fixture.product,
       commit: "origin/main",
+      report: (line) => reports.push(line),
       git: {
         run(request) {
           if (request.args.some((arg) => arg === "fetch" || arg === "push" || arg === "ls-remote")) {
@@ -5511,6 +5513,7 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
 
     expect(result.state, JSON.stringify(result.detail)).toBe("updated")
     expect(network).toEqual([])
+    expect(reports).toEqual([expect.stringContaining("component main read from refs/remotes/origin/main")])
     expect(git(fixture.product, "rev-parse", "HEAD^2")).toBe(published)
     expect(git(alpha, "rev-parse", `HEAD:${leafPath}`)).toBe(publishedLeaf)
     const encoded = git(fixture.product, "log", "-1", `--format=%(trailers:key=${PUSH_INTENT_TRAILER},valueonly)`)
@@ -6405,7 +6408,7 @@ describe("git super merge — bounded reuse of untouched Equal child mains (2562
     expect(result.unboundedLocalMains).toBeUndefined()
   })
 
-  it("refreshes untouched Equal mains once per ten minutes, including unchanged refs with logging disabled", async () => {
+  it("reuses untouched Equal mains at any age, including unchanged refs with logging disabled", async () => {
     const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-25626-nofetch-"))
     roots.push(fixtureRoot)
     const fixture = createProductFixture(fixtureRoot)
@@ -6429,7 +6432,7 @@ describe("git super merge — bounded reuse of untouched Equal child mains (2562
     expect(reads.sort()).toEqual(["packages/alpha", "vendor/beta"])
     reads.length = 0
 
-    const advanced = advanceRepository(fixture.alpha, "alpha.ts", "export const alpha = 2\n")
+    advanceRepository(fixture.alpha, "alpha.ts", "export const alpha = 2\n")
     const withinTtl = candidateWithRootChange(fixture, "candidate-within-ttl")
     expect(await superMerge({ repo: fixture.product, commit: withinTtl, noFetch: true, git: recording })).toMatchObject(
       { state: "updated" },
@@ -6437,16 +6440,19 @@ describe("git super merge — bounded reuse of untouched Equal child mains (2562
     expect(reads).toEqual([])
     expect(git(fixture.product, "rev-parse", "HEAD:packages/alpha")).toBe(fixture.alphaBase)
 
-    // Fake only the reader's clock: the real Git refresh stamp remains wall time.
+    // Census row 326 deleted the refresh age comparison: a stamp still matching the pin is reused at any age,
+    // and the merge record names how old it was. Fake only the reader's clock; the stamp remains wall time.
     const afterTtl = candidateWithRootChange(fixture, "candidate-after-ttl")
     vi.useFakeTimers({ toFake: ["Date"] })
     try {
       vi.setSystemTime(Date.now() + 601_000)
-      expect(
-        await superMerge({ repo: fixture.product, commit: afterTtl, noFetch: true, git: recording }),
-      ).toMatchObject({ state: "updated" })
-      expect(reads.sort()).toEqual(["packages/alpha", "vendor/beta"])
-      expect(git(fixture.product, "rev-parse", "HEAD:packages/alpha")).toBe(advanced)
+      const reused = await superMerge({ repo: fixture.product, commit: afterTtl, noFetch: true, git: recording })
+      expect(reused).toMatchObject({ state: "updated" })
+      expect(reads).toEqual([])
+      expect(git(fixture.product, "rev-parse", "HEAD:packages/alpha")).toBe(fixture.alphaBase)
+      const ages = (reused.reusedMains ?? []).map((entry) => entry.ageSeconds)
+      expect(ages).toHaveLength(2)
+      for (const age of ages) expect(age).toBeGreaterThanOrEqual(601)
     } finally {
       vi.useRealTimers()
     }
@@ -6535,7 +6541,7 @@ describe("git super merge — bounded reuse of untouched Equal child mains (2562
     const firstResult = await superMerge({ repo: first, commit: candidate, noFetch: true, git: recording })
     expect(firstResult, JSON.stringify(firstResult)).toMatchObject({ state: "updated" })
     expect(refreshed).toEqual([])
-    const advanced = advanceRepository(fixture.alpha, "alpha.ts", "export const alpha = 2\n")
+    advanceRepository(fixture.alpha, "alpha.ts", "export const alpha = 2\n")
     const second = join(fixtureRoot, "round-two")
     vi.useFakeTimers({ toFake: ["Date"] })
     try {
@@ -6546,13 +6552,10 @@ describe("git super merge — bounded reuse of untouched Equal child mains (2562
       expect(await superMerge({ repo: second, commit: candidate, noFetch: true, git: recording })).toMatchObject({
         state: "updated",
       })
-      expect(refreshed.sort()).toEqual(
-        [
-          git(join(fixture.product, "packages/alpha"), "rev-parse", "--absolute-git-dir"),
-          git(join(fixture.product, "vendor/beta"), "rev-parse", "--absolute-git-dir"),
-        ].sort(),
-      )
-      expect(git(second, "rev-parse", "HEAD:packages/alpha")).toBe(advanced)
+      // Census row 326 deleted the age comparison: the owner store's matching stamps are reused past any
+      // former ten-minute bound, so the borrowed round refreshes nothing and keeps the candidate's pin.
+      expect(refreshed).toEqual([])
+      expect(git(second, "rev-parse", "HEAD:packages/alpha")).toBe(fixture.alphaBase)
     } finally {
       vi.useRealTimers()
     }
