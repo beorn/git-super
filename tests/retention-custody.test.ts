@@ -44,6 +44,7 @@ import {
   CustodyRunScope,
   DEFAULT_CUSTODY_BOUNDS,
   scanCustody,
+  UncoveredAtRisk,
   type CustodyScan,
 } from "../src/retention-custody.ts"
 import { componentHeads } from "../src/worktree.ts"
@@ -2745,6 +2746,28 @@ describe("retention custody scan — head closure and fetched refs (#37792)", ()
 // mostly other retained copies, when the live lender already held every at-risk object. Rank order is store order, so
 // a walk that stops once every at-risk object has appeared picks exactly the witness a full walk picks.
 describe("42533: the witness walk stops once every at-risk object has appeared", () => {
+  test("subtracting a store's fragment never rewrites the uncovered at-risk set", async () => {
+    const dir = tmp("git-super-custody-uncovered-")
+    const atRisk = join(dir, "at-risk.txt")
+    const first = join(dir, "fragment-first.txt")
+    const second = join(dir, "fragment-second.txt")
+    const a = "a".repeat(40)
+    const b = "b".repeat(40)
+    const c = "c".repeat(40)
+    writeFileSync(atRisk, `${a}\n${b}\n${c}\n`)
+    writeFileSync(first, `${a}\n`)
+    writeFileSync(second, `${b}\n${c}\n`)
+    const uncovered = await UncoveredAtRisk.of([atRisk])
+    expect(uncovered.total).toBe(3)
+    // The per-store step used to merge and rewrite the uncovered sidecar in this directory. Its file set must not move:
+    // a store costs one fragment read, never an uncovered read and rewrite.
+    const before = readdirSync(dir).sort()
+    expect(await uncovered.subtract([first])).toBe(2)
+    expect(await uncovered.subtract([second])).toBe(0)
+    expect(await uncovered.subtract([first])).toBe(0)
+    expect(readdirSync(dir).sort()).toEqual(before)
+  })
+
   function threeStores(prefix: string) {
     const source = repoWithCommit(prefix)
     const parent = tmp(`${prefix}stores-`)
@@ -2867,5 +2890,48 @@ describe("42533: the witness walk stops once every at-risk object has appeared",
     const third = await member(fixture.source.head)
     expect(third.witnesses).toEqual(first.witnesses)
     expect(runScope.fragmentUse).toEqual({ walked: 3, reused: 1 })
+  })
+
+  test("a canonical witness list is not resolved for stores the walk never reads", async () => {
+    const fixture = threeStores("git-super-custody-canonical-")
+    // A directory named objects that is not a store, ranked last: the early stop never reaches it.
+    const trap = join(tmp("git-super-custody-canonical-trap-"), "zzz-store", "objects")
+    mkdirSync(trap, { recursive: true })
+    const scan = async (witnessStoresAreCanonical: boolean) => {
+      const sidecarDir = tmp("git-super-custody-canonical-sidecars-")
+      const component = await componentOf([fixture.source.head], sidecarDir, "owned", {
+        [fixture.source.head]: "commit",
+      })
+      return scanCustody(fixture.source.root, [component], [...fixture.stores, trap], [], {
+        sidecarDir,
+        witnessWalk: "until-covered",
+        ...(witnessStoresAreCanonical ? { witnessStoresAreCanonical } : {}),
+      })
+    }
+    const canonical = await scan(true)
+    expect(canonical.status, canonical.detail).toBe("pass")
+    expect(canonical.detail).toContain("walked 1 of 4 stores")
+    // Without the claim, the eager pass still checks every candidate and refuses the entry on the last one.
+    const eager = await scan(false)
+    expect(eager.status, eager.detail).toBe("unknown")
+    expect(eager.detail).toContain("is not a Git object directory")
+  })
+
+  test("a store that vanished before the walk still asks the caller to rescan", async () => {
+    const fixture = threeStores("git-super-custody-vanished-")
+    // Ranks before every fixture store and was never created: the read names it as vanished at read, which is what
+    // makes the caller rescan the estate. A silent non-witness would free the entry on a stale inventory.
+    const gone = join(tmp("aaa-git-super-custody-vanished-"), "gone", ".git", "objects")
+    const sidecarDir = tmp("git-super-custody-vanished-sidecars-")
+    const component = await componentOf([fixture.source.head], sidecarDir, "owned", {
+      [fixture.source.head]: "commit",
+    })
+    const result = await scanCustody(fixture.source.root, [component], [gone, ...fixture.stores], [], {
+      sidecarDir,
+      witnessWalk: "until-covered",
+      witnessStoresAreCanonical: true,
+    })
+    expect(result.status).toBe("unknown")
+    expect(result.vanishedAtRead).toEqual([dirname(gone)])
   })
 })

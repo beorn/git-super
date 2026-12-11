@@ -1475,6 +1475,9 @@ async function evaluateRetainedEntry(
       ...(options.custodyTargetBranch === undefined
         ? {}
         : { witnessPolicy: { targetBranch: options.custodyTargetBranch } }),
+      // #42533: witnessStores comes from scanEstate's walk (canonical, unique object directories, no symlink followed),
+      // so the scan need not resolve ~284k candidates it will never read.
+      witnessStoresAreCanonical: true,
       ...(Object.keys(headsCensus.heads).length === 0 ? {} : { environmentHeads: headsCensus.heads }),
       ...(options.custodyRunScope === undefined ? {} : { runScope: options.custodyRunScope }),
       // 34127: the custody walk's own phases join the entry's boundary stream, so a cut inside one is attributed to it.

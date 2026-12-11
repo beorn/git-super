@@ -195,6 +195,13 @@ export interface CustodyScanOptions {
    */
   readonly witnessWalk?: "until-covered" | "every-store"
   /**
+   * #42533: the caller says its witness list is the estate walk's own output, which lists real directories and never
+   * follows a symlink, so every path is already canonical, unique and an object directory. The scan then skips the
+   * eager realpath/isObjectDir pass over every candidate — 91 s of CPU for ~284k stores per entry on hab1 — and the
+   * walk checks only the stores it reads. A path that vanished before the walk is dropped by name when it is reached.
+   */
+  readonly witnessStoresAreCanonical?: boolean
+  /**
    * 38234 (@cto b0d99f29): the entries THIS scan is retiring, as opposed to the removal superset a batch hands every
    * member. A witness whose alternate closure reaches into this set refuses the entry, exactly as a single run
    * refuses it (#27443(b)); a borrow into another member's store is only a non-witness. Absent, it is `removal`.
@@ -2742,6 +2749,8 @@ async function runCustody(
   maxSubtractedTips = MAX_SUBTRACTED_TIPS,
   /** #42533: see {@link CustodyScanOptions.witnessWalk}. */
   witnessWalk: "until-covered" | "every-store" = "until-covered",
+  /** #42533: see {@link CustodyScanOptions.witnessStoresAreCanonical}. */
+  witnessStoresAreCanonical = false,
 ): Promise<CustodyScan> {
   const remaining = (): number => {
     const left = deadline === undefined ? Number.POSITIVE_INFINITY : deadline - clock()
@@ -2774,60 +2783,67 @@ async function runCustody(
   // no ref, object or index fragment; every at-risk object still needs a surviving witness, so dropping it can only
   // keep more. Any other failure (EACCES, I/O, a malformed store) stays as before, and the estate facts keep the path.
   const vanished: string[] = []
-  const canonical: string[] = []
-  const objectDirs = new Map<string, boolean | undefined>()
-  // #42533: the path facts below are the same for every entry of a pass, so they come from the run scope when there
-  // is one. Without a scope (a single proof) they are read here, exactly as before.
-  const pathFacts = (
-    store: string,
-  ): Readonly<{ vanished: true } | { canonical: string; present: boolean; objectDir: boolean }> => {
-    const kept = runScope?.storePaths.get(store)
-    if (kept !== undefined) {
-      if (runScope !== undefined) runScope.storePathUse.reused += 1
-      return kept
+  let stores: string[]
+  if (witnessStoresAreCanonical) {
+    // #42533: the estate walk yields canonical, unique object directories, so rank order and the removal filter read
+    // the paths as given and the walk pays nothing for the candidates it never reaches.
+    stores = [...new Set(witnessStores)].filter((store) => !removal.some((root) => within(root, store))).sort()
+  } else {
+    const canonical: string[] = []
+    const objectDirs = new Map<string, boolean | undefined>()
+    // #42533: the path facts below are the same for every entry of a pass, so they come from the run scope when there
+    // is one. Without a scope (a single proof) they are read here, exactly as before.
+    const pathFacts = (
+      store: string,
+    ): Readonly<{ vanished: true } | { canonical: string; present: boolean; objectDir: boolean }> => {
+      const kept = runScope?.storePaths.get(store)
+      if (kept !== undefined) {
+        if (runScope !== undefined) runScope.storePathUse.reused += 1
+        return kept
+      }
+      let facts: Readonly<{ vanished: true } | { canonical: string; present: boolean; objectDir: boolean }>
+      try {
+        const real = realpathSync(store)
+        // 34127 (@dev/11 2026-11-23 live kick): a path that resolved a moment ago and is gone now is vanished — dropped,
+        // never a verdict. One that is still there and is not an object directory stays the hard unknown it always was:
+        // that is corruption, not a moving estate.
+        const present = existsSync(real)
+        facts = { canonical: real, present, objectDir: present && isObjectDir(real) }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") throw error
+        facts = { vanished: true }
+      }
+      if (runScope !== undefined) {
+        runScope.storePaths.set(store, facts)
+        runScope.storePathUse.computed += 1
+      }
+      return facts
     }
-    let facts: Readonly<{ vanished: true } | { canonical: string; present: boolean; objectDir: boolean }>
-    try {
-      const real = realpathSync(store)
-      // 34127 (@dev/11 2026-11-23 live kick): a path that resolved a moment ago and is gone now is vanished — dropped,
-      // never a verdict. One that is still there and is not an object directory stays the hard unknown it always was:
-      // that is corruption, not a moving estate.
-      const present = existsSync(real)
-      facts = { canonical: real, present, objectDir: present && isObjectDir(real) }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") throw error
-      facts = { vanished: true }
+    for (const store of witnessStores) {
+      const facts = pathFacts(store)
+      if ("vanished" in facts) {
+        vanished.push(store)
+        continue
+      }
+      canonical.push(facts.canonical)
+      objectDirs.set(facts.canonical, facts.present ? facts.objectDir : undefined)
     }
-    if (runScope !== undefined) {
-      runScope.storePaths.set(store, facts)
-      runScope.storePathUse.computed += 1
-    }
-    return facts
-  }
-  for (const store of witnessStores) {
-    const facts = pathFacts(store)
-    if ("vanished" in facts) {
+    const candidates = [...new Set(canonical)].filter((store) => !removal.some((root) => within(root, store))).sort()
+    stores = candidates.filter((store) => {
+      if (objectDirs.get(store) !== undefined) return true
       vanished.push(store)
-      continue
-    }
-    canonical.push(facts.canonical)
-    objectDirs.set(facts.canonical, facts.present ? facts.objectDir : undefined)
-  }
-  const candidates = [...new Set(canonical)].filter((store) => !removal.some((root) => within(root, store))).sort()
-  const stores = candidates.filter((store) => {
-    if (objectDirs.get(store) !== undefined) return true
-    vanished.push(store)
-    return false
-  })
-  const badStore = stores.find((store) => objectDirs.get(store) !== true)
-  if (badStore !== undefined) {
-    return {
-      status: "unknown",
-      detail: `witness store ${badStore} is not a Git object directory`,
-      witnesses: [],
-      witnessCount: 0,
-      missing: [],
-      missingCount: 0,
+      return false
+    })
+    const badStore = stores.find((store) => objectDirs.get(store) !== true)
+    if (badStore !== undefined) {
+      return {
+        status: "unknown",
+        detail: `witness store ${badStore} is not a Git object directory`,
+        witnesses: [],
+        witnessCount: 0,
+        missing: [],
+        missingCount: 0,
+      }
     }
   }
   const proofRun: GitRun = async (args, runOptions = {}) => {
@@ -2880,7 +2896,6 @@ async function runCustody(
     // walked stores still answer for each object exactly as a full walk would: its lowest-ranked line is among them.
     const uncovered = await UncoveredAtRisk.of(
       components.map((component) => component.atRiskSidecar.path),
-      sidecarDir,
       deadline === undefined ? { clock } : { deadline, clock },
     )
     const indexed = await indexWitnessStores(
@@ -2971,7 +2986,6 @@ async function runCustody(
     if (!shared.stoppedEarly) return shared
     const own = await UncoveredAtRisk.of(
       components.map((component) => component.atRiskSidecar.path),
-      sidecarDir,
       deadline === undefined ? { clock } : { deadline, clock },
     )
     if ((await asProofDeadline(own.subtract([shared.index.path]))) === 0) return shared
@@ -3426,33 +3440,31 @@ async function commitRoots(
  * every object's lowest-ranked witness candidate is among the stores already walked.
  */
 export class UncoveredAtRisk {
-  #path: string
+  // #42533: each store's fragment used to be merged against a rewritten uncovered sidecar, so the walk re-read and
+  // rewrote every at-risk OID once per store (~54 MB of I/O per store on a 442k-OID entry). The remaining set is read
+  // once and a fragment only deletes hits, so the step costs one fragment read and no uncovered rewrite.
+  readonly #remaining: Set<string>
   #count: number
   readonly total: number
-  readonly #dir: string
   readonly #options: Readonly<{ deadline?: number; clock?: () => number }>
 
-  private constructor(ref: SidecarRef, dir: string, options: Readonly<{ deadline?: number; clock?: () => number }>) {
-    this.#path = ref.path
-    this.#count = ref.count
-    this.total = ref.count
-    this.#dir = dir
+  private constructor(remaining: Set<string>, options: Readonly<{ deadline?: number; clock?: () => number }>) {
+    this.#remaining = remaining
+    this.#count = remaining.size
+    this.total = remaining.size
     this.#options = options
   }
 
-  /** The distinct objects of every component's at-risk sidecar (each sorted by OID), one OID per line. */
+  /** The distinct objects of every component's at-risk sidecar, one OID per line. */
   static async of(
     atRisk: readonly string[],
-    dir: string,
     options: Readonly<{ deadline?: number; clock?: () => number }> = {},
   ): Promise<UncoveredAtRisk> {
-    const writer = new SidecarWriter(dir, "txt")
-    await mergeSorted(
-      atRisk.map((path, index) => ({ label: `at-risk-${String(index)}`, lines: readLines(path), keyOf: oidKey })),
-      (key) => writer.add(key),
-      options,
-    )
-    return new UncoveredAtRisk(await writer.finish(), dir, options)
+    const remaining = new Set<string>()
+    for (const path of atRisk) {
+      for await (const line of readLines(path, options)) remaining.add(oidKey(line))
+    }
+    return new UncoveredAtRisk(remaining, options)
   }
 
   get count(): number {
@@ -3462,26 +3474,13 @@ export class UncoveredAtRisk {
   /** Drops every object one of `fragments` (sorted reachability sidecars) emits; returns how many are left. */
   async subtract(fragments: readonly string[]): Promise<number> {
     if (this.#count === 0 || fragments.length === 0) return this.#count
-    const writer = new SidecarWriter(this.#dir, "txt")
-    await mergeSorted(
-      [
-        { label: "uncovered", lines: readLines(this.#path), keyOf: oidKey },
-        ...fragments.map((path, index) => ({
-          label: `fragment-${String(index)}`,
-          lines: readLines(path),
-          keyOf: oidKey,
-        })),
-      ],
-      (key, groups) => {
-        const open = groups.some((group) => group.label === "uncovered" && group.lines.length > 0)
-        const seen = groups.some((group) => group.label !== "uncovered" && group.lines.length > 0)
-        if (open && !seen) writer.add(key)
-      },
-      this.#options,
-    )
-    const left = await writer.finish()
-    this.#path = left.path
-    this.#count = left.count
+    for (const fragment of fragments) {
+      for await (const line of readLines(fragment, this.#options)) {
+        if (!this.#remaining.delete(oidKey(line))) continue
+        this.#count -= 1
+        if (this.#count === 0) return 0
+      }
+    }
     return this.#count
   }
 }
@@ -3588,6 +3587,7 @@ export async function scanCustody(
       options.onPhaseSpend,
       options.maxSubtractedTips ?? MAX_SUBTRACTED_TIPS,
       options.witnessWalk ?? "until-covered",
+      options.witnessStoresAreCanonical ?? false,
     )
   } catch (error) {
     return {
