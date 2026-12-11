@@ -8,7 +8,13 @@ import { inspectUninitializedCheckout, validateExcludedSubmodules } from "./git.
 /** Async form of superStatus using the caller's supplied Git runner and timeout. */
 export { statusWithGit } from "./status-traversal.ts"
 
-export type SuperStatusOptions = Readonly<{ repo: string; indexFile?: string; excludedSubmodules?: readonly string[] }>
+export type SuperStatusOptions = Readonly<{
+  repo: string
+  indexFile?: string
+  excludedSubmodules?: readonly string[]
+  /** Read ignored entries in the same `status` call that reads the records, instead of a second scan. */
+  readIgnored?: boolean
+}>
 
 /** Inspect selected checkout metadata without following an ancestor or reading Git pointer/store bytes. */
 export function inspectExcludedCheckout(root: string, path: string) {
@@ -93,6 +99,8 @@ export type SuperStatusResult = Readonly<{
   }>[]
   /** Ignored entries in the inspected root, each marked derivable (a build product) or not. Present after a path-custody read. */
   ignored?: readonly Readonly<{ path: string; derivable: boolean }>[]
+  /** Root-relative ignored entries as the one `status` call read them, before an admission classifies them. */
+  ignoredPaths?: readonly string[]
   /** The derivable allowlist a path-custody read applied, echoed as data. */
   derivable?: IgnoredAllowlist
 }>

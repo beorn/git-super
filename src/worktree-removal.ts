@@ -949,7 +949,9 @@ export function inspectRemovalStatus(
   timeoutMs: number | undefined = DEFAULT_REMOVAL_STATUS_TIMEOUT_MS,
   custody: PathCustodyOptions = {},
 ): SuperStatusResult {
-  const status = withGitTimeout(timeoutMs, () => superStatus({ repo: path, excludedSubmodules }))
+  const status = withGitTimeout(timeoutMs, () =>
+    superStatus({ repo: path, excludedSubmodules, readIgnored: custody.derivable !== undefined }),
+  )
   return admitOnRemoteSelections(knownRemovalStatus(path, status), custody)
 }
 
@@ -962,7 +964,11 @@ export async function inspectRemovalStatusWithGit(
 ): Promise<SuperStatusResult> {
   const status = knownRemovalStatus(
     path,
-    await statusWithGit({ repo: path, excludedSubmodules }, git, DEFAULT_REMOVAL_STATUS_TIMEOUT_MS),
+    await statusWithGit(
+      { repo: path, excludedSubmodules, readIgnored: custody.derivable !== undefined },
+      git,
+      DEFAULT_REMOVAL_STATUS_TIMEOUT_MS,
+    ),
   )
   return driveAsync(admitOnRemoteSelectionsTraversal(status, custody), git, DEFAULT_REMOVAL_STATUS_TIMEOUT_MS)
 }
@@ -1195,31 +1201,12 @@ function* admitOnRemoteSelectionsTraversal(
   const root = status.consultedRepositories.find((entry) => entry.path === ".")?.root
   let ignored: readonly Readonly<{ path: string; derivable: boolean }>[] | undefined
   if (root !== undefined && custody.derivable !== undefined) {
-    const ignoredRead = yield* gitText(root, [
-      "--no-optional-locks",
-      "-c",
-      "status.renames=false",
-      "status",
-      "--porcelain=v1",
-      "-z",
-      "--untracked-files=all",
-      "--ignored",
-      "--ignore-submodules=all",
-    ])
-    if (ignoredRead.code !== 0) {
-      offRemote.push({
-        record: `ignored:${root}`,
-        reason: `${root}: cannot read ignored entries (git exit ${ignoredRead.code}: ${ignoredRead.stderr}); preserve and resolve before removal`,
-      })
-    } else {
-      ignored = ignoredRead.stdout
-        .split("\0")
-        .filter((field) => field.startsWith("!! "))
-        .map((field) => {
-          const path = field.slice(3)
-          return { path, derivable: ignoredIsDerivable(path, custody.derivable) }
-        })
-    }
+    // The records read above already asked git for the ignored entries in the same `status` call, so there
+    // is no second scan: classify what it returned against the allowlist.
+    ignored = (status.ignoredPaths ?? []).map((path) => ({
+      path,
+      derivable: ignoredIsDerivable(path, custody.derivable),
+    }))
     const flagsRead = yield* gitText(root, ["--literal-pathspecs", "ls-files", "-v", "-z"])
     if (flagsRead.code !== 0) {
       offRemote.push({
@@ -1236,7 +1223,7 @@ function* admitOnRemoteSelectionsTraversal(
         }
       }
     }
-    const allRefs = yield* gitText(root, ["rev-list", "--all", "--not", "--remotes", "--"])
+    const allRefs = yield* gitText(root, ["rev-list", "--all", "HEAD", "--not", "--remotes", "--"])
     if (allRefs.code !== 0) {
       offRemote.push({
         record: `refs:${root}`,
@@ -1245,20 +1232,11 @@ function* admitOnRemoteSelectionsTraversal(
     } else if (allRefs.stdout.trim() !== "") {
       offRemote.push({
         record: `refs:${root}`,
-        reason: `${root} holds local commits its remote-tracking refs do not contain`,
+        reason: `${root} holds local commits (a ref or HEAD) its remote-tracking refs do not contain`,
       })
-    }
-    const headRef = yield* gitText(root, ["rev-list", "-1", "HEAD", "--not", "--remotes", "--"])
-    if (headRef.code !== 0) {
-      offRemote.push({
-        record: `HEAD:${root}`,
-        reason: `${root}: cannot read HEAD against the remote (git exit ${headRef.code}: ${headRef.stderr}); preserve and resolve before removal`,
-      })
-    } else if (headRef.stdout.trim() !== "") {
-      offRemote.push({ record: `HEAD:${root}`, reason: `${root} HEAD is not on any remote-tracking ref` })
     }
   }
-  const { offRemote: previousOffRemote, ...unchanged } = status
+  const { offRemote: previousOffRemote, ignoredPaths: _ignoredPaths, ...unchanged } = status
   const unchangedAdmission =
     onRemote.length === (status.onRemote ?? []).length &&
     offRemote.length === 0 &&
