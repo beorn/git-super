@@ -5489,7 +5489,7 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
       [alpha, fixture.alpha],
       [join(fixture.product, "vendor/beta"), fixture.beta],
       [leaf, fixture.leaf],
-    ]) {
+    ] as const) {
       git(checkout, "config", "--unset", `url.${repository}.insteadOf`)
       git(checkout, "config", "url.github-refused-use-yrd-or-hallo-app://.insteadOf", "https://git-super.test/")
     }
