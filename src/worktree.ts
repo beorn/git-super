@@ -75,12 +75,7 @@ import { alternateEntries, alternatesLineage } from "./alternates.ts"
 import { createProgressReporter } from "./progress.ts"
 import { fileRefDeleteRequest, packedRefsLockRefusal, type RefDeleteEnvLink } from "./ref-delete-requests.ts"
 import { shellQuote } from "./shell-command.ts"
-import {
-  prepareIgnoredOutputScan,
-  readIgnoredOutputHashes,
-  verifiedIgnoredOutputHashes,
-  type IgnoredOutputScan,
-} from "./ignored-output-hashes.ts"
+import { ignoredPayloadCheck } from "./ignored-payload.ts"
 import { materializeSubmodulesWithProcess } from "./submodules.ts"
 import type { SuperStatusResult } from "./status.ts"
 import { driveAsync, statusWithGit } from "./status-traversal.ts"
@@ -1640,19 +1635,16 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
     throw new Error("git-super: Git worktree capability requires one injected GitProcess")
   }
   const git = createGit(options.gitProcess, options.env ?? process.env, timeouts.operation, options.signal)
-  const readIgnoredAt = (
+  const checkIgnoredAt = (
+    check: Awaited<ReturnType<typeof ignoredPayloadCheck>>,
     path: string,
-    scan: IgnoredOutputScan,
     signal: AbortSignal,
-    admitted?: ReadonlySet<string>,
   ) => {
     const deadline = Date.now() + timeouts.operation
-    return readIgnoredOutputHashes(
+    return check(
       path,
-      scan,
       (cwd) => selectedCustodyAdapters(options.gitProcess, cwd, options.env ?? process.env, signal, deadline).run,
       signal,
-      admitted,
     )
   }
   const ignoredReadSignal = () => {
@@ -2084,17 +2076,12 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
     ): Promise<Readonly<{ branch: string; tip: string }>> {
       return mutate(`detach worktree ${path}`, () => detachAt(path, expectedTip, expectedBranch))
     },
-    /** Project exact ignored outputs, optionally requiring each leaf to belong to the opening proof. */
-    async readIgnoredOutputHashesV1(path: string, admitted?: readonly string[]): Promise<readonly string[]> {
+    /** Refuse an ignored path before a caller runs its declared teardown. */
+    async assertNoIgnoredPayload(path: string): Promise<void> {
       await assertRemovalRoot(path)
       const signal = ignoredReadSignal()
-      const scan = await prepareIgnoredOutputScan(path, git, timeouts.operation)
-      return readIgnoredAt(
-        path,
-        scan,
-        signal,
-        admitted === undefined ? undefined : verifiedIgnoredOutputHashes(admitted),
-      )
+      const check = await ignoredPayloadCheck(path, git, timeouts.operation)
+      await checkIgnoredAt(check, path, signal)
     },
     async remove(
       path: string,
@@ -2118,8 +2105,8 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         beforeRemove?: (target: RegisteredWorktree) => Promise<void>
         /** Bounded caller check between staging and native removal; a refusal restores the stage. */
         checkStagedWorktree?: StagedWorktreeCheck
-        /** An offered setup proof requests custody checks even if its list is empty. */
-        ignoredOutputHashesV1?: readonly string[]
+        /** Keep ignored payload through admission and native staging. */
+        keepIgnoredPayload?: boolean
       }> = {},
     ): Promise<
       | void
@@ -2134,10 +2121,6 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       )
       const execution = { signal: options.signal, remainingMs: options.remainingMs }
       checkRemovalExecution(execution)
-      const ignoredProof =
-        removeOptions.ignoredOutputHashesV1 === undefined
-          ? undefined
-          : verifiedIgnoredOutputHashes(removeOptions.ignoredOutputHashesV1)
       await assertRemovalRoot(path)
       if (removeOptions.retention !== undefined) assertRetainRoot(removeOptions.retention.root)
       if (removeOptions.componentCustody !== undefined && removeOptions.retention === undefined) {
@@ -2251,12 +2234,12 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           throw new Error(`retained worktree removal cannot unlock ${path}; resolve its holder first`)
         }
         let stagedCheck = removeOptions.checkStagedWorktree
-        if (ignoredProof !== undefined) {
+        if (removeOptions.keepIgnoredPayload === true) {
           const signal = ignoredReadSignal()
-          const scan = await prepareIgnoredOutputScan(path, git, timeouts.operation)
-          await readIgnoredAt(path, scan, signal, ignoredProof)
+          const check = await ignoredPayloadCheck(path, git, timeouts.operation)
+          await checkIgnoredAt(check, path, signal)
           stagedCheck = async (stagedPath, stagedSignal) => {
-            await readIgnoredAt(stagedPath, scan, stagedSignal, ignoredProof)
+            await checkIgnoredAt(check, stagedPath, stagedSignal)
             return removeOptions.checkStagedWorktree?.(stagedPath, stagedSignal) ?? { ok: true }
           }
         }

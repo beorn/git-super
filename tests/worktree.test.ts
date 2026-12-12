@@ -3758,6 +3758,52 @@ describe("createGitWorktreeStore", () => {
     }
   })
 
+  /** @failure Automatic removal could erase ignored notes, including a note added during staging.
+   * @level l2 @consumer Yrd automatic worktree removal @testonly none */
+  it.each(["root", "component", "late component", "clear"] as const)(
+    "keeps ignored payload through native staging (%s)",
+    async (mode) => {
+      const root = await createOwnedTmpRoot("git-super-ignored-payload-")
+      try {
+        const fixture = createProductFixture(root)
+        const store = createLocalGitWorktreeStore({ repo: fixture.product })
+        const { linked } = await addAlphaWorktree(store, root, "target")
+        const component = mode === "root" ? "" : "packages/alpha"
+        const checkout = join(linked, component)
+        const note = join(checkout, "generated", "notes.txt")
+        const ignore = git(checkout, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]).trim()
+        await mkdir(dirname(ignore), { recursive: true })
+        await writeFile(ignore, "/generated/\n")
+        const addNote = async () => {
+          await mkdir(dirname(note), { recursive: true })
+          await writeFile(note, "authored bytes\n")
+        }
+        if (mode === "root" || mode === "component") await addNote()
+        const before = git(fixture.product, ["worktree", "list", "--porcelain"])
+        let admissions = 0
+        const close = store.remove(linked, {
+          keepIgnoredPayload: true,
+          beforeRemove: async () => {
+            if (++admissions === 2 && mode === "late component") await addNote()
+          },
+        })
+        if (mode === "clear") {
+          await close
+          expect(existsSync(linked)).toBe(false)
+          return
+        }
+        await expect(close).rejects.toThrow(
+          `ignored payload at ${JSON.stringify(join(component, "generated/notes.txt"))}`,
+        )
+        if (mode === "late component") expect(admissions).toBe(2)
+        expect(await readFile(note, "utf8")).toBe("authored bytes\n")
+        expect(git(fixture.product, ["worktree", "list", "--porcelain"])).toBe(before)
+      } finally {
+        await releaseOwnedTmpRoot(root)
+      }
+    },
+  )
+
   it.each([
     ...(process.platform === "linux" ? [{ mode: "late holder", reason: "holder cwd moved to staging" }] : []),
     { mode: "unreadable", reason: "process CWD census incomplete" },
