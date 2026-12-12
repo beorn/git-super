@@ -100,6 +100,64 @@ describe("hh#44466 part 4: a branch delete the packed-refs lock refuses", () => 
     },
   )
 
+  // hh#43896 2c (@cto 1c964529): a `yrd drop --local` has no environment, so it holds the tip under a ref first and
+  // files the request on that hold. The hold runs only after git refused the lock, and a hold that fails files nothing.
+  it.skipIf(process.getuid?.() === 0)(
+    "files a request resting on the ref its hold wrote, and none when the hold fails",
+    async () => {
+      await withRepository(async (repo, tip) => {
+        mkdirSync(refDeleteRequestsDirectory(join(repo, ".git")), { recursive: true })
+        chmodSync(join(repo, ".git"), 0o555)
+        const store = createLocalGitWorktreeStore({ repo })
+        const failing = store.removeBranch({
+          branch: "task/env",
+          tip,
+          deferral: {
+            requester: "@dev/fixer",
+            reason: "discard",
+            hold: async () => {
+              throw new Error("could not write /store/refs/yrd-local/main/dropped/task/env")
+            },
+          },
+        })
+        await expect(failing).rejects.toThrow("/store/refs/yrd-local/main/dropped/task/env")
+        expect(listRefDeleteRequests(join(repo, ".git"))).toEqual([])
+
+        const held = "refs/yrd-local/main/dropped/task/env"
+        const outcome = await store.removeBranch({
+          branch: "task/env",
+          tip,
+          deferral: {
+            requester: "@dev/fixer",
+            reason: "discard",
+            hold: async () => {
+              git(repo, ["update-ref", held, tip])
+              return held
+            },
+          },
+        })
+        chmodSync(join(repo, ".git"), 0o755)
+        expect(outcome).toMatchObject({ kind: "queued", alreadyStood: false, held })
+        if (outcome.kind !== "queued") throw new Error("unreachable")
+        expect(git(repo, ["rev-parse", "refs/heads/task/env"])).toBe(tip)
+        const request = readRefDeleteRequest(outcome.request)
+        expect(request).toMatchObject({ ref: "refs/heads/task/env", tip, requester: "@dev/fixer", held })
+        expect(request.env).toBeUndefined()
+      })
+    },
+  )
+
+  it("reads a request resting on neither an environment nor a held ref as malformed", async () => {
+    await withRepository(async (repo) => {
+      const file = join(repo, "request.json")
+      const fields = { version: 1, ref: "refs/heads/b", tip: "a".repeat(40), store: "/s", requester: "@dev/fixer" }
+      writeFileSync(file, JSON.stringify({ ...fields, uid: 1, reason: "r", at: "2026-12-11T00:00:00Z" }))
+      expect(() => readRefDeleteRequest(file)).toThrow("exactly one of env or held")
+      writeFileSync(file, JSON.stringify({ ...fields, uid: 1, reason: "r", at: "t", env, held: "refs/x" }))
+      expect(() => readRefDeleteRequest(file)).toThrow("exactly one of env or held")
+    })
+  })
+
   it("stays the loud refusal it was without a deferral, and for any other failure", async () => {
     await withRepository(async (repo, tip) => {
       const store = createLocalGitWorktreeStore({ repo, timeouts: { operation: 2000 } })

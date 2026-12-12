@@ -35,7 +35,16 @@ const STAGED_DIRNAME = ".processing"
  */
 export type RefDeleteEnvLink = Readonly<{ path: string; admin: string; bay: string; openedAt: string }>
 
-export type RefDeleteRequest = Readonly<{
+/**
+ * What the request rests on, exactly one of: the environment whose branch this is, or the ref the requester wrote to
+ * hold the tip before asking (`held`: a `yrd drop --local` in a sandboxed seat writes `refs/yrd-local/<queue>/dropped/
+ * <branch>`, hh#43896 2c, @cto 1c964529). Either is a record, never authority: the drainer proves it from its own refs.
+ */
+export type RefDeleteCustody =
+  | Readonly<{ env: RefDeleteEnvLink; held?: never }>
+  | Readonly<{ held: string; env?: never }>
+
+type RefDeleteFields = Readonly<{
   version: 1
   /** Always `refs/heads/<branch>`. */
   ref: string
@@ -48,8 +57,12 @@ export type RefDeleteRequest = Readonly<{
   uid: number
   reason: string
   at: string
-  env: RefDeleteEnvLink
 }>
+
+export type RefDeleteRequest = RefDeleteFields & RefDeleteCustody
+
+/** What a requester files; the version, uid and instant are stamped by `fileRefDeleteRequest`. */
+export type RefDeleteRequestInput = Omit<RefDeleteFields, "version" | "uid" | "at"> & RefDeleteCustody
 
 export function refDeleteRequestsDirectory(commonDir: string): string {
   return join(commonDir, "yrd-worktree-mutations", REF_DELETE_REQUESTS_DIRNAME)
@@ -75,7 +88,7 @@ export function packedRefsLockRefusal(stderr: string, commonDir: string): string
  * nothing new. A file in the spool this process cannot parse is not a match and is left for the drainer to name.
  */
 export function fileRefDeleteRequest(
-  request: Omit<RefDeleteRequest, "version" | "uid" | "at">,
+  request: RefDeleteRequestInput,
 ): Readonly<{ file: string; alreadyStood: boolean }> {
   const directory = refDeleteRequestsDirectory(request.store)
   for (const file of listRefDeleteRequests(request.store)) {
@@ -186,9 +199,8 @@ export function readRefDeleteRequest(file: string): RefDeleteRequest {
   const tip = text(raw, "tip")
   if (!FULL_OID.test(tip)) throw bad(`tip must be a full object id, read ${JSON.stringify(tip)}`)
   if (typeof raw.uid !== "number" || !Number.isSafeInteger(raw.uid)) throw bad("uid must be a safe integer")
-  if (typeof raw.env !== "object" || raw.env === null) throw bad("env must be an object")
-  const env = raw.env as Record<string, unknown>
-  return {
+  if ((raw.env === undefined) === (raw.held === undefined)) throw bad("exactly one of env or held must be set")
+  const fields: RefDeleteFields = {
     version: 1,
     ref,
     tip,
@@ -197,6 +209,16 @@ export function readRefDeleteRequest(file: string): RefDeleteRequest {
     uid: raw.uid,
     reason: text(raw, "reason"),
     at: text(raw, "at"),
+  }
+  if (raw.held !== undefined) {
+    const held = text(raw, "held")
+    if (!held.startsWith("refs/")) throw bad(`held must be a full ref name, read ${JSON.stringify(held)}`)
+    return { ...fields, held }
+  }
+  if (typeof raw.env !== "object" || raw.env === null) throw bad("env must be an object")
+  const env = raw.env as Record<string, unknown>
+  return {
+    ...fields,
     env: {
       path: text(env, "path", "env.path"),
       admin: text(env, "admin", "env.admin"),

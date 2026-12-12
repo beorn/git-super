@@ -73,7 +73,12 @@ import {
 export { componentHeads }
 import { alternateEntries, alternatesLineage } from "./alternates.ts"
 import { createProgressReporter } from "./progress.ts"
-import { fileRefDeleteRequest, packedRefsLockRefusal, type RefDeleteEnvLink } from "./ref-delete-requests.ts"
+import {
+  fileRefDeleteRequest,
+  packedRefsLockRefusal,
+  type RefDeleteCustody,
+  type RefDeleteEnvLink,
+} from "./ref-delete-requests.ts"
 import { shellQuote } from "./shell-command.ts"
 import { ignoredPayloadCheck } from "./ignored-payload.ts"
 import { materializeSubmodulesWithProcess } from "./submodules.ts"
@@ -3290,6 +3295,8 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
      * sandbox that keeps that directory read-only) is filed as a ref-delete request and reported `queued`: the branch
      * still exists, and a trusted drainer decides. A lock another git holds is waited for (git's own
      * `core.packedRefsTimeout`, half the operation bound), and still held after that it throws, as every other failure.
+     * A deferral rests on the branch's environment (`env`), or on a ref `hold` writes to keep the tip before the
+     * request is filed (hh#43896 2c): a hold that throws files nothing and keeps the branch.
      */
     async removeBranch(
       input: Readonly<{
@@ -3299,7 +3306,13 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         beforeRemove?: () => Promise<void>
         /** Preserve this exact attached checkout while retiring its branch; compensate on refusal. */
         retainedCheckout?: string
-        deferral?: Readonly<{ requester: string; reason: string; env: RefDeleteEnvLink }>
+        deferral?: Readonly<
+          { requester: string; reason: string } & (
+            | { env: RefDeleteEnvLink }
+            /** Writes a ref that keeps the tip and returns its name; runs only once git refused the lock. */
+            | { hold: () => Promise<string> }
+          )
+        >
       }>,
     ): Promise<RemoveBranchOutcome> {
       return mutate(`retire branch ${input.branch}`, async (): Promise<RemoveBranchOutcome> => {
@@ -3370,15 +3383,17 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                 : said,
             )
           }
-          const filed = fileRefDeleteRequest({
-            ref,
-            tip,
-            store,
-            requester: input.deferral.requester,
-            reason: input.deferral.reason,
-            env: input.deferral.env,
-          })
-          return { kind: "queued", request: filed.file, lock, alreadyStood: filed.alreadyStood }
+          const { requester, reason } = input.deferral
+          const custody: RefDeleteCustody =
+            "env" in input.deferral ? { env: input.deferral.env } : { held: await input.deferral.hold() }
+          const filed = fileRefDeleteRequest({ ref, tip, store, requester, reason, ...custody })
+          return {
+            kind: "queued",
+            request: filed.file,
+            lock,
+            alreadyStood: filed.alreadyStood,
+            ...(custody.held === undefined ? {} : { held: custody.held }),
+          }
         } catch (cause) {
           if (detached && input.retainedCheckout !== undefined) {
             try {
@@ -3713,10 +3728,13 @@ async function listWorktrees(git: Git, repo: string): Promise<RegisteredWorktree
   return parseRegisteredWorktrees(listed.stdout)
 }
 
-/** `queued`: the delete is filed at `request` for a trusted drainer, and the branch still exists. */
+/**
+ * `queued`: the delete is filed at `request` for a trusted drainer, and the branch still exists; `held` names the ref the
+ * deferral's hold wrote to keep the tip.
+ */
 export type RemoveBranchOutcome =
   | Readonly<{ kind: "removed" }>
-  | Readonly<{ kind: "queued"; request: string; lock: string; alreadyStood: boolean }>
+  | Readonly<{ kind: "queued"; request: string; lock: string; alreadyStood: boolean; held?: string }>
 
 export type GitWorktreeStore = Awaited<ReturnType<typeof createGitWorktreeStore>>
 
