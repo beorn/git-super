@@ -1534,11 +1534,60 @@ async function relocateSharedBare(git: Git, repo: string): Promise<void> {
   }
 }
 
+/**
+ * The superproject checkout whose MAIN worktree owns this repository's store, or undefined. A submodule checked
+ * out in a superproject's main worktree keeps its store under the superproject's common `modules/` — shared by
+ * every reader of that checkout, and read-only to a sandboxed seat — while a submodule of a linked worktree has a
+ * store of its own under that worktree's git dir.
+ */
+async function mainWorktreeSuperproject(git: Git, repo: string): Promise<string | undefined> {
+  const superproject = (await git.run(repo, ["rev-parse", "--show-superproject-working-tree"], true)).stdout.trim()
+  if (superproject === "") return undefined
+  const [gitDir, commonDir] = (
+    await git.run(superproject, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])
+  ).stdout
+    .trim()
+    .split(/\r?\n/u)
+  if (gitDir === undefined || commonDir === undefined || gitDir === "" || commonDir === "") {
+    throw new Error(`git-super: cannot read the git dirs of superproject ${superproject} of ${repo}`)
+  }
+  return gitDir === commonDir ? superproject : undefined
+}
+
 async function prepareWorktreeConfig(git: Git, repo: string, required: boolean): Promise<void> {
   const worktree = await localConfig(git, repo, "core.worktree")
   if (worktree === undefined && !required) return
-  const enabled = await git.mutateConfig(repo, ["config", "extensions.worktreeConfig", "true"])
-  if (enabled.code !== 0) throw new Error(enabled.stderr || "could not enable worktree config")
+  const enabledAlready = (await localBool(git, repo, "extensions.worktreeConfig")) === true
+  const bare = (await localBool(git, repo, "core.bare")) === true
+  if (enabledAlready && !bare && worktree === undefined) return
+  // hh#44466: this is a migration of the repository's SHARED config. In a submodule of a superproject's main
+  // worktree that config belongs to the superproject's store, and a slot's open must never rewrite it (the 15:13
+  // move of ag's core.worktree, 2a-measure writer a). Refuse by name, with the one-time migration its owner runs.
+  const superproject = await mainWorktreeSuperproject(git, repo)
+  if (superproject !== undefined) {
+    const steps = [
+      ...(enabledAlready ? [] : [`git -C ${repo} config extensions.worktreeConfig true`]),
+      ...(bare
+        ? [`git -C ${repo} config --worktree core.bare false`, `git -C ${repo} config --unset-all core.bare`]
+        : []),
+      ...(worktree === undefined
+        ? []
+        : [
+            `git -C ${repo} config --worktree core.worktree ${worktree}`,
+            `git -C ${repo} config --local --unset-all core.worktree`,
+          ]),
+    ]
+    throw new Error(
+      `git-super: ${repo} is a submodule of ${superproject}'s main worktree, so its config is the superproject's ` +
+        `shared module store; adding worktrees here needs a per-worktree config migration that a worktree's open ` +
+        `must not make there. Open the worktree from ${superproject} instead, or have that store's owner migrate it ` +
+        `once: ${steps.join(" && ")}`,
+    )
+  }
+  if (!enabledAlready) {
+    const enabled = await git.mutateConfig(repo, ["config", "extensions.worktreeConfig", "true"])
+    if (enabled.code !== 0) throw new Error(enabled.stderr || "could not enable worktree config")
+  }
   await relocateSharedBare(git, repo)
   if (worktree !== undefined) await relocateSharedWorktree(git, repo, worktree)
 }

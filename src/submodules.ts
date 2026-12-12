@@ -170,17 +170,193 @@ export function createSubmoduleLogger(write: (line: string) => void): Conditiona
   ])
 }
 
-export async function configureSubmoduleAlternatePolicy(git: SubmoduleGit, repo: string): Promise<SubmoduleGitResult> {
+/**
+ * Which config file a materializer write may land in. A linked worktree of a repository that enables
+ * `extensions.worktreeConfig` owns its `config.worktree`; `--local` there is the config EVERY worktree of the
+ * repository shares, so a slot's open rewrote shared main's `.git/config` — and a sandbox that keeps that file
+ * read-only refused the whole open (hh#44466). Without the extension, or in a repository's own main worktree,
+ * `--local` is the only file the repository has and stays the answer.
+ */
+export type ConfigWriteScope = "--worktree" | "--local"
+
+export async function configWriteScope(
+  git: SubmoduleGit,
+  repo: string,
+): Promise<ConfigWriteScope | SubmoduleGitResult> {
+  const extension = await git.run(repo, ["config", "--type=bool", "--get", "extensions.worktreeConfig"], true)
+  if (extension.code !== 0 && extension.code !== 1) return extension
+  if (extension.stdout.trim() !== "true") return "--local"
+  const dirs = await git.run(repo, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], true)
+  const [gitDir, commonDir] = dirs.stdout.trim().split(/\r?\n/u)
+  if (dirs.code !== 0 || gitDir === undefined || commonDir === undefined || gitDir === "" || commonDir === "") {
+    return {
+      ...dirs,
+      code: dirs.code === 0 ? 1 : dirs.code,
+      stderr: `git-super: cannot tell whether ${repo} is a linked worktree, so cannot choose which config file to write\n${dirs.stderr}`,
+    }
+  }
+  return gitDir === commonDir ? "--local" : "--worktree"
+}
+
+export async function configureSubmoduleAlternatePolicy(
+  git: SubmoduleGit,
+  repo: string,
+  scope: ConfigWriteScope = "--local",
+): Promise<SubmoduleGitResult> {
   for (const [key, value] of [
     ["submodule.alternateLocation", SUBMODULE_ALTERNATE_LOCATION],
     ["submodule.alternateErrorStrategy", SUBMODULE_ALTERNATE_ERROR_STRATEGY],
   ] as const) {
-    const args = ["config", "--local", key, value]
+    const args = ["config", scope, key, value]
     const configured =
       git.mutateConfig === undefined ? await git.run(repo, args, true) : await git.mutateConfig(repo, args)
     if (configured.code !== 0) return configured
   }
   return success()
+}
+
+/**
+ * `git submodule init`, written to a linked worktree's own `config.worktree`. Native init always writes the
+ * config every worktree shares (git's own NEEDSWORK in `init_submodule`), which is how a slot's open left
+ * `submodule.<name>.url` pointing at a deleted slot in shared main's `.git/config` (hh 43911) — and why a
+ * read-only shared config refused the open (hh#44466). The rules are native init's: `active` set when the
+ * submodule is not already active, `url` copied from `.gitmodules` only when no scope configures one (a relative
+ * url resolved against the superproject's origin, or its own path when it has none), and `update` copied unless
+ * configured, a command degraded to `none`. Git reads all three back through its merged config, so clone,
+ * `submodule update` and `submodule status` in this worktree see them; no other worktree does.
+ */
+export async function initializeSubmodulesInWorktreeConfig(
+  git: SubmoduleGit,
+  worktree: string,
+  submodules: readonly Readonly<{ name: string; path: string }>[],
+  gitmodules: string,
+  superRemote?: string,
+): Promise<SubmoduleGitResult> {
+  const config = worktreeConfigAccess(git, worktree)
+  const selectedByPathspec = await activePathspecGitlinks(git, worktree, config)
+  if (!(selectedByPathspec instanceof Set) && selectedByPathspec !== undefined) return selectedByPathspec
+  let base: string | SubmoduleGitResult | undefined = superRemote
+  const relativeBase = async () => (base ??= await superprojectBase(git, worktree))
+  for (const { name, path } of submodules) {
+    const url = await config.read(["config", "--get", `submodule.${name}.url`])
+    if (typeof url === "object") return url
+    const ownActive = await config.read(["config", "--type=bool", "--get", `submodule.${name}.active`])
+    if (typeof ownActive === "object") return ownActive
+    // Native `is_submodule_active`: the named flag, else the `submodule.active` pathspec, else a configured url.
+    const active =
+      ownActive !== undefined
+        ? ownActive === "true"
+        : selectedByPathspec !== undefined
+          ? selectedByPathspec.has(path)
+          : url !== undefined
+    if (!active) {
+      const marked = await config.write(`submodule.${name}.active`, "true")
+      if (marked.code !== 0) return marked
+    }
+    if (url === undefined) {
+      const declared = await declaredSubmoduleUrl(config, worktree, gitmodules, name, relativeBase)
+      if (typeof declared === "object") return declared
+      const registered = await config.write(`submodule.${name}.url`, declared)
+      if (registered.code !== 0) return registered
+    }
+    const update = await copyDeclaredUpdate(config, gitmodules, name)
+    if (update.code !== 0) return update
+  }
+  return success()
+}
+
+type WorktreeConfigAccess = Readonly<{
+  /** A config value; undefined when unset; the result itself when git failed. */
+  read(args: readonly string[]): Promise<string | undefined | SubmoduleGitResult>
+  write(key: string, value: string): Promise<SubmoduleGitResult>
+}>
+
+function worktreeConfigAccess(git: SubmoduleGit, worktree: string): WorktreeConfigAccess {
+  return {
+    async read(args) {
+      const result = await git.run(worktree, args, true)
+      if (result.code === 1 && result.stdout.trim() === "") return undefined
+      if (result.code !== 0) return result
+      return result.stdout.trim()
+    },
+    write(key, value) {
+      const args = ["config", "--worktree", key, value]
+      return git.mutateConfig === undefined ? git.run(worktree, args, true) : git.mutateConfig(worktree, args)
+    },
+  }
+}
+
+/**
+ * The gitlink paths `submodule.active` selects, or undefined when it is unset. Native `is_submodule_active` matches
+ * it as a pathspec; git's own matcher answers, so this never approximates pathspec magic.
+ */
+async function activePathspecGitlinks(
+  git: SubmoduleGit,
+  worktree: string,
+  config: WorktreeConfigAccess,
+): Promise<Set<string> | undefined | SubmoduleGitResult> {
+  const pathspec = await config.read(["config", "--get-all", "submodule.active"])
+  if (pathspec === undefined || typeof pathspec === "object") return pathspec
+  const listed = await git.run(worktree, ["ls-files", "-z", "--stage", "--", ...pathspec.split("\n")], true)
+  if (listed.code !== 0) return listed
+  return new Set(
+    listed.stdout
+      .split("\0")
+      .filter((row) => row.startsWith("160000 "))
+      .map((row) => row.slice(row.indexOf("\t") + 1)),
+  )
+}
+
+/** Native init's base for a relative url: the superproject's origin, or its own path when it has no remote. */
+async function superprojectBase(git: SubmoduleGit, worktree: string): Promise<string | SubmoduleGitResult> {
+  const origin = await git.run(worktree, ["remote", "get-url", "origin"], true)
+  // `remote get-url` exits 2 for a remote that does not exist.
+  if (origin.code !== 0 && origin.code !== 2) return origin
+  return origin.code === 0 && origin.stdout.trim() !== "" ? origin.stdout.trim() : worktree
+}
+
+async function declaredSubmoduleUrl(
+  config: WorktreeConfigAccess,
+  worktree: string,
+  gitmodules: string,
+  name: string,
+  relativeBase: () => Promise<string | SubmoduleGitResult>,
+): Promise<string | SubmoduleGitResult> {
+  const declared = await config.read(["config", "--blob", gitmodules, "--get", `submodule.${name}.url`])
+  if (typeof declared === "object" || declared === undefined || declared === "") {
+    return {
+      code: 1,
+      stdout: "",
+      stderr:
+        `git-super: no url for submodule '${name}' in ${gitmodules} of ${worktree}; cannot initialize it` +
+        (typeof declared === "object" ? `\n${declared.stderr}` : ""),
+    }
+  }
+  if (!declared.startsWith("./") && !declared.startsWith("../")) {
+    return resolveSubmoduleOrigin(worktree, undefined, declared)
+  }
+  const base = await relativeBase()
+  if (typeof base === "object") return base
+  try {
+    return resolveSubmoduleOrigin(worktree, base, declared)
+  } catch (error) {
+    return { code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** Native init copies `.gitmodules`' update policy unless one is configured; a command is degraded to `none`. */
+async function copyDeclaredUpdate(
+  config: WorktreeConfigAccess,
+  gitmodules: string,
+  name: string,
+): Promise<SubmoduleGitResult> {
+  const configured = await config.read(["config", "--get", `submodule.${name}.update`])
+  if (typeof configured === "object") return configured
+  if (configured !== undefined) return success()
+  const declared = await config.read(["config", "--blob", gitmodules, "--get", `submodule.${name}.update`])
+  if (typeof declared === "object") return declared
+  if (declared === undefined || declared === "") return success()
+  return config.write(`submodule.${name}.update`, declared.startsWith("!") ? "none" : declared)
 }
 
 type Submodule = Readonly<{ name: string; path: string }>
@@ -271,7 +447,10 @@ async function detachedFromReference(
   }
   const removedBy = removal.stdout.trim()
   if (removedBy !== "") return { removedBy }
-  const addition = await git.run(worktree, ["log", "-1", "--format=%H", "--diff-filter=A", "HEAD", "--", path], true)
+  // T as well as A: a file replaced by a submodule in one commit is a typechange, and that commit is the one that made
+  // this path a gitlink — the file's own addition is not (hh#44466 found the env-open row passing only because a
+  // rollback message happened to print the right sha).
+  const addition = await git.run(worktree, ["log", "-1", "--format=%H", "--diff-filter=AT", "HEAD", "--", path], true)
   if (addition.code !== 0) {
     return {
       ...addition,
@@ -822,7 +1001,9 @@ export async function materializeSubmodules(
     logicalPath = "",
     selectedSource = reference,
   ): Promise<SubmoduleGitResult> => {
-    const policy = await configureSubmoduleAlternatePolicy(git, worktree)
+    const scope = await configWriteScope(git, worktree)
+    if (typeof scope !== "string") return scope
+    const policy = await configureSubmoduleAlternatePolicy(git, worktree, scope)
     if (policy.code !== 0) return policy
 
     const source = depth === 0 ? (options.source ?? "head") : "head"
@@ -1232,7 +1413,16 @@ export async function materializeSubmodules(
       considered += 1
     }
     span?.lap("resolve")
-    if (resolved.length > 0) {
+    if (resolved.length > 0 && scope === "--worktree") {
+      const initialized = await initializeSubmodulesInWorktreeConfig(
+        git,
+        worktree,
+        resolved,
+        source === "index" ? ":.gitmodules" : "HEAD:.gitmodules",
+        parentIdentity?.remote,
+      )
+      if (initialized.code !== 0) return initialized
+    } else if (resolved.length > 0) {
       const initArgs = ["submodule", "init", "--", ...resolved.map(({ path }) => path)]
       const initialized =
         git.mutateConfig === undefined
