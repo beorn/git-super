@@ -2084,12 +2084,17 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
     ): Promise<Readonly<{ branch: string; tip: string }>> {
       return mutate(`detach worktree ${path}`, () => detachAt(path, expectedTip, expectedBranch))
     },
-    /** Read exact ignored output hashes for an isolated setup's opening record. */
-    async readIgnoredOutputHashesV1(path: string): Promise<readonly string[]> {
+    /** Project exact ignored outputs, optionally requiring each leaf to belong to the opening proof. */
+    async readIgnoredOutputHashesV1(path: string, admitted?: readonly string[]): Promise<readonly string[]> {
       await assertRemovalRoot(path)
       const signal = ignoredReadSignal()
       const scan = await prepareIgnoredOutputScan(path, git, timeouts.operation)
-      return readIgnoredAt(path, scan, signal)
+      return readIgnoredAt(
+        path,
+        scan,
+        signal,
+        admitted === undefined ? undefined : verifiedIgnoredOutputHashes(admitted),
+      )
     },
     async remove(
       path: string,
