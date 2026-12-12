@@ -75,6 +75,12 @@ import { alternateEntries, alternatesLineage } from "./alternates.ts"
 import { createProgressReporter } from "./progress.ts"
 import { fileRefDeleteRequest, packedRefsLockRefusal, type RefDeleteEnvLink } from "./ref-delete-requests.ts"
 import { shellQuote } from "./shell-command.ts"
+import {
+  prepareIgnoredOutputScan,
+  readIgnoredOutputHashes,
+  verifiedIgnoredOutputHashes,
+  type IgnoredOutputScan,
+} from "./ignored-output-hashes.ts"
 import { materializeSubmodulesWithProcess } from "./submodules.ts"
 import type { SuperStatusResult } from "./status.ts"
 import { driveAsync, statusWithGit } from "./status-traversal.ts"
@@ -1634,6 +1640,27 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
     throw new Error("git-super: Git worktree capability requires one injected GitProcess")
   }
   const git = createGit(options.gitProcess, options.env ?? process.env, timeouts.operation, options.signal)
+  const readIgnoredAt = (
+    path: string,
+    scan: IgnoredOutputScan,
+    signal: AbortSignal,
+    admitted?: ReadonlySet<string>,
+  ) => {
+    const deadline = Date.now() + timeouts.operation
+    return readIgnoredOutputHashes(
+      path,
+      scan,
+      (cwd) => selectedCustodyAdapters(options.gitProcess, cwd, options.env ?? process.env, signal, deadline).run,
+      signal,
+      admitted,
+    )
+  }
+  const ignoredReadSignal = () => {
+    const timeout = Math.min(timeouts.operation, options.remainingMs?.() ?? timeouts.operation)
+    if (!Number.isFinite(timeout) || timeout <= 0) throw new Error("ignored output read has no remaining time")
+    const signal = AbortSignal.timeout(Math.ceil(timeout))
+    return options.signal === undefined ? signal : AbortSignal.any([signal, options.signal])
+  }
   const configuredProcess = (hooks?: WorktreeHookPolicy, defaultTimeoutMs?: number): GitProcess => ({
     async run(request) {
       const result = await git.run(
@@ -2057,6 +2084,13 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
     ): Promise<Readonly<{ branch: string; tip: string }>> {
       return mutate(`detach worktree ${path}`, () => detachAt(path, expectedTip, expectedBranch))
     },
+    /** Read exact ignored output hashes for an isolated setup's opening record. */
+    async readIgnoredOutputHashesV1(path: string): Promise<readonly string[]> {
+      await assertRemovalRoot(path)
+      const signal = ignoredReadSignal()
+      const scan = await prepareIgnoredOutputScan(path, git, timeouts.operation)
+      return readIgnoredAt(path, scan, signal)
+    },
     async remove(
       path: string,
       removeOptions: Readonly<{
@@ -2079,6 +2113,8 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         beforeRemove?: (target: RegisteredWorktree) => Promise<void>
         /** Bounded caller check between staging and native removal; a refusal restores the stage. */
         checkStagedWorktree?: StagedWorktreeCheck
+        /** An offered setup proof requests custody checks even if its list is empty. */
+        ignoredOutputHashesV1?: readonly string[]
       }> = {},
     ): Promise<
       | void
@@ -2093,6 +2129,10 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       )
       const execution = { signal: options.signal, remainingMs: options.remainingMs }
       checkRemovalExecution(execution)
+      const ignoredProof =
+        removeOptions.ignoredOutputHashesV1 === undefined
+          ? undefined
+          : verifiedIgnoredOutputHashes(removeOptions.ignoredOutputHashesV1)
       await assertRemovalRoot(path)
       if (removeOptions.retention !== undefined) assertRetainRoot(removeOptions.retention.root)
       if (removeOptions.componentCustody !== undefined && removeOptions.retention === undefined) {
@@ -2204,6 +2244,16 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       const removeWithOwnerLeases = async () => {
         if (removeOptions.retention !== undefined && removeOptions.unlock === true) {
           throw new Error(`retained worktree removal cannot unlock ${path}; resolve its holder first`)
+        }
+        let stagedCheck = removeOptions.checkStagedWorktree
+        if (ignoredProof !== undefined) {
+          const signal = ignoredReadSignal()
+          const scan = await prepareIgnoredOutputScan(path, git, timeouts.operation)
+          await readIgnoredAt(path, scan, signal, ignoredProof)
+          stagedCheck = async (stagedPath, stagedSignal) => {
+            await readIgnoredAt(stagedPath, scan, stagedSignal, ignoredProof)
+            return removeOptions.checkStagedWorktree?.(stagedPath, stagedSignal) ?? { ok: true }
+          }
         }
         const prepareStarted = Date.now()
         // A skipped retained copy destroys the module stores with the slot, so it needs the same inventory and
@@ -2892,7 +2942,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
               copyFileSync(join(targetStaging, ".git"), gitlinkPath)
             } catch (stageError) {
               if (
-                removeOptions.checkStagedWorktree === undefined &&
+                stagedCheck === undefined &&
                 stagingPath === undefined &&
                 stageError !== null &&
                 typeof stageError === "object" &&
@@ -2903,7 +2953,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                   `git-super: worktree removal staging rename across devices failed (EXDEV); falling back to in-lock removal for '${path}'`,
                 )
               } else {
-                if (removeOptions.checkStagedWorktree !== undefined) {
+                if (stagedCheck !== undefined) {
                   throw new Error(`could not stage worktree '${path}': ${String(stageError)}`, { cause: stageError })
                 }
                 throw stageError
@@ -2911,11 +2961,11 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             }
           }
 
-          if (removeOptions.checkStagedWorktree !== undefined) {
+          if (stagedCheck !== undefined) {
             if (stagingPath === undefined) {
               throw new Error(`could not stage worktree '${path}': the .git link is missing`)
             }
-            await checkStagedWorktree(removeOptions.checkStagedWorktree, stagingPath, execution)
+            await checkStagedWorktree(stagedCheck, stagingPath, execution)
           }
 
           const removeStarted = Date.now()

@@ -592,7 +592,7 @@ function* headGitlinks(root: string): Traversal<Map<string, string>> {
   return result
 }
 
-function parsePorcelain(value: string): string[] {
+export function parsePorcelain(value: string): string[] {
   const fields = nulFields(value)
   const records: string[] = []
   for (let index = 0; index < fields.length; index += 1) {
@@ -602,6 +602,20 @@ function parsePorcelain(value: string): string[] {
     if (field[0] === "R" || field[0] === "C") index += 1
   }
   return records
+}
+
+export function porcelainStatusArgs(readIgnored: boolean): string[] {
+  return [
+    "--no-optional-locks",
+    "-c",
+    "status.renames=false",
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--untracked-files=all",
+    "--ignore-submodules=all",
+    ...(readIgnored ? ["--ignored"] : []),
+  ]
 }
 
 function prefixPorcelain(record: string, prefix: string): string {
@@ -663,23 +677,9 @@ function* statusRepository(
   const head = yield* headGitlinks(root)
   const paths = [...new Set([...head.keys(), ...indexed.keys()])].sort((left, right) => left.localeCompare(right))
   const checkedOutGitlinks = new Set<string>()
-  const rootPorcelain = parsePorcelain(
-    yield* gitText(
-      root,
-      [
-        "--no-optional-locks",
-        "-c",
-        "status.renames=false",
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--ignore-submodules=all",
-        ...(readIgnored ? ["--ignored"] : []),
-      ],
-      indexFile,
-    ),
-  ).map((record) => prefixPorcelain(record, prefix))
+  const rootPorcelain = parsePorcelain(yield* gitText(root, porcelainStatusArgs(readIgnored), indexFile)).map(
+    (record) => prefixPorcelain(record, prefix),
+  )
   const rootRecords = rootPorcelain.filter((record) => !record.startsWith("!! "))
   const ignored = readIgnored
     ? rootPorcelain.filter((record) => record.startsWith("!! ")).map((record) => record.slice(3))
