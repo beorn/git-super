@@ -135,6 +135,14 @@
       "./merge-base": {
         "types": "./dist/merge-base.d.ts",
         "import": "./dist/merge-base.js"
+      },
+      "./diff": {
+        "types": "./dist/diff.d.ts",
+        "import": "./dist/diff.js"
+      },
+      "./git": {
+        "types": "./dist/git.d.ts",
+        "import": "./dist/git.js"
       }
     },
     "access": "public"
@@ -194,7 +202,9 @@
       "src/worktree.ts",
       "src/worktree-home.ts",
       "src/archive-ref.ts",
-      "src/merge-base.ts"
+      "src/merge-base.ts",
+      "src/diff.ts",
+      "src/git.ts"
     ],
     "fixedExtension": false,
     "format": "esm",
