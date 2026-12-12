@@ -3248,9 +3248,10 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
      * An optional verify line refuses unless that ref still holds that oid in the same transaction.
      * Callers own eligibility, attribution and journal policy. This never removes a worktree or remote ref.
      * beforeRemove rechecks caller authority under the acquired lock; throwing preserves the branch.
-     * With `deferral`, a delete git refuses only because it cannot create the common dir's `packed-refs.lock` (a
-     * sandbox that keeps that directory read-only, or a held lock) is filed as a ref-delete request and reported
-     * `queued`: the branch still exists, and a trusted drainer decides. Every other failure still throws.
+     * With `deferral`, a delete git refuses only because it may not create the common dir's `packed-refs.lock` (a
+     * sandbox that keeps that directory read-only) is filed as a ref-delete request and reported `queued`: the branch
+     * still exists, and a trusted drainer decides. A lock another git holds is waited for (git's own
+     * `core.packedRefsTimeout`, half the operation bound), and still held after that it throws, as every other failure.
      */
     async removeBranch(
       input: Readonly<{
@@ -3301,7 +3302,18 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           const verifyLine = verify === undefined ? "" : `verify ${verify.ref} ${verify.oid}\n`
           const deleted = await git.run(
             repo,
-            ["-c", "core.fsync=loose-object,reference", "-c", "core.fsyncMethod=fsync", "update-ref", "--stdin"],
+            [
+              "-c",
+              "core.fsync=loose-object,reference",
+              "-c",
+              "core.fsyncMethod=fsync",
+              // @cto pmr-1211-H row 6: a packed-refs.lock a concurrent gc, pack-refs or delete holds is waited out by
+              // git itself, inside this operation's own bound, so a brief hold never turns a delete into a request.
+              "-c",
+              `core.packedRefsTimeout=${Math.floor(timeouts.operation / 2)}`,
+              "update-ref",
+              "--stdin",
+            ],
             true,
             timeouts.operation,
             // no-deref is per-command: keep verify unchanged and fence a ref rebound after the symbolic check.
@@ -3311,8 +3323,13 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           const store = dirname(await mutationLock())
           const lock = input.deferral === undefined ? undefined : packedRefsLockRefusal(deleted.stderr, store)
           if (input.deferral === undefined || lock === undefined) {
+            const said =
+              deleted.stderr.trim() || deleted.stdout.trim() || `git update-ref --stdin exited ${deleted.code}`
             throw new Error(
-              deleted.stderr.trim() || deleted.stdout.trim() || `git update-ref --stdin exited ${deleted.code}`,
+              /Unable to create '[^']*packed-refs\.lock': File exists/u.test(said)
+                ? `${said}; branch ${branch} kept: another git still held packed-refs.lock after ` +
+                    `${Math.floor(timeouts.operation / 2)}ms; retry once it ends, or remove the lock if no git runs`
+                : said,
             )
           }
           const filed = fileRefDeleteRequest({

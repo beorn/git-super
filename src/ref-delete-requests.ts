@@ -55,11 +55,13 @@ export function refDeleteRequestsDirectory(commonDir: string): string {
   return join(commonDir, "yrd-worktree-mutations", REF_DELETE_REQUESTS_DIRNAME)
 }
 
-const LOCK_REFUSAL = /Unable to create '([^']+)': (Permission denied|File exists)/u
+const LOCK_REFUSAL = /Unable to create '([^']+)': Permission denied/u
 
 /**
- * The `packed-refs.lock` path when git refused a ref transaction only because it could not create that lock in
- * `commonDir`, else undefined. Any other failure is not a deferrable one.
+ * The `packed-refs.lock` path when git refused a ref transaction only because it was not allowed to create that lock
+ * in `commonDir` (EACCES: a sandbox keeps the directory read-only), else undefined. A lock another git holds
+ * ("File exists") is not a deferrable refusal (@cto pmr-1211-H row 6): the writer can take it once it is released,
+ * so the caller waits for it, and a request filed for it would only meet the drainer's narrower proof.
  */
 export function packedRefsLockRefusal(stderr: string, commonDir: string): string | undefined {
   const match = LOCK_REFUSAL.exec(stderr)
