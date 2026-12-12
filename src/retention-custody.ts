@@ -485,6 +485,15 @@ const PUBLISHED_READ_TIMEOUT_MS = 120_000
 const PINNED_DIFF_CONFIG = ["-c", "diff.renames=false", "-c", "diff.noprefix=false", "-c", "diff.external="] as const
 const PINNED_DIFF_READ = ["--no-ext-diff", "--no-textconv", "--full-index"] as const
 
+/**
+ * 44733: the commit-graph is a derived cache, and a split chain can lose an older layer or corrupt while every object
+ * it accelerates is intact. Git then exits 0 with the damage on stderr, which every stderr-refusing read below
+ * correctly treats as an unreadable store — so one unrelated store's damaged cache spoofed a failed witness at gate 5.
+ * These reads ask Git for the objects themselves with the cache disabled PER COMMAND; no config, cache, ref, lease,
+ * namespace or schedule is written, and every missing-object, stderr, stream and timeout refusal is unchanged.
+ */
+const OBJECT_GRAPH_READ = ["-c", "core.commitGraph=false"] as const
+
 /** A refused set this size still gets a patch-id read; beyond it the answer is unknown, never a pass. */
 const REBASE_CANDIDATE_LIMIT = 500
 /** A patch stream larger than this is not read into memory to guess at a match. */
@@ -759,10 +768,10 @@ async function requirePublishedTipReadable(
   tip: string,
   run: GitRun,
 ): Promise<void> {
-  const present = await run([`--git-dir=${gitDir}`, "cat-file", "-e", `${tip}^{commit}`])
+  const present = await run([...OBJECT_GRAPH_READ, `--git-dir=${gitDir}`, "cat-file", "-e", `${tip}^{commit}`])
   if (present.code === 0 && present.stderr.trim() === "") return
   await fetchPublishedTarget(gitDir, remote, targetBranch, run)
-  const verified = await run([`--git-dir=${gitDir}`, "cat-file", "-e", `${tip}^{commit}`])
+  const verified = await run([...OBJECT_GRAPH_READ, `--git-dir=${gitDir}`, "cat-file", "-e", `${tip}^{commit}`])
   if (verified.code !== 0 || verified.stderr.trim() !== "") {
     throw new UnknownError(
       `witness store ${gitDir}: its remote ${remote} advertises ${tip} for refs/heads/${targetBranch}, but that commit is still unreadable after fetching it, so its custody is unknown`,
@@ -1057,8 +1066,17 @@ export async function reachableSidecar(
   // --ignore-missing drops a subtracted tip this store lacks; dropping one only repeats objects, never loses one.
   const args =
     subtract.length === 0
-      ? [`--git-dir=${gitDir}`, "rev-list", "--objects", tip]
-      : [`--git-dir=${gitDir}`, "rev-list", "--objects", "--ignore-missing", tip, "--not", ...subtract]
+      ? [...OBJECT_GRAPH_READ, `--git-dir=${gitDir}`, "rev-list", "--objects", tip]
+      : [
+          ...OBJECT_GRAPH_READ,
+          `--git-dir=${gitDir}`,
+          "rev-list",
+          "--objects",
+          "--ignore-missing",
+          tip,
+          "--not",
+          ...subtract,
+        ]
   const lineStream = stream(args, { timeoutMs: bounds.reachableMs, maxLines: bounds.maxReachableOids })
   const sidecar = await asProofDeadline(
     externalSortToSidecar(reachableOidLines(lineStream, gitDir, tip, bounds), {
@@ -1097,7 +1115,13 @@ async function independentRefs(
   }
   let independent = new Set(commitRefs.keys())
   if (commitRefs.size > 1) {
-    const reduced = await run([`--git-dir=${gitDir}`, "merge-base", "--independent", ...commitRefs.keys()])
+    const reduced = await run([
+      ...OBJECT_GRAPH_READ,
+      `--git-dir=${gitDir}`,
+      "merge-base",
+      "--independent",
+      ...commitRefs.keys(),
+    ])
     refuseSuccessfulStderr(reduced, `merge-base --independent in witness store ${gitDir}`)
     if (reduced.code !== 0 || reduced.timedOut === true) {
       throw new UnknownError(
@@ -1203,7 +1227,15 @@ async function witnessPresence(
     ...listed.filter((entry) => fetchedNamespace(entry.ref) !== undefined).map((entry) => `^${entry.tip}`),
   ]
   const lineStream = storeStream(
-    [`--git-dir=${gitDir}`, "rev-list", "--objects", "--missing=print", "--no-object-names", "--stdin"],
+    [
+      ...OBJECT_GRAPH_READ,
+      `--git-dir=${gitDir}`,
+      "rev-list",
+      "--objects",
+      "--missing=print",
+      "--no-object-names",
+      "--stdin",
+    ],
     { timeoutMs, maxLines: PRESENCE_MAX_LINES, stdin: `${input.join("\n")}\n` },
   )
   const missing: string[] = []
@@ -1755,7 +1787,15 @@ async function rebaseWitness(
   roots: ReadonlyArray<Readonly<{ store: string; ref: string; tip: string }>>,
   run: GitRun,
 ): Promise<RebaseWitness | undefined> {
-  const names = await run([`--git-dir=${gitDir}`, "show", "--no-color", "--pretty=format:", "--name-only", target.oid])
+  const names = await run([
+    ...OBJECT_GRAPH_READ,
+    `--git-dir=${gitDir}`,
+    "show",
+    "--no-color",
+    "--pretty=format:",
+    "--name-only",
+    target.oid,
+  ])
   refuseSuccessfulStderr(names, `show --name-only ${target.oid} in ${gitDir}`)
   if (names.code !== 0) {
     throw new UnknownError(
@@ -1775,6 +1815,7 @@ async function rebaseWitness(
   try {
     diff = withGitTimeout(PUBLISHED_READ_TIMEOUT_MS, () =>
       tryGit(gitDir, [
+        ...OBJECT_GRAPH_READ,
         `--git-dir=${gitDir}`,
         ...PINNED_DIFF_CONFIG,
         "show",
@@ -1799,7 +1840,7 @@ async function rebaseWitness(
     // The paths only choose candidates. Every candidate is then hashed on its COMPLETE patch, never
     // on the projection onto those paths: a commit that also changed other files is a different
     // patch, and matching it would record a landed twin that never carried this change.
-    const listed = await run([`--git-dir=${storeDir}`, "rev-list", root.tip, "--", ...paths])
+    const listed = await run([...OBJECT_GRAPH_READ, `--git-dir=${storeDir}`, "rev-list", root.tip, "--", ...paths])
     refuseSuccessfulStderr(listed, `rev-list ${root.tip} in ${storeDir}`)
     if (listed.code !== 0) {
       throw new UnknownError(`published ${root.ref} history in ${storeDir} could not be read (${listed.stderr.trim()})`)
@@ -1815,6 +1856,7 @@ async function rebaseWitness(
     }
     if (candidates.length === 0) continue
     const complete = await run([
+      ...OBJECT_GRAPH_READ,
       `--git-dir=${storeDir}`,
       ...PINNED_DIFF_CONFIG,
       "show",
@@ -1968,7 +2010,10 @@ async function headsAreAncestors(
   }
   // 37792 (@cto 78e96f64 part 2): the tip must exist in the store that claims it before any ancestry runs; a mirror
   // that never fetched its own published tip is not a witness for it.
-  const inStore = await run([`--git-dir=${storeGitDir}`, "cat-file", "-e", `${tip}^{commit}`], budget())
+  const inStore = await run(
+    [...OBJECT_GRAPH_READ, `--git-dir=${storeGitDir}`, "cat-file", "-e", `${tip}^{commit}`],
+    budget(),
+  )
   if (inStore.code !== 0 || inStore.stderr.trim() !== "") {
     return {
       status: "unknown",
@@ -1979,7 +2024,10 @@ async function headsAreAncestors(
     // The exact retained head is established in the copy that holds it; a copy that cannot read its own head refuses.
     // `rev-parse --verify --quiet` separates "absent" (exit 1, no output) from an unreadable store, which `cat-file -e`
     // cannot: a missing object there exits 128 with stderr, which would read as a store failure.
-    const inCopy = await run([`--git-dir=${gitDir}`, "rev-parse", "--verify", "--quiet", `${head}^{commit}`], budget())
+    const inCopy = await run(
+      [...OBJECT_GRAPH_READ, `--git-dir=${gitDir}`, "rev-parse", "--verify", "--quiet", `${head}^{commit}`],
+      budget(),
+    )
     if (inCopy.code !== 0 || inCopy.stdout.trim() === "" || inCopy.stderr.trim() !== "") {
       return {
         status: "unknown",
@@ -1989,7 +2037,7 @@ async function headsAreAncestors(
     // Ancestry is asked in the witness store, so the head must be readable there. Cleanly absent means this store
     // simply does not hold the head: reachability cannot certify it, the witness and patch proofs still decide.
     const inWitness = await run(
-      [`--git-dir=${storeGitDir}`, "rev-parse", "--verify", "--quiet", `${head}^{commit}`],
+      [...OBJECT_GRAPH_READ, `--git-dir=${storeGitDir}`, "rev-parse", "--verify", "--quiet", `${head}^{commit}`],
       budget(),
     )
     if (inWitness.code === 1 && inWitness.stderr.trim() === "") return { status: "ahead" }
@@ -1999,7 +2047,10 @@ async function headsAreAncestors(
         detail: `component head ${head} of retained copy ${gitDir} in witness store ${storeGitDir} answered ${String(inWitness.code)} (${inWitness.stderr.trim() || "no output"}); an unreadable head is retained, never proven`,
       }
     }
-    const answer = await run([`--git-dir=${storeGitDir}`, "merge-base", "--is-ancestor", head, tip], budget())
+    const answer = await run(
+      [...OBJECT_GRAPH_READ, `--git-dir=${storeGitDir}`, "merge-base", "--is-ancestor", head, tip],
+      budget(),
+    )
     if (answer.stderr.trim() !== "" || (answer.code !== 0 && answer.code !== 1)) {
       return {
         status: "unknown",
@@ -2027,7 +2078,14 @@ async function headsPresentInWitness(
 > {
   const left = remaining()
   const result = await run(
-    [`--git-dir=${storeGitDir}`, "rev-list", "--objects", "--missing=print", ...[...heads].sort()],
+    [
+      ...OBJECT_GRAPH_READ,
+      `--git-dir=${storeGitDir}`,
+      "rev-list",
+      "--objects",
+      "--missing=print",
+      ...[...heads].sort(),
+    ],
     Number.isFinite(left) ? { timeoutMs: left } : {},
   )
   const missing: string[] = []
@@ -2159,7 +2217,10 @@ export async function componentHeads(
     // above, or a read that could not complete, which is refused like an unreadable HEAD.
     // 37854 (@cto turn46): peel the OBSERVED tag object id, never the ref name. A name re-pointed since the
     // enumeration would otherwise peel to a commit this census never listed.
-    const peeled = await storeRun([`--git-dir=${gitDir}`, "rev-parse", "--verify", `${tip}^{commit}`], timing())
+    const peeled = await storeRun(
+      [...OBJECT_GRAPH_READ, `--git-dir=${gitDir}`, "rev-parse", "--verify", `${tip}^{commit}`],
+      timing(),
+    )
     remaining()
     const peeledTip = peeled.stdout.trim()
     if (peeled.code === 0 && peeled.stderr.trim() === "" && /^[0-9a-f]{40,64}$/u.test(peeledTip)) {
@@ -2374,7 +2435,7 @@ export async function proveRemoteRedundancy(
       // The observed tag OBJECT id is peeled, never the ref name: a name re-pointed since the listing would otherwise
       // peel to a commit this proof never read.
       const peeled = await storeRun(
-        [`--git-dir=${gitDir}`, "rev-parse", "--verify", "--quiet", `${row.oid}^{commit}`],
+        [...OBJECT_GRAPH_READ, `--git-dir=${gitDir}`, "rev-parse", "--verify", "--quiet", `${row.oid}^{commit}`],
         budget(),
       )
       const peeledTip = peeled.stdout.trim()
@@ -2437,7 +2498,7 @@ export async function proveRemoteRedundancy(
     for (let index = 0; index < candidates.length; index += PRESENCE_CHUNK) {
       const chunk = candidates.slice(index, index + PRESENCE_CHUNK)
       const listed = await storeRun(
-        [`--git-dir=${gitDir}`, "rev-list", "--no-walk=unsorted", "--ignore-missing", ...chunk],
+        [...OBJECT_GRAPH_READ, `--git-dir=${gitDir}`, "rev-list", "--no-walk=unsorted", "--ignore-missing", ...chunk],
         budget(),
       )
       if (listed.stderr.trim() !== "" || listed.code !== 0) {
@@ -2459,7 +2520,10 @@ export async function proveRemoteRedundancy(
     if (ref.startsWith("refs/tags/")) {
       const known = tagCarried.get(candidateTip)
       if (known !== undefined) return known
-      const present = await storeRun([`--git-dir=${gitDir}`, "cat-file", "-e", `${candidateTip}^{commit}`], budget())
+      const present = await storeRun(
+        [...OBJECT_GRAPH_READ, `--git-dir=${gitDir}`, "cat-file", "-e", `${candidateTip}^{commit}`],
+        budget(),
+      )
       const answer = present.code === 0 && present.stderr.trim() === ""
       tagCarried.set(candidateTip, answer)
       return answer
@@ -2488,6 +2552,7 @@ export async function proveRemoteRedundancy(
           const chunk = carried.slice(index, index + ANCESTRY_WALK_CHUNK)
           const anyProof = await storeRun(
             [
+              ...OBJECT_GRAPH_READ,
               `--git-dir=${gitDir}`,
               "rev-list",
               "--max-count=1",
@@ -2508,7 +2573,7 @@ export async function proveRemoteRedundancy(
         if (proving !== undefined) {
           for (const [candidateRef, candidateTip] of proving) {
             const answer = await storeRun(
-              [`--git-dir=${gitDir}`, "merge-base", "--is-ancestor", tip, candidateTip],
+              [...OBJECT_GRAPH_READ, `--git-dir=${gitDir}`, "merge-base", "--is-ancestor", tip, candidateTip],
               budget(),
             )
             if (answer.stderr.trim() === "" && answer.code === 0) {
@@ -3400,9 +3465,12 @@ async function commitRoots(
   }
   let tips = [...commits]
   if (commits.length > 1) {
-    const reduced = await run([`--git-dir=${gitDir}`, "merge-base", "--independent", ...commits], {
-      timeoutMs: LOSS_GIT_TIMEOUT_MS,
-    })
+    const reduced = await run(
+      [...OBJECT_GRAPH_READ, `--git-dir=${gitDir}`, "merge-base", "--independent", ...commits],
+      {
+        timeoutMs: LOSS_GIT_TIMEOUT_MS,
+      },
+    )
     if (reduced.code !== 0 || reduced.timedOut === true || reduced.stderr.trim() !== "") {
       return {
         unknown: `merge-base --independent in ${gitDir} did not complete cleanly (exit ${String(reduced.code)}): ${reduced.stderr.trim()}`,
@@ -3413,9 +3481,12 @@ async function commitRoots(
     const stray = tips.find((tip) => !HEX40.test(tip) || !known.has(tip))
     if (stray !== undefined) return { unknown: `merge-base --independent in ${gitDir} answered ${stray.slice(0, 80)}` }
   }
-  const described = await run([`--git-dir=${gitDir}`, "log", "--no-walk=unsorted", "--format=%H%x09%s", ...tips], {
-    timeoutMs: LOSS_GIT_TIMEOUT_MS,
-  })
+  const described = await run(
+    [...OBJECT_GRAPH_READ, `--git-dir=${gitDir}`, "log", "--no-walk=unsorted", "--format=%H%x09%s", ...tips],
+    {
+      timeoutMs: LOSS_GIT_TIMEOUT_MS,
+    },
+  )
   if (described.code !== 0 || described.timedOut === true || described.stderr.trim() !== "") {
     return {
       unknown: `log of the commit roots in ${gitDir} did not complete cleanly (exit ${String(described.code)}): ${described.stderr.trim()}`,

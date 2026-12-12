@@ -316,6 +316,95 @@ describe("retention custody scan — gate 5 (#27443(b))", () => {
     expect(scan.missing).toEqual([])
   })
 
+  // 44733: the commit-graph is a cache. A split chain that lost an older layer, or one whose layer is corrupt, makes
+  // rev-list, merge-base and the `^{commit}` peels exit 0 with the damage on stderr; every stderr-refusing read then
+  // held the store, and four stores stayed protected on the 2026-12-12 run for an unrelated cache. The damaged store
+  // must give a clean copy's object coverage, with both the merge-base reduction and the streamed rev-list exercised
+  // through the production adapter.
+  function graphDamagedStore(prefix: string): { root: string; main: string; side: string; atRisk: string[] } {
+    const store = repoWithCommit(prefix)
+    git(store.root, ["commit-graph", "write", "--reachable", "--split=no-merge"])
+    for (let index = 0; index < 3; index += 1) {
+      writeFileSync(join(store.root, `main-${index}.txt`), `main ${index}\n`)
+      git(store.root, ["add", "."])
+      git(store.root, ["commit", "-q", "-m", `main ${index}`])
+      git(store.root, ["commit-graph", "write", "--reachable", "--split=no-merge"])
+    }
+    git(store.root, ["checkout", "-q", "-b", "side", store.head])
+    writeFileSync(join(store.root, "side.txt"), "side\n")
+    git(store.root, ["add", "."])
+    git(store.root, ["commit", "-q", "-m", "side"])
+    git(store.root, ["commit-graph", "write", "--reachable", "--split=no-merge"])
+    git(store.root, ["checkout", "-q", "main"])
+    const atRisk = git(store.root, ["rev-list", "--objects", "--all"])
+      .split("\n")
+      .map((line) => line.slice(0, 40))
+    return {
+      root: store.root,
+      main: git(store.root, ["rev-parse", "refs/heads/main"]),
+      side: git(store.root, ["rev-parse", "refs/heads/side"]),
+      atRisk,
+    }
+  }
+
+  function damageCommitGraph(root: string, damage: "missing split layer" | "corrupt layer"): void {
+    const dir = join(root, ".git", "objects", "info", "commit-graphs")
+    const chain = readFileSync(join(dir, "commit-graph-chain"), "utf8")
+      .split("\n")
+      .filter((line) => line !== "")
+    expect(chain.length).toBeGreaterThanOrEqual(2)
+    const older = join(dir, `graph-${chain[0]}.graph`)
+    if (damage === "missing split layer") {
+      rmSync(older)
+      return
+    }
+    chmodSync(older, 0o644)
+    writeFileSync(older, "not a commit graph")
+  }
+
+  test.each(["missing split layer", "corrupt layer"] as const)(
+    "a witness whose commit-graph has a %s keeps a clean copy's object coverage",
+    async (damage) => {
+      const fixture = graphDamagedStore("git-super-custody-graph-")
+      const component = await componentOf(
+        fixture.atRisk,
+        tmp("git-super-custody-graph-sidecars-"),
+        "ref refs/heads/main",
+      )
+      const seen = new Set<string>()
+      const run: GitRun = (args, options) => {
+        if (args.includes("merge-base")) seen.add("merge-base")
+        return defaultGitRun(args, options)
+      }
+      const stream: GitStreamFactory = (args, options) => {
+        if (args.includes("--stdin") && args.includes("--missing=print")) seen.add("streamed rev-list")
+        return defaultGitStream(args, options)
+      }
+      const stores = [join(fixture.root, ".git", "objects")]
+      const scanAt = (prefix: string): Promise<CustodyScan> =>
+        scanCustody(fixture.root, [component], stores, [], { sidecarDir: tmp(prefix), run, stream })
+      const clean = await scanAt("git-super-custody-graph-clean-")
+      expect(clean.status, clean.detail).toBe("pass")
+      expect(seen).toEqual(new Set(["merge-base", "streamed rev-list"]))
+      const witnessCoverage = await sidecarText(clean, "witness")
+      expect(witnessCoverage.length).toBeGreaterThan(0)
+      damageCommitGraph(fixture.root, damage)
+      // Non-vacuous: the damage must make the real command exit 0 while writing the cache failure to stderr.
+      const damaged = spawnSync("git", ["rev-list", "--objects", "HEAD"], {
+        cwd: fixture.root,
+        encoding: "utf8",
+        env: environment,
+      })
+      expect(damaged.status).toBe(0)
+      expect(damaged.stderr).not.toBe("")
+      const scan = await scanAt("git-super-custody-graph-damaged-")
+      expect(scan.status, scan.detail).toBe("pass")
+      expect(scan.witnessCount).toBe(clean.witnessCount)
+      expect(await sidecarText(scan, "witness")).toEqual(witnessCoverage)
+      expect(scan.missing).toEqual(clean.missing)
+    },
+  )
+
   test("complete-commit witness policy uses the actual component Git directory and exact target/pin refs", async () => {
     const store = repoWithCommit("git-super-custody-policy-")
     const unrelatedRoot = tmp("git-super-custody-policy-root-")
