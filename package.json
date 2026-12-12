@@ -38,6 +38,7 @@
     "./worktree": "./src/worktree.ts",
     "./worktree-home": "./src/worktree-home.ts",
     "./archive-ref": "./src/archive-ref.ts",
+    "./ref-delete-requests": "./src/ref-delete-requests.ts",
     "./merge-base": "./src/merge-base.ts",
     "./diff": "./src/diff.ts",
     "./git": "./src/git.ts"
@@ -132,6 +133,10 @@
         "types": "./dist/archive-ref.d.ts",
         "import": "./dist/archive-ref.js"
       },
+      "./ref-delete-requests": {
+        "types": "./dist/ref-delete-requests.d.ts",
+        "import": "./dist/ref-delete-requests.js"
+      },
       "./merge-base": {
         "types": "./dist/merge-base.d.ts",
         "import": "./dist/merge-base.js"
@@ -202,6 +207,7 @@
       "src/worktree.ts",
       "src/worktree-home.ts",
       "src/archive-ref.ts",
+      "src/ref-delete-requests.ts",
       "src/merge-base.ts",
       "src/diff.ts",
       "src/git.ts"

@@ -73,6 +73,7 @@ import {
 export { componentHeads }
 import { alternateEntries, alternatesLineage } from "./alternates.ts"
 import { createProgressReporter } from "./progress.ts"
+import { fileRefDeleteRequest, packedRefsLockRefusal, type RefDeleteEnvLink } from "./ref-delete-requests.ts"
 import { shellQuote } from "./shell-command.ts"
 import { materializeSubmodulesWithProcess } from "./submodules.ts"
 import type { SuperStatusResult } from "./status.ts"
@@ -3247,6 +3248,9 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
      * An optional verify line refuses unless that ref still holds that oid in the same transaction.
      * Callers own eligibility, attribution and journal policy. This never removes a worktree or remote ref.
      * beforeRemove rechecks caller authority under the acquired lock; throwing preserves the branch.
+     * With `deferral`, a delete git refuses only because it cannot create the common dir's `packed-refs.lock` (a
+     * sandbox that keeps that directory read-only, or a held lock) is filed as a ref-delete request and reported
+     * `queued`: the branch still exists, and a trusted drainer decides. Every other failure still throws.
      */
     async removeBranch(
       input: Readonly<{
@@ -3256,9 +3260,10 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         beforeRemove?: () => Promise<void>
         /** Preserve this exact attached checkout while retiring its branch; compensate on refusal. */
         retainedCheckout?: string
+        deferral?: Readonly<{ requester: string; reason: string; env: RefDeleteEnvLink }>
       }>,
-    ): Promise<void> {
-      await mutate(`retire branch ${input.branch}`, async () => {
+    ): Promise<RemoveBranchOutcome> {
+      return mutate(`retire branch ${input.branch}`, async (): Promise<RemoveBranchOutcome> => {
         const { branch, tip, verify } = input
         if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(tip)) {
           throw new Error(`branch ${branch}: expected a full SHA1 or SHA256 tip, got ${JSON.stringify(tip)}`)
@@ -3294,14 +3299,31 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             )
           }
           const verifyLine = verify === undefined ? "" : `verify ${verify.ref} ${verify.oid}\n`
-          await git.run(
+          const deleted = await git.run(
             repo,
             ["-c", "core.fsync=loose-object,reference", "-c", "core.fsyncMethod=fsync", "update-ref", "--stdin"],
-            false,
+            true,
             timeouts.operation,
             // no-deref is per-command: keep verify unchanged and fence a ref rebound after the symbolic check.
             { stdin: `start\n${verifyLine}option no-deref\ndelete ${ref} ${tip}\nprepare\ncommit\n` },
           )
+          if (deleted.code === 0) return { kind: "removed" }
+          const store = dirname(await mutationLock())
+          const lock = input.deferral === undefined ? undefined : packedRefsLockRefusal(deleted.stderr, store)
+          if (input.deferral === undefined || lock === undefined) {
+            throw new Error(
+              deleted.stderr.trim() || deleted.stdout.trim() || `git update-ref --stdin exited ${deleted.code}`,
+            )
+          }
+          const filed = fileRefDeleteRequest({
+            ref,
+            tip,
+            store,
+            requester: input.deferral.requester,
+            reason: input.deferral.reason,
+            env: input.deferral.env,
+          })
+          return { kind: "queued", request: filed.file, lock, alreadyStood: filed.alreadyStood }
         } catch (cause) {
           if (detached && input.retainedCheckout !== undefined) {
             try {
@@ -3635,6 +3657,11 @@ async function listWorktrees(git: Git, repo: string): Promise<RegisteredWorktree
   const listed = await git.run(repo, ["worktree", "list", "--porcelain", "-z"])
   return parseRegisteredWorktrees(listed.stdout)
 }
+
+/** `queued`: the delete is filed at `request` for a trusted drainer, and the branch still exists. */
+export type RemoveBranchOutcome =
+  | Readonly<{ kind: "removed" }>
+  | Readonly<{ kind: "queued"; request: string; lock: string; alreadyStood: boolean }>
 
 export type GitWorktreeStore = Awaited<ReturnType<typeof createGitWorktreeStore>>
 
