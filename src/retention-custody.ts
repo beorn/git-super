@@ -2335,13 +2335,14 @@ async function liveRemoteSnapshot(
   run: GitRun,
   budget: () => Readonly<{ timeoutMs?: number }>,
   clock: () => number,
+  wallClock: () => number,
 ): Promise<RemoteSnapshot> {
   const key = remoteUrlIdentity(gitDir, remote)
   const cached = scope?.remoteSnapshots.get(key)
   if (cached !== undefined) return cached
   const pending = scope?.remoteReads.get(key)
   if (pending !== undefined) return pending
-  const read = readRemoteSnapshot(gitDir, remote, run, budget, clock)
+  const read = readRemoteSnapshot(gitDir, remote, run, budget, clock, wallClock)
   scope?.remoteReads.set(key, read)
   try {
     const snapshot = await read
@@ -2358,6 +2359,7 @@ async function readRemoteSnapshot(
   run: GitRun,
   budget: () => Readonly<{ timeoutMs?: number }>,
   clock: () => number,
+  wallClock: () => number,
 ): Promise<RemoteSnapshot> {
   const startedAt = clock()
   const listed = await run([`--git-dir=${gitDir}`, "ls-remote", "--refs", remote], budget())
@@ -2384,7 +2386,8 @@ async function readRemoteSnapshot(
     }
     snapshot =
       invalid === undefined
-        ? { status: "read", takenAt: new Date(clock()).toISOString(), readMs, refs }
+        ? // #44725: record real wall time for the observation timestamp; keep elapsed readMs and deadlines on monotonic `clock`.
+          { status: "read", takenAt: new Date(wallClock()).toISOString(), readMs, refs }
         : {
             status: "failed",
             detail: `ls-remote ${remote} answered an invalid or duplicate ref ${JSON.stringify(invalid.slice(0, 120))}`,
@@ -2412,10 +2415,13 @@ export async function proveRemoteRedundancy(
     observations: RefObservations
     scope?: CustodyRunScope | undefined
     clock?: (() => number) | undefined
+    /** #44725: wall clock for `snapshotAt`; defaults to `Date.now` while `clock` stays monotonic for elapsed time. */
+    wallClock?: (() => number) | undefined
   }>,
 ): Promise<RemoteRedundancyOutcome> {
   const { copyRoot, component, run, remaining, observations } = args
   const clock = args.clock ?? Date.now
+  const wallClock = args.wallClock ?? Date.now
   const budget = (): Readonly<{ timeoutMs?: number }> => {
     const left = remaining()
     return Number.isFinite(left) ? { timeoutMs: Math.max(1, left) } : {}
@@ -2499,7 +2505,7 @@ export async function proveRemoteRedundancy(
   } catch (error) {
     return unproven(`${label}: ${error instanceof Error ? error.message : String(error)}`)
   }
-  const snapshot = await liveRemoteSnapshot(args.scope, gitDir, remote, storeRun, budget, clock)
+  const snapshot = await liveRemoteSnapshot(args.scope, gitDir, remote, storeRun, budget, clock, wallClock)
   if (snapshot.status !== "read") return unproven(`${label}: ${snapshot.detail}`)
   const advertised = [...snapshot.refs].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
   // The default branch is where a published tip is most likely to be found, so it is asked first.

@@ -537,7 +537,8 @@ export const REDUNDANCY_READ_CONCURRENCY = 8
 export async function redundancyCensus(
   copyRoot: string,
   components: readonly ComponentIdentity[],
-  options: Pick<RetentionVerifyOptions, "gitRun" | "deadline" | "monotonic" | "custodyRunScope">,
+  options: Pick<RetentionVerifyOptions, "gitRun" | "deadline" | "monotonic" | "custodyRunScope"> &
+    Readonly<{ wallClock?: () => number }>,
   refObservations: RefObservations,
 ): Promise<
   | Readonly<{
@@ -564,6 +565,7 @@ export async function redundancyCensus(
       observations: refObservations,
       ...(options.custodyRunScope === undefined ? {} : { scope: options.custodyRunScope }),
       clock,
+      ...(options.wallClock === undefined ? {} : { wallClock: options.wallClock }),
     }),
   )
   const proofs: Array<Readonly<{ component: string; proof: RemoteRedundancyProof }>> = []
@@ -1418,7 +1420,12 @@ async function evaluateRetainedEntry(
       ? ({ status: "unproven", detail: "a discard disposition was supplied, so the witness walk decides" } as const)
       : options.remoteRedundancy === false
         ? ({ status: "unproven", detail: "the caller forced the witness walk" } as const)
-        : await redundancyCensus(expectedCopyRoot, contents.components, options, refObservations)
+        : await redundancyCensus(
+            expectedCopyRoot,
+            contents.components,
+            options.clock === undefined ? options : { ...options, wallClock: () => (options.clock as Date).getTime() },
+            refObservations,
+          )
   const redundancyNote =
     redundantCustody.status === "redundant"
       ? ""

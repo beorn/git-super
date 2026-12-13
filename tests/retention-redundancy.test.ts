@@ -74,7 +74,14 @@ function componentAt(gitDir: string, component = "vendor/dep"): ComponentContent
 
 function prove(
   store: string,
-  options: Readonly<{ run?: GitRun; observations?: RefObservations; scope?: CustodyRunScope }> = {},
+  options: Readonly<{
+    run?: GitRun
+    observations?: RefObservations
+    scope?: CustodyRunScope
+    clock?: () => number
+    wallClock?: () => number
+    remaining?: () => number
+  }> = {},
 ) {
   // The census reads the component's GIT DIRECTORY, exactly as the live census adapter supplies it.
   const gitDir = join(store, ".git")
@@ -82,10 +89,11 @@ function prove(
     copyRoot: store,
     component: componentAt(gitDir),
     run: options.run ?? defaultGitRun,
-    remaining: () => Number.POSITIVE_INFINITY,
+    remaining: options.remaining ?? (() => Number.POSITIVE_INFINITY),
     observations: options.observations ?? new Map(),
     ...(options.scope === undefined ? {} : { scope: options.scope }),
-    clock: () => Date.parse("2026-11-23T00:00:00.000Z"),
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
+    wallClock: options.wallClock ?? (() => Date.parse("2026-11-23T00:00:00.000Z")),
   })
 }
 
@@ -360,5 +368,105 @@ describe("redundancy census across an entry's components (#42533)", () => {
     expect(outcome.detail).toContain("vendor/dep-2")
     expect(outcome.detail).toContain("remote hung up")
     expect(state.inFlight).toBe(0)
+  })
+})
+
+describe("remote proof observation clock split (#44725)", () => {
+  it("records real wall observation time in a successful proof even with a short monotonic uptime", async () => {
+    const fixture = storeFor("clock-split-pass")
+    const before = Date.now()
+    // Short process uptime (421 s, as performance.now() returns in retention-batch), never Unix epoch 1970.
+    const outcome = await redundancyCensus(
+      fixture.root,
+      [componentAt(join(fixture.store, ".git"))],
+      { monotonic: () => 421_415 },
+      new Map(),
+    )
+    const after = Date.now()
+    expect(outcome.status, JSON.stringify(outcome)).toBe("redundant")
+    if (outcome.status !== "redundant") return
+    const observedMs = Date.parse(outcome.proofs[0]!.proof.snapshotAt)
+    expect(observedMs).toBeGreaterThanOrEqual(before - 1000)
+    expect(observedMs).toBeLessThanOrEqual(after + 1000)
+    expect(outcome.proofs[0]!.proof.snapshotAt).not.toMatch(/^1970-/u)
+    expect(outcome.detail).toContain(outcome.proofs[0]!.proof.snapshotAt)
+  })
+
+  it("dates an unproven tip with real wall time while leaving the witness-walk fallback intact", async () => {
+    const fixture = storeFor("clock-split-unproven")
+    writeFileSync(join(fixture.store, "local.ts"), "export const local = 1\n")
+    git(fixture.store, ["add", "local.ts"])
+    git(fixture.store, ["commit", "-q", "-m", "local only"])
+    const before = Date.now()
+    const outcome = await redundancyCensus(
+      fixture.root,
+      [componentAt(join(fixture.store, ".git"))],
+      { monotonic: () => 421_415 },
+      new Map(),
+    )
+    const after = Date.now()
+    expect(outcome.status).toBe("unproven")
+    if (outcome.status !== "unproven") return
+    expect(outcome.detail).toContain("reachable from none")
+    const match = /advertised at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)/u.exec(outcome.detail)
+    expect(match?.[1], outcome.detail).toBeDefined()
+    const observedMs = Date.parse(match![1]!)
+    expect(observedMs).toBeGreaterThanOrEqual(before - 1000)
+    expect(observedMs).toBeLessThanOrEqual(after + 1000)
+  })
+
+  it("keeps the original observation time when reusing a cached snapshot while elapsed time and deadline stay monotonic", async () => {
+    const fixture = storeFor("clock-split-reuse")
+    const scope = new CustodyRunScope(join(fixture.root, "fragments"))
+    const monotonicTicks = [100, 145, 500, 520]
+    let monoIndex = 0
+    const monotonic = (): number => monotonicTicks[Math.min(monoIndex++, monotonicTicks.length - 1)]!
+    const t1 = "2026-12-13T15:00:00.000Z"
+    const t2 = "2026-12-13T16:30:00.000Z"
+    let wallMs = Date.parse(t1)
+    let lsRemoteCalls = 0
+    let observedTimeoutMs: number | undefined
+    const run: GitRun = (args, options) => {
+      if (args.includes("ls-remote")) {
+        lsRemoteCalls += 1
+        observedTimeoutMs = options?.timeoutMs
+      }
+      return defaultGitRun(args, options)
+    }
+    // Deadline 600 is in the monotonic domain (remaining = 600 - 100 = 500), never Date.now().
+    const first = await proveRemoteRedundancy({
+      copyRoot: fixture.store,
+      component: componentAt(join(fixture.store, ".git")),
+      run,
+      remaining: () => 600 - 100,
+      observations: new Map(),
+      scope,
+      clock: monotonic,
+      wallClock: () => wallMs,
+    })
+    expect(first.status).toBe("redundant")
+    if (first.status !== "redundant") return
+    expect(first.proof.snapshotAt).toBe(t1)
+    expect(first.proof.snapshotMs).toBe(45)
+    expect(observedTimeoutMs).toBe(500)
+    expect(lsRemoteCalls).toBe(1)
+
+    // Advance wall clock by 90 min; reusing the cached snapshot keeps t1 and does not re-run ls-remote.
+    wallMs = Date.parse(t2)
+    const second = await proveRemoteRedundancy({
+      copyRoot: fixture.store,
+      component: componentAt(join(fixture.store, ".git")),
+      run,
+      remaining: () => 600 - 500,
+      observations: new Map(),
+      scope,
+      clock: monotonic,
+      wallClock: () => wallMs,
+    })
+    expect(second.status).toBe("redundant")
+    if (second.status !== "redundant") return
+    expect(second.proof.snapshotAt).toBe(t1)
+    expect(second.proof.snapshotMs).toBe(45)
+    expect(lsRemoteCalls).toBe(1)
   })
 })
