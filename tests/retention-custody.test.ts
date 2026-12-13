@@ -3006,10 +3006,11 @@ describe("42533: the witness walk stops once every at-risk object has appeared",
     expect(eager.detail).toContain("is not a Git object directory")
   })
 
-  test("a store that vanished before the walk still asks the caller to rescan", async () => {
+  // #44485 (@cto e22aae8c): a witness store gone by filesystem ENOENT (before or during the walk) is dropped by name
+  // and recorded with its path + "vanished"; dropping a witness can only keep more entries, matching pre-#42533 ENOENT
+  // handling (@cto 35062-vanished-witness-go-0445). Any non-ENOENT error (such as EACCES) stays fatal.
+  test("a witness store gone by ENOENT before the walk is dropped by name and the run finishes", async () => {
     const fixture = threeStores("git-super-custody-vanished-")
-    // Ranks before every fixture store and was never created: the read names it as vanished at read, which is what
-    // makes the caller rescan the estate. A silent non-witness would free the entry on a stale inventory.
     const gone = join(tmp("aaa-git-super-custody-vanished-"), "gone", ".git", "objects")
     const sidecarDir = tmp("git-super-custody-vanished-sidecars-")
     const component = await componentOf([fixture.source.head], sidecarDir, "owned", {
@@ -3020,7 +3021,94 @@ describe("42533: the witness walk stops once every at-risk object has appeared",
       witnessWalk: "until-covered",
       witnessStoresAreCanonical: true,
     })
-    expect(result.status).toBe("unknown")
-    expect(result.vanishedAtRead).toEqual([dirname(gone)])
+    expect(result.status, result.detail).toBe("pass")
+    expect(result.vanishedAtRead).toBeUndefined()
+    expect(result.detail).toContain(`${gone} (vanished)`)
   })
+
+  test.each(["another witness survives", "only witness vanishes"])(
+    "a witness store deleted mid-walk is dropped by name and the run finishes (%s)",
+    async (mode) => {
+      const fixture = threeStores("git-super-custody-midwalk-vanish-")
+      const sidecarDir = tmp("git-super-custody-midwalk-vanish-sidecars-")
+      const component = await componentOf([fixture.source.head], sidecarDir, "owned", {
+        [fixture.source.head]: "commit",
+      })
+      const targetStore = fixture.stores[0] as string
+      const targetGitDir = dirname(targetStore)
+      const witnessList = mode === "another witness survives" ? fixture.stores : [targetStore]
+      let deleted = false
+      const deleteOnFormat: GitRun = (args, options) => {
+        const gitDir = args.find((arg) => arg.startsWith("--git-dir="))?.slice("--git-dir=".length) ?? ""
+        if (!deleted && args.includes("--show-object-format") && gitDir === targetGitDir) {
+          deleted = true
+          // raw-delete-allow: simulates another seat deleting its own worktree gitdir mid-walk.
+          rmSync(targetGitDir, { recursive: true, force: true })
+        }
+        return defaultGitRun(args, options)
+      }
+      const result = await scanCustody(fixture.source.root, [component], witnessList, [], {
+        sidecarDir,
+        run: deleteOnFormat,
+        witnessWalk: "until-covered",
+        witnessStoresAreCanonical: true,
+      })
+      expect(deleted).toBe(true)
+      expect(result.vanishedAtRead).toBeUndefined()
+      expect(result.detail).toContain(`${targetStore} (vanished)`)
+      expect(result.witnesses.map((witness) => witness.store)).not.toContain(targetStore)
+      if (mode === "another witness survives") {
+        expect(result.status, result.detail).toBe("pass")
+      } else {
+        expect(result.status, result.detail).toBe("blocked")
+        expect(result.missing).toEqual([expect.objectContaining({ oid: fixture.source.head })])
+      }
+    },
+  )
+
+  test.each(["before readWitnessStore", "before objectFormat"])(
+    "an unreadable (EACCES) witness store stays fatal, never dropped as vanished (%s)",
+    async (phase) => {
+      const fixture = threeStores("git-super-custody-eacces-")
+      const sidecarDir = tmp("git-super-custody-eacces-sidecars-")
+      const component = await componentOf([fixture.source.head], sidecarDir, "owned", {
+        [fixture.source.head]: "commit",
+      })
+      const lockedStore = fixture.stores[0] as string
+      const lockedGitDir = dirname(lockedStore)
+      let locked = false
+      const run: GitRun = (args, options) => {
+        const gitDir = args.find((arg) => arg.startsWith("--git-dir="))?.slice("--git-dir=".length) ?? ""
+        if (
+          phase === "before objectFormat" &&
+          !locked &&
+          args.includes("--show-object-format") &&
+          gitDir === lockedGitDir
+        ) {
+          locked = true
+          chmodSync(lockedGitDir, 0o000)
+        }
+        return defaultGitRun(args, options)
+      }
+      if (phase === "before readWitnessStore") {
+        locked = true
+        chmodSync(lockedGitDir, 0o000)
+      }
+      try {
+        const result = await scanCustody(fixture.source.root, [component], fixture.stores, [], {
+          sidecarDir,
+          run,
+          witnessWalk: "until-covered",
+          witnessStoresAreCanonical: true,
+        })
+        expect(locked).toBe(true)
+        expect(result.status, result.detail).toBe("unknown")
+        expect(result.vanishedAtRead).toBeUndefined()
+        expect(result.detail).toContain(lockedGitDir)
+        expect(result.detail).not.toContain("(vanished)")
+      } finally {
+        chmodSync(lockedGitDir, 0o755)
+      }
+    },
+  )
 })

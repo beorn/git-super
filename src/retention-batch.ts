@@ -1058,7 +1058,9 @@ export async function retireRetainedBatch(
   // estateDelta under the lease stays the final authority for it before any deletion.
   const vanishRounds: string[][] = []
   let passScan = scan
-  // A shared report keeps a vanished input unknown. The fresh apply pass can re-inventory, as can a standalone batch.
+  // A shared report keeps a vanished input unknown (#39402: avoids full-estate rescans on a shared report; intentionally
+  // not widened in #44485 / @cto e22aae8c, where ENOENT witness stores are dropped by name in readWitnessStore). The
+  // fresh apply pass can re-inventory, as can a standalone batch.
   for (let round = 1; (apply || reportEstate === undefined) && round <= 3; round += 1) {
     const hit = entries.filter((entry) => {
       const proof = preliminary.get(entry)

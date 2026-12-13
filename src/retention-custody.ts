@@ -263,6 +263,8 @@ interface BuiltWitnessIndex {
    * excluded as witnesses and named with their diagnostic; any head or object only they held stays unproven.
    */
   readonly corrupt: readonly string[]
+  /** #44485 (@cto e22aae8c): witness stores gone by filesystem ENOENT at read time, dropped by name. */
+  readonly vanished: readonly string[]
   readonly index: SidecarRef
 }
 
@@ -860,20 +862,33 @@ function alternateClosure(
   return { status: "ok", stores }
 }
 
+/** True only when `lstatSync` proves the path absent by ENOENT/ENOTDIR; EACCES and other errors return false. */
+function isPathAbsentEnoent(path: string): boolean {
+  try {
+    lstatSync(path)
+    return false
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    return code === "ENOENT" || code === "ENOTDIR"
+  }
+}
+
 async function objectFormat(
   gitDir: string,
   run: GitRun,
-): Promise<{ status: "ok"; format: string } | { status: "unknown"; detail: string; vanished?: string }> {
+): Promise<
+  { status: "ok"; format: string } | { status: "unknown"; detail: string; vanished?: string; dirVanished?: true }
+> {
   const result = await run([`--git-dir=${gitDir}`, "rev-parse", "--show-object-format"])
   refuseSuccessfulStderr(result, `rev-parse --show-object-format in ${gitDir}`)
   if (result.code !== 0) {
     const detail = `rev-parse --show-object-format failed in ${gitDir}: ${result.stderr.trim()}`
-    // 34127 (@cto 536e2c15, @dev/6 15090410 peer read): the inventory listed this store and it is gone now. That is a
-    // moving estate, not a verdict. Decided from the filesystem ALONE: git prints "not a git repository" just as
-    // readily for a store that still exists and is unreadable (objects/ chmod 000, refs/ missing, corrupt HEAD), and
-    // calling that vanished would pay three rescans and then label a real proof failure "the estate vanished under it".
-    const vanished = !existsSync(gitDir) || !existsSync(join(gitDir, "HEAD"))
-    return vanished ? { status: "unknown", detail, vanished: gitDir } : { status: "unknown", detail }
+    // 34127 (@cto 536e2c15, @dev/6 15090410 peer read), #44485 (@cto e22aae8c): decided from lstatSync error codes
+    // alone — never existsSync, which swallows EACCES as false. An unreadable (chmod 000) store is never vanished.
+    const dirAbsent = isPathAbsentEnoent(gitDir)
+    if (dirAbsent) return { status: "unknown", detail, vanished: gitDir, dirVanished: true }
+    const headAbsent = isPathAbsentEnoent(join(gitDir, "HEAD"))
+    return headAbsent ? { status: "unknown", detail, vanished: gitDir } : { status: "unknown", detail }
   }
   const format = result.stdout.trim()
   if (format !== "sha1" && format !== "sha256") {
@@ -1154,6 +1169,7 @@ type WitnessStoreRead =
    * 84ff4789): the health read is the unique-object walk (`witnessPresence`), not a whole-store fsck.
    */
   | { readonly kind: "fatal"; readonly error: unknown; readonly fsckMs?: number }
+  | { readonly kind: "vanished"; readonly store: string; readonly gitDir: string }
   | { readonly kind: "corrupt"; readonly gitDir: string; readonly detail: string }
   | { readonly kind: "foreign"; readonly detail: string }
   | { readonly kind: "nonWitness"; readonly gitDir: string }
@@ -1304,6 +1320,10 @@ async function readWitnessStore(
     const storeStream = atStoreStream(stream, gitDir, detached)
     const format = await objectFormat(gitDir, storeRun)
     if (format.status !== "ok") {
+      // #44485 (@cto e22aae8c): a witness store whose directory vanished by filesystem ENOENT contributes no ref,
+      // object or fragment; drop that one store by name instead of failing the walk. Any other error (including
+      // EACCES) stays fatal.
+      if (format.dirVanished === true) return { kind: "vanished", store, gitDir }
       if (format.vanished !== undefined) throw new VanishedStoreError(format.vanished, format.detail)
       throw new UnknownError(format.detail)
     }
@@ -1583,6 +1603,8 @@ async function indexWitnessStoresReported(
   unscoped: readonly string[]
   /** 37792 (@cto 2026-11-22): stores that cannot be read, named with their diagnostic and excluded as witnesses. */
   readonly corrupt: readonly string[]
+  /** #44485 (@cto e22aae8c): witness stores gone by filesystem ENOENT at read time, dropped by name. */
+  readonly vanished: readonly string[]
 }> {
   const records: DurableRefRecord[] = []
   const fsckStores: string[] = []
@@ -1592,6 +1614,7 @@ async function indexWitnessStoresReported(
   const foreign: string[] = []
   const unscoped: string[] = []
   const corrupt: string[] = []
+  const vanished: string[] = []
   const formats = new Map<string, string>()
   const published: Array<Readonly<{ store: string; tip: string; repo: string; remote: string }>> = []
   // 37792 (@cto 8288868d): two independent witness stores are read at once, and only store-local work runs in
@@ -1645,6 +1668,13 @@ async function indexWitnessStoresReported(
       // proofPhases names a real cost instead of 0 for the very phase the deadline landed in.
       if (read.fsckMs !== undefined) phaseStats.witnessFsckMs += read.fsckMs
       throw read.error
+    }
+    if (read.kind === "vanished") {
+      // #44485 (@cto e22aae8c, @cto 35062-vanished-witness-go-0445): a witness store gone by filesystem ENOENT is
+      // dropped by name and recorded; dropping a witness can only keep more entries, never free one wrongly.
+      vanished.push(read.store)
+      startRead(index + readAhead)
+      continue
     }
     if (read.kind === "corrupt") {
       // 37792 (@cto 2026-11-22 f66720e5): a store that cannot be read is no witness. Excluding it can only keep more
@@ -1772,6 +1802,7 @@ async function indexWitnessStoresReported(
     foreign,
     unscoped,
     corrupt,
+    vanished,
   }
 }
 
@@ -1915,7 +1946,10 @@ function walkDetail(
 
 function vanishedDetail(stores: ReadonlyArray<string>): string {
   if (stores.length === 0) return ""
-  const shown = stores.slice(0, 5).join(", ")
+  const shown = stores
+    .slice(0, 5)
+    .map((store) => `${store} (vanished)`)
+    .join(", ")
   const more = stores.length > 5 ? ` and ${String(stores.length - 5)} more` : ""
   return `; ${String(stores.length)} witness store(s) gone since the estate scan, not used as witnesses: ${shown}${more}`
 }
@@ -3089,11 +3123,13 @@ async function runCustody(
     foreign,
     unscoped,
     corrupt,
+    vanished: walkedVanished,
     index,
     walked,
     stoppedEarly,
     atRiskTotal,
   } = indexScope === undefined ? await buildIndex() : await sharedIndex(indexScope)
+  const allVanished = [...vanished, ...walkedVanished]
   // #42533 (@cto c9569057): a published tip decides a component only when it is the ONE tip of that repository, and an
   // early stop never read the later stores' tips, so a partial walk cannot tell one from several. It makes no
   // ancestry claim: every at-risk object already appeared in a walked store, so the witness join decides each one.
@@ -3389,7 +3425,7 @@ async function runCustody(
     const loss = await describeLoss(finalMissing, components, copyRoot, run)
     return {
       status: "blocked",
-      detail: `${missingCount} at-risk OID(s) have no durable witness, e.g. ${first.component} ${first.oid} (${first.source}); first ${missing.length} inline, full list in ${missingSidecar?.path ?? "a sidecar"}${uncheckedDetail(unchecked)}${unsubtractedDetail(unsubtracted)}${nonWitnessDetail(nonWitnesses)}${vanishedDetail(vanished)}${foreignDetail(foreign)}${unscopedDetail(unscoped)}${corruptDetail(corrupt)}${storeHealthDetail(fsckStores)}${closureDetail(closureNotes)}${fragmentUseDetail(runScope)}`,
+      detail: `${missingCount} at-risk OID(s) have no durable witness, e.g. ${first.component} ${first.oid} (${first.source}); first ${missing.length} inline, full list in ${missingSidecar?.path ?? "a sidecar"}${uncheckedDetail(unchecked)}${unsubtractedDetail(unsubtracted)}${nonWitnessDetail(nonWitnesses)}${vanishedDetail(allVanished)}${foreignDetail(foreign)}${unscopedDetail(unscoped)}${corruptDetail(corrupt)}${storeHealthDetail(fsckStores)}${closureDetail(closureNotes)}${fragmentUseDetail(runScope)}`,
       witnesses,
       witnessCount,
       ...(witnessSidecar === undefined ? {} : { witnessSidecar }),
@@ -3403,7 +3439,7 @@ async function runCustody(
   }
   return {
     status: "pass",
-    detail: `${witnessCount} at-risk OID(s) each have a named surviving witness across ${stores.length} store(s), ${witnesses.length} distinct identities${rebased.length === 0 ? "" : `, plus ${String(rebased.length)} rebased commit(s) matched by whitespace-sensitive patch-id to the published main graph`}${reachability.length === 0 ? "" : `, plus ${String(reachability.length)} component(s) proven by head ancestry of the published target branch (no patch stream read; ${String(unreferencedCount)} un-witnessed leftover object(s) named, no head reaches them)`}${uncheckedDetail(unchecked)}${unsubtractedDetail(unsubtracted)}${nonWitnessDetail(nonWitnesses)}${vanishedDetail(vanished)}${foreignDetail(foreign)}${unscopedDetail(unscoped)}${corruptDetail(corrupt)}${storeHealthDetail(fsckStores)}${closureDetail(closureNotes)}${fragmentUseDetail(runScope)}${walkDetail(walked, stores.length, stoppedEarly, atRiskTotal, identities)}`,
+    detail: `${witnessCount} at-risk OID(s) each have a named surviving witness across ${stores.length} store(s), ${witnesses.length} distinct identities${rebased.length === 0 ? "" : `, plus ${String(rebased.length)} rebased commit(s) matched by whitespace-sensitive patch-id to the published main graph`}${reachability.length === 0 ? "" : `, plus ${String(reachability.length)} component(s) proven by head ancestry of the published target branch (no patch stream read; ${String(unreferencedCount)} un-witnessed leftover object(s) named, no head reaches them)`}${uncheckedDetail(unchecked)}${unsubtractedDetail(unsubtracted)}${nonWitnessDetail(nonWitnesses)}${vanishedDetail(allVanished)}${foreignDetail(foreign)}${unscopedDetail(unscoped)}${corruptDetail(corrupt)}${storeHealthDetail(fsckStores)}${closureDetail(closureNotes)}${fragmentUseDetail(runScope)}${walkDetail(walked, stores.length, stoppedEarly, atRiskTotal, identities)}`,
     witnesses,
     witnessCount,
     ...(witnessSidecar === undefined ? {} : { witnessSidecar }),
