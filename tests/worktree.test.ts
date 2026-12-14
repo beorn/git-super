@@ -2265,9 +2265,8 @@ describe("createGitWorktreeStore", () => {
       const lock = join(retained, "packages/alpha", "packed-refs.lock")
 
       // A copy with nothing in flight does not wait: the removal refuses at once and names the copy's
-      // own barrier. Which named barrier the directory walk reaches first depends on the filesystem's
-      // entry order — this copy also links objects into the store being removed — so the control pins
-      // a named refusal for this copy, and the held lock below is what tells the two apart.
+      // own barrier. #39592: manifest() sorts directory entries by name, so "objects" deterministically
+      // precedes "packed-refs.lock" on every filesystem; the bare-copy check below still pins the lock arm.
       writeFileSync(lock, "")
       const finished = await store.remove(owner.linked, { retention }).then(
         () => undefined,
@@ -2275,7 +2274,7 @@ describe("createGitWorktreeStore", () => {
       )
       expect(finished).toBeInstanceOf(Error)
       expect((finished as Error).message).toContain(retained)
-      expect((finished as Error).message).toMatch(/Git lock|Git objects link/u)
+      expect((finished as Error).message).toMatch(/Git objects link .*packages\/alpha\/objects/u)
       await rm(lock, { force: true })
 
       // The lock branch itself is unchanged: a copy with no other barrier in the way stops at the lock
@@ -2286,6 +2285,22 @@ describe("createGitWorktreeStore", () => {
       await expect(manifest(bare, { common, checkout: bare, modules: bare })).rejects.toThrow(
         /Git lock .*packed-refs\.lock prevents worktree removal; resolve its holder/u,
       )
+
+      // #39592: manifest() sorts directory entries by name so a copy with multiple barriers always names
+      // the lexically-first barrier regardless of filesystem entry or creation order.
+      for (const [label, order] of [
+        ["forward", Array.from({ length: 20 }, (_, i) => i)],
+        ["reverse", Array.from({ length: 20 }, (_, i) => 19 - i)],
+      ] as const) {
+        const multi = join(root, `multi-barrier-${label}`)
+        mkdirSync(join(multi, "packages", "alpha"), { recursive: true })
+        for (const i of order) {
+          writeFileSync(join(multi, "packages", "alpha", `${String(i).padStart(2, "0")}.lock`), "")
+        }
+        await expect(manifest(multi, { common, checkout: multi, modules: multi })).rejects.toThrow(
+          /Git lock .*packages\/alpha\/00\.lock prevents worktree removal/u,
+        )
+      }
 
       // The same lock while this store is still compacting that copy: the removal joins the work, then
       // refuses for the copy's real dependency instead of for the lock it is itself creating. Held long

@@ -1941,7 +1941,12 @@ export async function manifest(
   const externalObjectStores: ExternalObjectStore[] = []
   const visit = async (directory: string): Promise<void> => {
     checkRemovalExecution(execution)
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
+    // #39592: sort directory entries by code-unit order so the first refusal is a function of the tree alone,
+    // independent of filesystem readdir order or locale.
+    const dirents = (await readdir(directory, { withFileTypes: true })).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    )
+    for (const entry of dirents) {
       checkRemovalExecution(execution)
       const path = join(directory, entry.name)
       const key = relative(root, path)
