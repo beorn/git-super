@@ -43,6 +43,7 @@ function fakeGit(answers: Answers): PredicateGit & { readonly calls: string[] } 
 
 const base: Answers = {
   [`${ENV} :: submodule foreach --recursive --quiet pwd`]: "",
+  [`${ENV} :: rev-parse --path-format=absolute --git-dir --git-common-dir`]: `${ENV}/.git\n${ENV}/.git\n`,
   [`${ENV} :: for-each-ref --format=%(refname) refs/heads`]: "refs/heads/task/x\n",
   [`${ENV} :: rev-parse --abbrev-ref HEAD`]: "task/x\n",
   [`${ENV} :: for-each-ref --format=%(refname) refs/remotes`]: "refs/remotes/origin/main\n",
@@ -171,6 +172,7 @@ describe("nothingUnpublished", () => {
     const sub = "/env/wt/vendor/component"
     const verdict = await verdictOf({
       [`${ENV} :: submodule foreach --recursive --quiet pwd`]: `${sub}\n`,
+      [`${sub} :: rev-parse --path-format=absolute --git-dir --git-common-dir`]: `${sub}/.git\n${sub}/.git\n`,
       [`${sub} :: for-each-ref --format=%(refname) refs/heads`]: "refs/heads/main\n",
       [`${sub} :: rev-parse --abbrev-ref HEAD`]: "main\n",
       [`${sub} :: for-each-ref --format=%(refname) refs/remotes`]: "refs/remotes/origin/main\n",
@@ -184,6 +186,7 @@ describe("nothingUnpublished", () => {
     const sub = "/env/wt/vendor/component"
     const verdict = await verdictOf({
       [`${ENV} :: submodule foreach --recursive --quiet pwd`]: `Entering '${sub}'\n${sub}\n`,
+      [`${sub} :: rev-parse --path-format=absolute --git-dir --git-common-dir`]: `${sub}/.git\n${sub}/.git\n`,
       [`${sub} :: for-each-ref --format=%(refname) refs/heads`]: "refs/heads/main\n",
       [`${sub} :: rev-parse --abbrev-ref HEAD`]: "main\n",
       [`${sub} :: for-each-ref --format=%(refname) refs/remotes`]: "refs/remotes/origin/main\n",
@@ -386,5 +389,99 @@ describe("nothingUnpublished remote confirmation (#38246)", () => {
       store,
     )
     expect(verdict.state).toBe("published")
+  })
+})
+
+describe("nothingUnpublished linked worktree scope (#44723)", () => {
+  const COMMON_DIR = "/repo/.git"
+  const LINKED_GIT_DIR = "/repo/.git/worktrees/job"
+
+  const linkedBase = (gitDir: string, extra: Answers = {}): Answers => ({
+    [`${ENV} :: submodule foreach --recursive --quiet pwd`]: "",
+    [`${ENV} :: rev-parse --path-format=absolute --git-dir --git-common-dir`]: `${gitDir}\n${COMMON_DIR}\n`,
+    [`${ENV} :: rev-parse --symbolic-full-name HEAD`]: "refs/heads/published-job\n",
+    [`${ENV} :: for-each-ref --format=%(refname) refs/worktree refs/bisect refs/rewritten`]: "",
+    [`${ENV} :: for-each-ref --format=%(refname) refs/remotes`]: "refs/remotes/origin/main\n",
+    [`${ENV} :: status --porcelain --untracked-files=all`]: "",
+    [`${ENV} :: rev-list refs/heads/published-job --not --remotes`]: "",
+    [`${ENV} :: for-each-ref --contains refs/heads/published-job --exclude=refs/remotes/*/HEAD --format=%(refname) refs/remotes`]:
+      "refs/remotes/origin/main\n",
+    ...extra,
+  })
+
+  test("linked worktree reads only its own head and per-worktree refs, ignoring shared sibling branches", async () => {
+    const git = fakeGit(linkedBase(LINKED_GIT_DIR))
+    const verdict = await nothingUnpublished({ git, path: ENV })
+    expect(verdict).toEqual({
+      state: "published",
+      heads: ["refs/heads/published-job"],
+      provedBy: ["refs/remotes/origin/main"],
+    })
+    expect(git.calls.some((call) => call.includes("for-each-ref --format=%(refname) refs/heads"))).toBe(false)
+  })
+
+  test("linked worktree with unpublished per-worktree ref is unpublished", async () => {
+    const git = fakeGit(
+      linkedBase(LINKED_GIT_DIR, {
+        [`${ENV} :: for-each-ref --format=%(refname) refs/worktree refs/bisect refs/rewritten`]:
+          "refs/worktree/saved\n",
+        [`${ENV} :: rev-list refs/heads/published-job refs/worktree/saved --not --remotes`]: `${"d".repeat(40)}\n`,
+      }),
+    )
+    const verdict = await nothingUnpublished({ git, path: ENV })
+    expect(verdict.state).toBe("unpublished")
+    expect(verdict.heads).toEqual(["refs/heads/published-job", "refs/worktree/saved"])
+  })
+
+  test.each(["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"])(
+    "linked worktree with %s in progress reads unknown",
+    async (marker) => {
+      const gitDir = mkdtempSync(join(tmpdir(), "nothing-unpublished-inprog-"))
+      if (marker.startsWith("rebase-")) {
+        mkdirSync(join(gitDir, marker))
+      } else {
+        writeFileSync(join(gitDir, marker), `${"a".repeat(40)}\n`)
+      }
+      const verdict = await nothingUnpublished({ git: fakeGit(linkedBase(gitDir)), path: ENV })
+      expect(verdict.state).toBe("unknown")
+      expect(verdict.state === "unknown" && verdict.reason).toContain(marker)
+    },
+  )
+
+  test("ORIG_HEAD alone with nothing in progress stays published", async () => {
+    const gitDir = mkdtempSync(join(tmpdir(), "nothing-unpublished-orighead-"))
+    writeFileSync(join(gitDir, "ORIG_HEAD"), `${"a".repeat(40)}\n`)
+    const verdict = await nothingUnpublished({ git: fakeGit(linkedBase(gitDir)), path: ENV })
+    expect(verdict.state).toBe("published")
+  })
+
+  test("checkout with gitDir === commonDir still reads all refs/heads", async () => {
+    const git = fakeGit({
+      ...base,
+      [`${ENV} :: for-each-ref --format=%(refname) refs/heads`]: "refs/heads/main\nrefs/heads/other\n",
+      [`${ENV} :: rev-list refs/heads/main refs/heads/other --not --remotes`]: `${"e".repeat(40)}\n`,
+    })
+    const verdict = await nothingUnpublished({ git, path: ENV })
+    expect(verdict.state).toBe("unpublished")
+    expect(verdict.heads).toEqual(["refs/heads/main", "refs/heads/other"])
+  })
+
+  test("linked checkout whose commonDir is inside modulesRoot still reads all refs/heads", async () => {
+    const root = modulesRoot()
+    const commonInside = storeUnder(root, "vendor/dep")
+    const linkedInside = join(commonInside, "worktrees", "slot")
+    const git = fakeGit({
+      [`${ENV} :: submodule foreach --recursive --quiet pwd`]: "",
+      [`${ENV} :: rev-parse --path-format=absolute --git-dir --git-common-dir`]: `${linkedInside}\n${commonInside}\n`,
+      [`${ENV} :: for-each-ref --format=%(refname) refs/heads`]: "refs/heads/main\nrefs/heads/private-wip\n",
+      [`${ENV} :: rev-parse --abbrev-ref HEAD`]: "main\n",
+      [`${ENV} :: for-each-ref --format=%(refname) refs/remotes`]: "refs/remotes/origin/main\n",
+      [`${ENV} :: status --porcelain --untracked-files=all`]: "",
+      [`${ENV} :: rev-list refs/heads/main refs/heads/private-wip --not --remotes`]: `${"f".repeat(40)}\n`,
+      ...storeAnswers(commonInside),
+    })
+    const verdict = await nothingUnpublished({ git, path: ENV, modulesRoot: root })
+    expect(verdict.state).toBe("unpublished")
+    expect(verdict.heads).toContain("refs/heads/private-wip")
   })
 })

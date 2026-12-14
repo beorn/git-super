@@ -36,7 +36,8 @@
  * guessed on a broken read would delete the one copy of somebody's work.
  */
 
-import { lstatSync } from "node:fs"
+import { lstatSync, realpathSync } from "node:fs"
+import { isAbsolute, join, relative, resolve } from "node:path"
 import { moduleStorePaths } from "./module-store-custody.ts"
 import { driveAsync } from "./status-traversal.ts"
 
@@ -127,11 +128,77 @@ export function fetchRemotesIn(git: PredicateGit, cwd: string): () => Promise<vo
 /** One repository's own refs read, with a store's arguments already shaped by the caller. */
 type ReadRefs = (repository: string, args: readonly string[]) => Promise<string>
 
-/** One repository's own heads, including the detached HEAD when the worktree is on one. */
-async function headsOf(read: ReadRefs, repository: string): Promise<string[]> {
+/**
+ * Markers inside a checkout's git-dir that signal an in-progress Git operation (#44723, @cto a754cccb). While any of
+ * these exist, commits may be reachable only from pseudorefs (`rebase-merge/orig-head`, `MERGE_HEAD`, etc.), so the
+ * checkout must read `unknown`, never `published`. `ORIG_HEAD` alone, with none of these present, does not count.
+ */
+const IN_PROGRESS_MARKERS = [
+  "rebase-merge",
+  "rebase-apply",
+  "MERGE_HEAD",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "BISECT_LOG",
+] as const
+
+function isPathAbsent(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error.code === "ENOENT" || error.code === "ENOTDIR")
+  )
+}
+
+function canonicalPath(target: string): string {
+  try {
+    return realpathSync(target)
+  } catch (error) {
+    if (isPathAbsent(error)) return resolve(target)
+    throw error
+  }
+}
+
+function isInside(root: string, target: string): boolean {
+  const rel = relative(root, target)
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
+}
+
+function inProgressMarkerIn(gitDir: string): string | undefined {
+  for (const marker of IN_PROGRESS_MARKERS) {
+    try {
+      lstatSync(join(gitDir, marker))
+      return marker
+    } catch (error) {
+      if (isPathAbsent(error)) continue
+      throw error
+    }
+  }
+  return undefined
+}
+
+/** All branch heads plus detached HEAD — used for private stores, the sweep, and non-linked checkouts. */
+async function allHeadsOf(read: ReadRefs, repository: string): Promise<string[]> {
   const heads = lines(await read(repository, ["for-each-ref", "--format=%(refname)", "refs/heads"]))
   const detached = (await read(repository, ["rev-parse", "--abbrev-ref", "HEAD"])).trim() === "HEAD"
   return detached ? [...heads, "HEAD"] : heads
+}
+
+/**
+ * Heads that belong to a linked worktree whose shared common-dir survives removal (#44723): the closing checkout's own
+ * head (branch ref or detached `HEAD`) plus any per-worktree refs under its private git-dir. Sibling branches live in
+ * the surviving common-dir and are deliberately excluded.
+ */
+async function linkedHeadsOf(read: ReadRefs, repository: string): Promise<string[]> {
+  const headRef = (await read(repository, ["rev-parse", "--symbolic-full-name", "HEAD"])).trim()
+  if (headRef === "") {
+    throw new Error(`${repository}: rev-parse --symbolic-full-name HEAD returned empty`)
+  }
+  const perWorktree = lines(
+    await read(repository, ["for-each-ref", "--format=%(refname)", "refs/worktree", "refs/bisect", "refs/rewritten"]),
+  )
+  return [...new Set([headRef, ...perWorktree])]
 }
 
 /**
@@ -185,6 +252,7 @@ export async function nothingUnpublished(input: NothingUnpublishedInput): Promis
     // own as well, because a store with no checkout (a submodule never initialized) is deleted with the slot too.
     const stores = input.modulesRoot === undefined ? [] : await storesUnder(input.modulesRoot, git)
     const storeSet = new Set(stores)
+    const canonicalModulesRoot = input.modulesRoot === undefined ? undefined : canonicalPath(input.modulesRoot)
     // A store is read through an explicit --git-dir and --work-tree, never `-C alone`: a copy's own config still names
     // the removed checkout as `core.worktree`, and git chdir's there before running anything (a real retained entry
     // failed exactly that way: "cannot chdir to .../34127-runtime-root/ag"). Naming both makes the read answer about
@@ -197,6 +265,7 @@ export async function nothingUnpublished(input: NothingUnpublishedInput): Promis
     for (const repository of repositories) {
       // #38246: a stash or a note is a commit no branch and no remote names. Reflogs are excluded by rule (see the
       // module doc): work must be committed and pushed to count, and a reflog is not custody.
+      let here: string[]
       if (storeSet.has(repository)) {
         const custodyRef = lines(
           await read(repository, ["for-each-ref", "--format=%(refname)", "refs/stash", "refs/notes"]),
@@ -204,8 +273,28 @@ export async function nothingUnpublished(input: NothingUnpublishedInput): Promis
         if (custodyRef !== undefined) {
           return { state: "unpublished", heads, reason: `${repository} holds ${custodyRef}` }
         }
+        here = await allHeadsOf(read, repository)
+      } else {
+        const dirLines = lines(
+          await read(repository, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]),
+        )
+        if (dirLines.length !== 2) {
+          throw new Error(`${repository}: expected git-dir and git-common-dir, got ${String(dirLines.length)} line(s)`)
+        }
+        const gitDir = canonicalPath(dirLines[0] as string)
+        const commonDir = canonicalPath(dirLines[1] as string)
+        const marker = inProgressMarkerIn(gitDir)
+        if (marker !== undefined) {
+          return {
+            state: "unknown",
+            heads,
+            reason: `${repository} has an operation in progress (${marker}), so publication cannot be proved`,
+          }
+        }
+        const commonInsideModules = canonicalModulesRoot !== undefined && isInside(canonicalModulesRoot, commonDir)
+        const linkedShared = gitDir !== commonDir && !commonInsideModules
+        here = linkedShared ? await linkedHeadsOf(read, repository) : await allHeadsOf(read, repository)
       }
-      const here = await headsOf(read, repository)
       for (const head of here) {
         heads.push(repository === path ? head : `${repository}:${head}`)
         readHeads.push({ repository, head })

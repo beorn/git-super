@@ -38,6 +38,7 @@ import {
   deleteStagedTree,
   type ComponentCustodyProof,
   type RemovalExecution,
+  type RetentionPublicationDecision,
   type WorktreeRemovalProof,
   type WorktreeRetention,
 } from "./worktree-removal.ts"
@@ -2137,6 +2138,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       // failed read would delete the one copy of somebody's work. The fetch runs here, before the root writer lease, so
       // network time never blocks other root writers; every verdict is logged so a skipped copy is never silent.
       let retentionVerdict: NothingUnpublishedVerdict | undefined
+      let retentionOverrideReason: string | undefined
       if (removeOptions.retention !== undefined) {
         // #38246: the module stores are read too, because removal deletes them with the slot whether or not a
         // submodule checkout names them. Git resolves the per-worktree modules root, so a slot's own stores count.
@@ -2279,9 +2281,9 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             // #38198: every HEAD is published and the worktree is clean, but a module store still keeps refs that die
             // with the slot. The copy is the only thing that keeps them, so the predicate cannot skip it: retain, and
             // say why the cheaper path was refused rather than silently destroying the refs.
-            options.report?.(
-              `${path}: retained copy kept — ${error instanceof Error ? error.message : String(error)}\n`,
-            )
+            const overrideMessage = error instanceof Error ? error.message : String(error)
+            retentionOverrideReason = overrideMessage
+            options.report?.(`${path}: retained copy kept — ${overrideMessage}\n`)
             retentionSkip = undefined
             // Retention copies every store, so the value-preservation pass a plain removal runs must not also run.
             stores = []
@@ -2289,6 +2291,23 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           }
           markPhase("moduleStoreRecoverability", recoverableStarted)
         }
+        const publicationDecision: RetentionPublicationDecision | undefined =
+          retentionVerdict === undefined
+            ? undefined
+            : retentionVerdict.state === "published"
+              ? {
+                  state: "published",
+                  heads: [...retentionVerdict.heads],
+                  provedBy: [...retentionVerdict.provedBy],
+                  ...(retentionOverrideReason !== undefined && retentionOverrideReason.trim() !== ""
+                    ? { overrideReason: retentionOverrideReason.trim() }
+                    : {}),
+                }
+              : {
+                  state: retentionVerdict.state,
+                  heads: [...retentionVerdict.heads],
+                  reason: retentionVerdict.reason,
+                }
         // The copy this removal will actually write, or undefined when none is needed: the sites below pass this
         // binding, so "retention was requested" and "a copy will be written" can never drift apart again.
         const retention = removeOptions.retention !== undefined && retentionCopy ? removeOptions.retention : undefined
@@ -2632,7 +2651,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                   }
                 }
                 if (custodyRefusal === undefined && retention !== undefined) {
-                  if (retentionVerdict?.state === "unknown") {
+                  if (retentionVerdict !== undefined && retentionVerdict.state !== "published") {
                     options.report?.(`${path}: ${describeVerdict(path, retentionVerdict)}\n`)
                   }
                   mutationLease = await acquireMutationLock(mutationDirectory, holder)
@@ -2655,7 +2674,11 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                     removeOptions.preserved,
                     undefined,
                     componentCustodyProof,
-                    { unpublished: true, execution },
+                    {
+                      unpublished: true,
+                      execution,
+                      ...(publicationDecision === undefined ? {} : { publicationDecision }),
+                    },
                   )
                   markPhase("retainedPreparation", preparationStarted)
                   releaseMutation()
@@ -2823,9 +2846,10 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                 return
               }
             }
-            // Fail-safe: a broken read (a failed fetch, no remote-tracking refs) retains, and says so. Logged only
-            // once the removal is really going to write the copy, so a refusal before this line stays silent.
-            if (retentionVerdict?.state === "unknown") {
+            // Fail-safe: a broken read (a failed fetch, no remote-tracking refs) or unpublished state retains, and says
+            // so. Logged only once the removal is really going to write the copy, so a refusal before this line stays
+            // silent.
+            if (retentionVerdict !== undefined && retentionVerdict.state !== "published") {
               options.report?.(`${path}: ${describeVerdict(path, retentionVerdict)}\n`)
             }
             // Donor-dependent copying/normalization stays under the root writer.
@@ -2847,7 +2871,11 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
               removeOptions.preserved,
               undefined,
               componentCustodyProof,
-              { unpublished: true, execution },
+              {
+                unpublished: true,
+                execution,
+                ...(publicationDecision === undefined ? {} : { publicationDecision }),
+              },
             )
             markPhase("retainedPreparation", preparationStarted)
             releaseMutation()
@@ -2894,6 +2922,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                 notCompared,
                 reason: retentionSkip.reason,
                 provedBy: retentionSkip.provedBy,
+                ...(publicationDecision === undefined ? {} : { publicationDecision }),
                 ...(componentCustodyProof === undefined ? {} : { componentCustody: componentCustodyProof }),
                 ...(removeOptions.retention.attribution === undefined
                   ? {}

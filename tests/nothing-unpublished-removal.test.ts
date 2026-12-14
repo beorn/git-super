@@ -85,9 +85,15 @@ describe("worktree remove --retain with the nothing-unpublished predicate (#3819
       const retentionRoot = retainRoot(root)
       const { proof } = await removeWithRetention(repo, linked, retentionRoot)
       expect(proof.retention?.kind).toBe("retained")
+      expect(proof.publicationDecision?.state).toBe("unpublished")
       const entries = readdirSync(retentionRoot)
       expect(entries).toHaveLength(1)
-      expect(existsSync(join(retentionRoot, entries[0] as string, "manifest.json"))).toBe(true)
+      const manifestPath = join(retentionRoot, entries[0] as string, "manifest.json")
+      expect(existsSync(manifestPath)).toBe(true)
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+        publicationDecision?: WorktreeRemovalProof["publicationDecision"]
+      }
+      expect(manifest.publicationDecision).toEqual(proof.publicationDecision)
     } finally {
       await rm(root, { recursive: true, force: true })
     }
@@ -265,6 +271,163 @@ describe("worktree remove --retain makes no network access when the route is loc
       })
       expect(calls().filter((line) => line.includes("fetch --all --prune --quiet"))).toHaveLength(1)
       expect((proofs[0] as WorktreeRemovalProof).retention?.kind).toBe("not-retained")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("linked worktree publication scope and close receipt (#44723)", () => {
+  it("skips the copy for a clean published linked job despite an unpublished sibling, leaving the sibling intact", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-44723-sibling-"))
+    try {
+      const { repo } = repoWithRemote(root)
+      const job = join(root, "job")
+      const sibling = join(root, "sibling")
+      git(repo, "worktree", "add", "-q", "-b", "published-job", job, "main")
+      git(repo, "worktree", "add", "-q", "-b", "unrelated", sibling, "main")
+      writeFileSync(join(sibling, "sibling-only.ts"), "export const sibling = 1\n")
+      git(sibling, "add", "sibling-only.ts")
+      git(sibling, "commit", "-q", "-m", "only on unrelated sibling branch")
+      const siblingTip = git(sibling, "rev-parse", "HEAD").trim()
+
+      const retentionRoot = retainRoot(root)
+      const { proof } = await removeWithRetention(repo, job, retentionRoot)
+      expect(proof.retention?.kind).toBe("not-retained")
+      expect(proof.publicationDecision).toEqual({
+        state: "published",
+        heads: ["refs/heads/published-job"],
+        provedBy: ["refs/remotes/origin/main"],
+      })
+      expect(retainedEntries(retentionRoot)).toEqual([])
+      expect(existsSync(job)).toBe(false)
+      // Sibling worktree and its unpublished branch stay intact in the shared repository.
+      expect(existsSync(join(sibling, "sibling-only.ts"))).toBe(true)
+      expect(git(sibling, "rev-parse", "HEAD").trim()).toBe(siblingTip)
+      expect(git(repo, "rev-parse", "refs/heads/unrelated").trim()).toBe(siblingTip)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps a copy when the closing linked job holds unpublished detached work", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-44723-detached-"))
+    try {
+      const { repo } = repoWithRemote(root)
+      const job = join(root, "job")
+      git(repo, "worktree", "add", "-q", "--detach", job, "main")
+      writeFileSync(join(job, "detached.ts"), "export const detached = 1\n")
+      git(job, "add", "detached.ts")
+      git(job, "commit", "-q", "-m", "detached commit")
+
+      const retentionRoot = retainRoot(root)
+      const { proof } = await removeWithRetention(repo, job, retentionRoot)
+      expect(proof.retention?.kind).toBe("retained")
+      expect(proof.publicationDecision?.state).toBe("unpublished")
+      expect(proof.publicationDecision?.heads).toEqual(["HEAD"])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps a copy when the closing linked job holds an unpublished per-worktree refs/worktree ref", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-44723-worktree-ref-"))
+    try {
+      const { repo } = repoWithRemote(root)
+      const job = join(root, "job")
+      git(repo, "worktree", "add", "-q", "-b", "published-job", job, "main")
+      writeFileSync(join(job, "wip.ts"), "export const wip = 1\n")
+      git(job, "add", "wip.ts")
+      git(job, "commit", "-q", "-m", "saved only in refs/worktree")
+      const wipSha = git(job, "rev-parse", "HEAD").trim()
+      git(job, "update-ref", "refs/worktree/saved", wipSha)
+      git(job, "reset", "-q", "--hard", "main")
+
+      const retentionRoot = retainRoot(root)
+      const { proof } = await removeWithRetention(repo, job, retentionRoot)
+      expect(proof.retention?.kind).toBe("retained")
+      expect(proof.publicationDecision?.state).toBe("unpublished")
+      expect(proof.publicationDecision?.heads).toContain("refs/worktree/saved")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("reads unknown and keeps a copy when a rebase is in progress in the closing linked job", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-44723-rebase-"))
+    try {
+      const { repo } = repoWithRemote(root)
+      const job = join(root, "job")
+      git(repo, "worktree", "add", "-q", "-b", "published-job", job, "main")
+      const jobGitDir = git(job, "rev-parse", "--absolute-git-dir").trim()
+      mkdirSync(join(jobGitDir, "rebase-merge"), { recursive: true })
+
+      const retentionRoot = retainRoot(root)
+      const { proof } = await removeWithRetention(repo, job, retentionRoot)
+      expect(proof.retention?.kind).toBe("retained")
+      expect(proof.publicationDecision?.state).toBe("unknown")
+      if (proof.publicationDecision?.state !== "unknown") throw new Error("expected unknown publicationDecision")
+      expect(proof.publicationDecision.reason).toContain("rebase-merge")
+      if (proof.retention?.kind !== "retained") throw new Error("expected retained receipt")
+      const manifest = JSON.parse(readFileSync(proof.retention.manifest, "utf8")) as {
+        publicationDecision?: WorktreeRemovalProof["publicationDecision"]
+      }
+      expect(manifest.publicationDecision).toEqual(proof.publicationDecision)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("ignores ORIG_HEAD alone when no operation is in progress", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-44723-orig-head-"))
+    try {
+      const { repo } = repoWithRemote(root)
+      const job = join(root, "job")
+      git(repo, "worktree", "add", "-q", "-b", "published-job", job, "main")
+      const jobGitDir = git(job, "rev-parse", "--absolute-git-dir").trim()
+      writeFileSync(join(jobGitDir, "ORIG_HEAD"), `${git(job, "rev-parse", "HEAD").trim()}\n`)
+
+      const retentionRoot = retainRoot(root)
+      const { proof } = await removeWithRetention(repo, job, retentionRoot)
+      expect(proof.retention?.kind).toBe("not-retained")
+      expect(proof.publicationDecision?.state).toBe("published")
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps a copy when a private per-worktree module store holds an unpublished branch", async () => {
+    const root = mkdtempSync(join(canonicalTmpdir(), "git-super-44723-private-module-"))
+    try {
+      const subRemote = join(root, "sub-origin.git")
+      mkdirSync(subRemote, { recursive: true })
+      git(subRemote, "init", "-q", "--bare", "-b", "main")
+      const subSeed = join(root, "sub-seed")
+      createRepository(subSeed, "sub.ts", "export const sub = 1\n")
+      git(subSeed, "remote", "add", "origin", subRemote)
+      git(subSeed, "push", "-q", "origin", "main")
+
+      const { repo } = repoWithRemote(root)
+      git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subRemote, "vendor/sub")
+      git(repo, "commit", "-q", "-m", "add submodule")
+      git(repo, "push", "-q", "origin", "main")
+
+      const job = join(root, "job")
+      git(repo, "worktree", "add", "-q", "-b", "published-job", job, "main")
+      git(job, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q")
+      const subCheckout = join(job, "vendor/sub")
+      // Commit on a private branch inside the per-worktree module store, then detach back to published main.
+      const publishedSubHead = git(subCheckout, "rev-parse", "HEAD").trim()
+      git(subCheckout, "checkout", "-q", "-b", "private-wip")
+      writeFileSync(join(subCheckout, "private.ts"), "export const priv = 1\n")
+      git(subCheckout, "add", "private.ts")
+      git(subCheckout, "commit", "-q", "-m", "private submodule wip")
+      git(subCheckout, "checkout", "-q", "--detach", publishedSubHead)
+
+      const retentionRoot = retainRoot(root)
+      const { proof } = await removeWithRetention(repo, job, retentionRoot)
+      expect(proof.retention?.kind).toBe("retained")
+      expect(proof.publicationDecision?.state).toBe("unpublished")
     } finally {
       await rm(root, { recursive: true, force: true })
     }

@@ -183,6 +183,11 @@ export type WorktreeRemovalProof = Readonly<{
    * caller that passed no `--retain` produces no `retention` at all, which is a different fact and stays absent.
    */
   retention?: RetentionOutcome
+  /**
+   * #44723 (@cto a754cccb): the nothing-unpublished publication decision behind `--retain`, recorded on both
+   * `retained` (including `manifest.json`) and `not-retained` close receipts.
+   */
+  publicationDecision?: RetentionPublicationDecision
   rehomedBorrowers?: readonly string[]
   writerLocks: readonly WriterLockProof[]
   createdWriterLocks: readonly WriterLockProof[]
@@ -212,6 +217,29 @@ export type WorktreeRemovalProof = Readonly<{
 export type RetentionOutcome =
   | Readonly<{ kind: "retained"; manifest: string; retainUntil: string }>
   | Readonly<{ kind: "not-retained"; reason: string; provedBy: readonly string[] }>
+
+/**
+ * #44723 (@cto a754cccb): publication verdict recorded on a close receipt. `overrideReason` is set only when a
+ * `published` verdict was overridden by a downstream custody guard (such as `assertModuleRefsRecoverable`), and is
+ * never an empty string.
+ */
+export type RetentionPublicationDecision =
+  | Readonly<{
+      state: "published"
+      heads: readonly string[]
+      provedBy: readonly string[]
+      overrideReason?: string
+    }>
+  | Readonly<{
+      state: "unpublished"
+      heads: readonly string[]
+      reason: string
+    }>
+  | Readonly<{
+      state: "unknown"
+      heads: readonly string[]
+      reason: string
+    }>
 
 /**
  * The manifest path of the copy this proof retained (#38198). A proof that recorded no copy has no path: the union
@@ -249,6 +277,7 @@ export function notRetainedRemovalProof(
     rehomedBorrowers?: readonly string[]
     reason: string
     provedBy: readonly string[]
+    publicationDecision?: RetentionPublicationDecision
     componentCustody?: ComponentCustodyProof
     attribution?: RetentionAttribution
   }>,
@@ -261,6 +290,7 @@ export function notRetainedRemovalProof(
     retained: null,
     createdAt: new Date().toISOString(),
     retention: { kind: "not-retained", reason: input.reason, provedBy: [...input.provedBy] },
+    ...(input.publicationDecision === undefined ? {} : { publicationDecision: input.publicationDecision }),
     ...(input.rehomedBorrowers === undefined || input.rehomedBorrowers.length === 0
       ? {}
       : { rehomedBorrowers: input.rehomedBorrowers }),
@@ -2572,7 +2602,11 @@ export async function prepareWorktreeModulesRetention(
   preserved: readonly string[] = [],
   destroyed?: Readonly<{ gitDir: string; common: string; head: string }>,
   componentCustody?: ComponentCustodyProof,
-  preparation: Readonly<{ unpublished: boolean; execution?: RemovalExecution }> = { unpublished: true },
+  preparation: Readonly<{
+    unpublished: boolean
+    execution?: RemovalExecution
+    publicationDecision?: RetentionPublicationDecision
+  }> = { unpublished: true },
 ): Promise<{ verify: () => Promise<void>; complete: () => Promise<WorktreeRemovalProof>; discard: () => void }> {
   const { unpublished } = preparation
   const path = destroyed === undefined ? realpathSync(requested) : resolve(requested)
@@ -2618,6 +2652,7 @@ export async function prepareWorktreeModulesRetention(
     preserved,
     destroyedHead: destroyed?.head,
     componentCustody,
+    publicationDecision: preparation.publicationDecision,
     unpublished,
     execution: preparation.execution,
   })
@@ -2642,6 +2677,7 @@ async function prepareResolvedWorktreeModules(context: {
   preserved: readonly string[]
   destroyedHead: string | undefined
   componentCustody: ComponentCustodyProof | undefined
+  publicationDecision?: RetentionPublicationDecision | undefined
   unpublished: boolean
   execution?: RemovalExecution | undefined
 }): Promise<{ verify: () => Promise<void>; complete: () => Promise<WorktreeRemovalProof>; discard: () => void }> {
@@ -3036,6 +3072,7 @@ async function prepareResolvedWorktreeModules(context: {
             manifest: join(retainedRoot, "manifest.json"),
             retainUntil: new Date(Date.now() + RETAINED_COPY_FLOOR_MS).toISOString(),
           },
+          ...(context.publicationDecision === undefined ? {} : { publicationDecision: context.publicationDecision }),
           ...(rehomedBorrowers.length === 0 ? {} : { rehomedBorrowers }),
           writerLocks,
           createdWriterLocks,
