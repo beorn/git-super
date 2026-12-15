@@ -1,4 +1,7 @@
 import {
+  closeSync,
+  constants,
+  fstatSync,
   lstatSync,
   readFileSync,
   readdirSync,
@@ -6,6 +9,8 @@ import {
   statSync,
   statfsSync,
   mkdirSync,
+  openSync,
+  readSync,
   copyFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -20,6 +25,7 @@ import {
 } from "./retention-certificate.ts"
 import {
   defaultGitRun,
+  defaultGitStream,
   scanContentRoots,
   scanContents,
   type ComponentContents,
@@ -155,6 +161,7 @@ export type RetentionVerifyResult = Readonly<{
   reasons: readonly string[]
   estate?: EstateScan | undefined
   contents?: readonly (ComponentContents | ComponentRoots)[] | undefined
+  workload?: RetainedObjectWorkload
   witnesses?: readonly WitnessIdentity[] | undefined
   /**
    * 37792 (@cto 1a773179): present when gate 5 proved every component redundant against one timestamped live remote
@@ -204,6 +211,10 @@ export type RetentionVerifyResult = Readonly<{
     excluded: readonly string[]
   }>
 }>
+
+export type RetainedObjectWorkload =
+  | Readonly<{ objectCount: number; packBytes: number }>
+  | Readonly<{ unavailable: string }>
 
 /**
  * The contract's finite bound on the NON-OBJECT metadata one entry may carry (refs/reflogs/
@@ -445,6 +456,69 @@ function inside(parent: string, path: string): boolean {
   return part === "" || (part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part))
 }
 
+/** Count stored records from the proof's existing manifest, without walking the object graph or its alternates. */
+function readObjectWorkload(root: string, entries: Readonly<Record<string, ManifestEntry>>): RetainedObjectWorkload {
+  let objectCount = 0
+  let packBytes = 0
+  const header = Buffer.alloc(12)
+  try {
+    for (const [path, entry] of Object.entries(entries)) {
+      if (entry.kind !== "file") continue
+      if (/(?:^|\/)objects\/[\da-f]{2}\/(?:[\da-f]{38}|[\da-f]{62})$/u.test(path)) objectCount++
+      if (!/(?:^|\/)objects\/pack\/pack-(?:[\da-f]{40}|[\da-f]{64})\.pack$/u.test(path)) continue
+      const pack = realpathSync(join(root, path))
+      if (!inside(root, pack)) throw new Error(`pack is outside the retained copy: ${path}`)
+      const fd = openSync(pack, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      try {
+        const stat = fstatSync(fd)
+        if (!stat.isFile() || readSync(fd, header, 0, header.length, 0) !== header.length) {
+          throw new Error(`pack header is unreadable: ${path}`)
+        }
+        const version = header.readUInt32BE(4)
+        if (header.toString("ascii", 0, 4) !== "PACK" || (version !== 2 && version !== 3)) {
+          throw new Error(`pack header is invalid: ${path}`)
+        }
+        objectCount += header.readUInt32BE(8)
+        packBytes += stat.size
+      } finally {
+        closeSync(fd)
+      }
+    }
+  } catch (error) {
+    return { unavailable: error instanceof Error ? error.message : String(error) }
+  }
+  return { objectCount, packBytes }
+}
+
+function proofOperation(args: readonly string[]): string | undefined {
+  // Git's global -c and -C options consume the next argument. Other options here use --option=value.
+  let index = 0
+  for (const arg of args) {
+    if (index > 0) {
+      index--
+      continue
+    }
+    if (arg === "-c" || arg === "-C") {
+      index = 1
+      continue
+    }
+    if (arg.startsWith("-")) continue
+    switch (arg) {
+      case "rev-parse":
+        return "revParse"
+      case "rev-list":
+      case "merge-base":
+        return "reachability"
+      case "ls-remote":
+      case "fetch":
+        return "originLookup"
+      default:
+        return undefined
+    }
+  }
+  return undefined
+}
+
 export async function verifyRetainedEntry(options: RetentionVerifyOptions): Promise<RetentionVerifyResult> {
   return evaluateRetainedEntry(options)
 }
@@ -629,9 +703,38 @@ function wrapperTopLevelRefusal(
 }
 
 async function evaluateRetainedEntry(
-  options: RetentionVerifyOptions,
+  input: RetentionVerifyOptions,
   context?: EvaluationContext,
 ): Promise<RetentionVerifyResult> {
+  const emit = input.entryTimings
+  const gitRun = input.gitRun ?? defaultGitRun
+  const gitStream = input.gitStream ?? defaultGitStream
+  const spent = (phase: string, started: number) => emit?.({ kind: "spend", phase, ms: performance.now() - started })
+  const options: RetentionVerifyOptions =
+    emit === undefined
+      ? input
+      : {
+          ...input,
+          gitRun: async (args, settings) => {
+            const phase = proofOperation(args)
+            if (phase === undefined) return gitRun(args, settings)
+            const started = performance.now()
+            try {
+              return await gitRun(args, settings)
+            } finally {
+              spent(phase, started)
+            }
+          },
+          gitStream: (args, settings) => {
+            const phase = proofOperation(args)
+            if (phase === undefined) return gitStream(args, settings)
+            const started = performance.now()
+            const child = gitStream(args, settings)
+            const record = () => spent(phase, started)
+            void child.outcome.then(record, record)
+            return child
+          },
+        }
   const auditContext = context?.audit === true
   const clock = options.clock ?? new Date()
   const monotonic = options.monotonic ?? Date.now
@@ -707,6 +810,7 @@ async function evaluateRetainedEntry(
     }
   }
 
+  let workload: (() => RetainedObjectWorkload) | undefined
   const finish = (): RetentionVerifyResult => {
     // 34127 (@cto turn58): close every interval the pass opened, so an exception or an early refusal cannot leave a
     // phase's spend stranded on the frame that unwound it.
@@ -731,6 +835,7 @@ async function evaluateRetainedEntry(
           : ordered.some((gate) => gate.status === "unknown")
             ? "unknown"
             : "candidate"
+    const measuredWorkload = workload?.()
     return {
       schema: RETENTION_CERTIFICATE_SCHEMA,
       verdict,
@@ -738,6 +843,7 @@ async function evaluateRetainedEntry(
       clock: clock.toISOString(),
       gates: ordered,
       reasons,
+      ...(measuredWorkload === undefined ? {} : { workload: measuredWorkload }),
       coverage: { declaredNamespaceRoots, witnessStores, excluded: excludedAlternates(result.estate) },
     }
   }
@@ -869,6 +975,14 @@ async function evaluateRetainedEntry(
     message: `entry ${entryReal} is a direct child of ${result.root}; retainUntil ${proof.retainUntil} has passed`,
     path: manifestPath,
   })
+  if (emit !== undefined) {
+    workload = () => {
+      const started = performance.now()
+      const measured = readObjectWorkload(expectedCopyRoot, proof.entries)
+      spent("objectWorkload", started)
+      return measured
+    }
+  }
 
   // ---- #38246: the cheap gate, retirement batches only ----------------------------------
   // #38198 measured the sweep spending its whole proof budget (960 s) on about seven entries while roughly 230 copies a

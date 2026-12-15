@@ -53,6 +53,7 @@ import {
   DEFAULT_NON_OBJECT_METADATA_BOUNDS,
   GATE_ORDER,
   inspectRetainedEntryInBatch,
+  type RetentionVerifyOptions,
   type RetentionVerifyResult,
   retentionRemovalBoundary,
   verifyRetainedEntry,
@@ -2381,6 +2382,9 @@ describe("retention verify cheap gate (#38246)", () => {
    */
   let lastHead = ""
   const published: typeof defaultGitRun = (args, options) => {
+    if (args.includes("ls-remote")) {
+      return { code: 0, stdout: lastHead === "" ? "" : `${lastHead}\trefs/heads/main\n`, stderr: "" }
+    }
     const result = defaultGitRun(args, options)
     if (result.code !== 0) return result
     if (args.includes("for-each-ref") && args.at(-1) === "refs/remotes") {
@@ -2395,13 +2399,13 @@ describe("retention verify cheap gate (#38246)", () => {
     // The predicate resolves each head before it asks the remote about it; remember the answer for ls-remote. A copy's
     // store is usually on a detached HEAD, so the head resolved is `HEAD`, not a branch name.
     if (args.includes("rev-parse") && !args.includes("--abbrev-ref")) lastHead = result.stdout.trim()
-    if (args.includes("ls-remote")) {
-      return { ...result, stdout: lastHead === "" ? "" : `${lastHead}\trefs/heads/main\n` }
-    }
     return result
   }
 
-  const batch = async (run: typeof defaultGitRun): Promise<RetentionVerifyResult> => {
+  const batch = async (
+    run: typeof defaultGitRun,
+    entryTimings?: RetentionVerifyOptions["entryTimings"],
+  ): Promise<RetentionVerifyResult> => {
     const estate = await scanEstate([fixtureRoot as string], [base.entry], undefined, Date.now)
     return await inspectRetainedEntryInBatch(
       {
@@ -2412,6 +2416,7 @@ describe("retention verify cheap gate (#38246)", () => {
         allowTemporaryArtifactDir: true,
         clock: eligible(),
         gitRun: run,
+        ...(entryTimings === undefined ? {} : { entryTimings }),
       },
       estate,
       [base.entry],
@@ -2419,10 +2424,12 @@ describe("retention verify cheap gate (#38246)", () => {
   }
 
   it("retires a provably redundant copy without the content or custody gates", async () => {
-    const proof = await batch(published)
+    const timings = vi.fn()
+    const proof = await batch(published, timings)
     expect(proof.verdict).toBe("candidate")
     expect(proof.cheapGate).toMatchObject({ state: "published" })
     expect(proof.cheapGate?.ms).toBeGreaterThanOrEqual(0)
+    expect(timings).toHaveBeenCalledWith({ kind: "spend", phase: "originLookup", ms: expect.any(Number) })
     expect(proof.certificate).toBeUndefined()
     const skipped = proof.gates.filter((gate) => gate.gate !== "identity-eligibility")
     expect(skipped).toHaveLength(GATE_ORDER.length - 1)

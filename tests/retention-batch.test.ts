@@ -1165,6 +1165,9 @@ describe("retention retirement batch (#33010)", async () => {
     // legitimately exceeds the graph spend and such a bound would only flake under load.
     expect(timing?.subphases?.witnessFsck).toBeDefined()
     expect(timing?.subphases?.witnessFsck ?? 0).toBeGreaterThanOrEqual(0)
+    const row = result.rows.find((candidate) => candidate.entry === entry)
+    expect(row?.gates).toMatchObject({ revParse: expect.any(Number), reachability: expect.any(Number) })
+    expect(row?.workload).toMatchObject({ objectCount: expect.any(Number), packBytes: expect.any(Number) })
     // Every nested operation the walk names keeps its own number; the certificate stage is the one that would silently
     // lose its spend if only fsck and the graph were wired to the entry record.
     expect(timing?.subphases?.witnessCertificates).toBeDefined()

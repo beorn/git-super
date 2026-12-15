@@ -59,6 +59,7 @@ import { CustodyRunScope } from "./retention-custody.ts"
 import type { GitRun, GitStreamFactory } from "./retention-contents.ts"
 import {
   inspectRetainedEntryInBatch,
+  type RetainedObjectWorkload,
   type RetentionVerifyOptions,
   type RetentionVerifyResult,
 } from "./retention-verify.ts"
@@ -185,6 +186,8 @@ export type BatchRow = Readonly<{
   gates?: Readonly<Record<string, number>>
   /** Milliseconds spent removing the entry and cleaning up its pointers; absent when nothing was deleted. */
   deleteMs?: number
+  /** Own loose and packed object records and packed data bytes, or the reason they were unreadable. */
+  workload?: RetainedObjectWorkload
 }>
 
 export type BatchWindow = Readonly<{
@@ -711,6 +714,8 @@ export async function retireRetainedBatch(
     fragments: Readonly<{ walked: number; reused: number }>
   }
   const timings = new Map<string, EntryTimingState>()
+  const heldTimings = new Map<string, Map<string, number>>()
+  const heldRows = new Map<string, Pick<BatchRow, "gates" | "workload">>()
   const timingFor = (entry: string): EntryTimingState => {
     const existing = timings.get(entry)
     if (existing !== undefined) return existing
@@ -759,6 +764,14 @@ export async function retireRetainedBatch(
         state.phases.set(event.phase, (state.phases.get(event.phase) ?? 0) + spend)
       }
     }
+  const recordHeldTiming =
+    (entry: string): NonNullable<RetentionVerifyOptions["entryTimings"]> =>
+    (event) => {
+      if (event.kind !== "spend") return
+      const phases = heldTimings.get(entry) ?? new Map<string, number>()
+      phases.set(event.phase, (phases.get(event.phase) ?? 0) + Math.max(0, event.ms))
+      heldTimings.set(entry, phases)
+    }
   const verifyOptions = (
     entry: string,
     phase: "pre" | "held",
@@ -779,7 +792,9 @@ export async function retireRetainedBatch(
       // 34127 (@cto turn58 (b)): the timings describe the PRELIMINARY proof only. A no-apply batch returns before the
       // held re-verification, and a held pass runs under the existing shared deadline with no per-entry slice to report,
       // so it keeps the existing held/window reporting rather than folding into these boundaries.
-      ...(phase === "pre" && rescan === undefined ? { entryTimings: recordEntryTiming(entry) } : {}),
+      ...(rescan === undefined
+        ? { entryTimings: phase === "pre" ? recordEntryTiming(entry) : recordHeldTiming(entry) }
+        : {}),
       // 34127 (@cto turn58): one clock for the entry's boundaries and the proof deadline it is measured against.
       monotonic,
       entry,
@@ -979,9 +994,17 @@ export async function retireRetainedBatch(
   // it, so the slow gate is named by every run's own JSON rather than by a hand profile after the fact.
   const result = (windows: BatchWindow[], stopped?: string): RetentionBatchResult => {
     for (const [entry, row] of rows) {
-      if (row.gates !== undefined) continue
-      const gates = gateTimings(preliminary.get(entry), timings.get(entry)?.subphases)
-      if (gates !== undefined) rows.set(entry, { ...row, gates })
+      const held = heldRows.get(entry)
+      const proof = preliminary.get(entry)
+      const gates = held === undefined ? gateTimings(proof, timings.get(entry)?.subphases) : held.gates
+      const workload = held?.workload ?? proof?.workload
+      if (gates !== undefined || workload !== undefined) {
+        rows.set(entry, {
+          ...row,
+          ...(gates === undefined ? {} : { gates }),
+          ...(workload === undefined ? {} : { workload }),
+        })
+      }
     }
     return batchResult(windows, stopped)
   }
@@ -1592,6 +1615,11 @@ export async function retireRetainedBatch(
             entries,
             heldIndex,
           )
+          const heldGates = gateTimings(held, heldTimings.get(entry))
+          heldRows.set(entry, {
+            ...(heldGates === undefined ? {} : { gates: heldGates }),
+            ...(held.workload === undefined ? {} : { workload: held.workload }),
+          })
           recordWarnings(held, "held")
           const before = proofFacts(pre)
           const after = held.verdict === "candidate" ? proofFacts(held) : undefined
@@ -1622,6 +1650,7 @@ export async function retireRetainedBatch(
               break
             }
             let phase = "deletion"
+            const deleteStarted = monotonic()
             try {
               // Invalidate selection before bulk removal: a kill/partial removal leaves a named manifest-less
               // remainder for the next census, never another automatically selected expired store (@cto d35ae483).
@@ -1644,8 +1673,7 @@ export async function retireRetainedBatch(
                 entry,
                 outcome: "failed",
                 reason: `${error instanceof Error ? error.message : String(error)}; ${phase} failed; actual entry state: ${state}; no retry`,
-                gates: gateTimings(held, timings.get(entry)?.subphases) ?? {},
-                deleteMs: Math.round(monotonic() - entryStarted),
+                deleteMs: Math.round(monotonic() - deleteStarted),
               })
               stopped = `retirement-partial at ${entry}; the batch deleted nothing more`
               break
@@ -1660,8 +1688,7 @@ export async function retireRetainedBatch(
                   ? "absence verified"
                   : `absence verified; retired with no content or custody gate: ${held.cheapGate.reason} (${String(held.cheapGate.ms)} ms)`,
               evidence: after.path,
-              gates: gateTimings(held, timings.get(entry)?.subphases) ?? {},
-              deleteMs: Math.round(monotonic() - entryStarted),
+              deleteMs: Math.round(monotonic() - deleteStarted),
             })
           }
           lastEntryMs = monotonic() - entryStarted
