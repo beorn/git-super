@@ -161,6 +161,8 @@ export type RetentionVerifyResult = Readonly<{
   reasons: readonly string[]
   estate?: EstateScan | undefined
   contents?: readonly (ComponentContents | ComponentRoots)[] | undefined
+  /** Inclusive wall-clock cost of named Git operations and the witness-store walk. */
+  operations?: Readonly<Record<string, number>>
   workload?: RetainedObjectWorkload
   witnesses?: readonly WitnessIdentity[] | undefined
   /**
@@ -709,7 +711,11 @@ async function evaluateRetainedEntry(
   const emit = input.entryTimings
   const gitRun = input.gitRun ?? defaultGitRun
   const gitStream = input.gitStream ?? defaultGitStream
-  const spent = (phase: string, started: number) => emit?.({ kind: "spend", phase, ms: performance.now() - started })
+  const operations: Record<string, number> = {}
+  const recordOperation = (name: string, ms: number): void => {
+    operations[name] = (operations[name] ?? 0) + ms
+  }
+  const spent = (name: string, started: number) => recordOperation(name, performance.now() - started)
   const options: RetentionVerifyOptions =
     emit === undefined
       ? input
@@ -843,6 +849,7 @@ async function evaluateRetainedEntry(
       clock: clock.toISOString(),
       gates: ordered,
       reasons,
+      ...(Object.keys(operations).length === 0 ? {} : { operations }),
       ...(measuredWorkload === undefined ? {} : { workload: measuredWorkload }),
       coverage: { declaredNamespaceRoots, witnessStores, excluded: excludedAlternates(result.estate) },
     }
@@ -1621,8 +1628,10 @@ async function evaluateRetainedEntry(
                     }),
                   // 34127 (@cto turn60): only the operations' real durations are added up. The fsck window stays open
                   // under the graph walk, so window arithmetic would charge the graph time to fsck.
-                  onPhaseSpend: (name: string, ms: number) =>
-                    options.entryTimings?.({ kind: "spend", phase: name, ms }),
+                  onPhaseSpend: (name: string, ms: number) => {
+                    if (name === "witnessWalk") recordOperation(name, ms)
+                    else options.entryTimings?.({ kind: "spend", phase: name, ms })
+                  },
                 }),
           }),
       clock: monotonic,

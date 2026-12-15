@@ -184,6 +184,8 @@ export type BatchRow = Readonly<{
    * never reached is ABSENT, never zero, so "not evaluated" and "took no time" stay different answers.
    */
   gates?: Readonly<Record<string, number>>
+  /** Operation durations are inclusive of time also reported in the containing gate. */
+  operations?: Readonly<Record<string, number>>
   /** Milliseconds spent removing the entry and cleaning up its pointers; absent when nothing was deleted. */
   deleteMs?: number
   /** Own loose and packed object records and packed data bytes, or the reason they were unreadable. */
@@ -715,7 +717,7 @@ export async function retireRetainedBatch(
   }
   const timings = new Map<string, EntryTimingState>()
   const heldTimings = new Map<string, Map<string, number>>()
-  const heldRows = new Map<string, Pick<BatchRow, "gates" | "workload">>()
+  const heldRows = new Map<string, Pick<BatchRow, "gates" | "operations" | "workload">>()
   const timingFor = (entry: string): EntryTimingState => {
     const existing = timings.get(entry)
     if (existing !== undefined) return existing
@@ -997,11 +999,13 @@ export async function retireRetainedBatch(
       const held = heldRows.get(entry)
       const proof = preliminary.get(entry)
       const gates = held === undefined ? gateTimings(proof, timings.get(entry)?.subphases) : held.gates
+      const operations = held === undefined ? proof?.operations : held.operations
       const workload = held?.workload ?? proof?.workload
-      if (gates !== undefined || workload !== undefined) {
+      if (gates !== undefined || operations !== undefined || workload !== undefined) {
         rows.set(entry, {
           ...row,
           ...(gates === undefined ? {} : { gates }),
+          ...(operations === undefined ? {} : { operations }),
           ...(workload === undefined ? {} : { workload }),
         })
       }
@@ -1618,6 +1622,7 @@ export async function retireRetainedBatch(
           const heldGates = gateTimings(held, heldTimings.get(entry))
           heldRows.set(entry, {
             ...(heldGates === undefined ? {} : { gates: heldGates }),
+            ...(held.operations === undefined ? {} : { operations: held.operations }),
             ...(held.workload === undefined ? {} : { workload: held.workload }),
           })
           recordWarnings(held, "held")

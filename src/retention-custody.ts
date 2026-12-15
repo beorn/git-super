@@ -1517,6 +1517,7 @@ async function indexWitnessStores(
   stopWhen?: (storeRecords: readonly DurableRefRecord[]) => Promise<boolean>,
 ): Promise<Awaited<ReturnType<typeof indexWitnessStoresReported>>> {
   const phaseStats = { witnessFsckMs: 0, refGraphMs: 0, refGraphEntered: false }
+  const walkStarted = performance.now()
   onPhaseEnter?.("witnessFsck")
   try {
     return await indexWitnessStoresReported(
@@ -1546,6 +1547,7 @@ async function indexWitnessStores(
     // under the graph walk, so reporting both windows would count the graph twice.
     onPhaseSpend?.("witnessFsck", phaseStats.witnessFsckMs)
     if (phaseStats.refGraphEntered) onPhaseSpend?.("refGraph", phaseStats.refGraphMs)
+    onPhaseSpend?.("witnessWalk", performance.now() - walkStarted)
   }
 }
 

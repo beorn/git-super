@@ -1166,8 +1166,11 @@ describe("retention retirement batch (#33010)", async () => {
     expect(timing?.subphases?.witnessFsck).toBeDefined()
     expect(timing?.subphases?.witnessFsck ?? 0).toBeGreaterThanOrEqual(0)
     const row = result.rows.find((candidate) => candidate.entry === entry)
-    expect(row?.gates).toMatchObject({ revParse: expect.any(Number), reachability: expect.any(Number) })
+    expect(row?.operations).toMatchObject({ revParse: expect.any(Number), reachability: expect.any(Number) })
+    expect(row?.operations?.witnessWalk).toBeGreaterThanOrEqual(graphDelayMs)
     expect(row?.workload).toMatchObject({ objectCount: expect.any(Number), packBytes: expect.any(Number) })
+    if (row?.workload === undefined || "unavailable" in row.workload) throw new Error("expected retained workload")
+    expect(row.workload.objectCount).toBeGreaterThan(0)
     // Every nested operation the walk names keeps its own number; the certificate stage is the one that would silently
     // lose its spend if only fsck and the graph were wired to the entry record.
     expect(timing?.subphases?.witnessCertificates).toBeDefined()
