@@ -13,7 +13,7 @@
  * merge-joined against that index, so peak memory is the sort run buffer plus a line per stream,
  * not a 20,000,000-entry Map.
  */
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { alternateEntries } from "./alternates.ts"
 import { tryGit, withGitTimeout } from "./git.ts"
@@ -862,6 +862,27 @@ function alternateClosure(
   return { status: "ok", stores }
 }
 
+/**
+ * #44485: the folder's mtime (ISO) when it is a tree of directories only, with no file, link or other entry at any
+ * depth; undefined otherwise, or when any part cannot be read (an unreadable tree is never called empty).
+ */
+function emptyDirectoryTreeMtime(dir: string): string | undefined {
+  try {
+    const stack = [dir]
+    while (stack.length > 0) {
+      const current = stack.pop() as string
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        if (!entry.isDirectory()) return undefined
+        stack.push(join(current, entry.name))
+      }
+    }
+    return lstatSync(dir).mtime.toISOString()
+  } catch {
+    // silent-fallback-allow: an unreadable tree is never called empty; the caller keeps the old refusal, which names it
+    return undefined
+  }
+}
+
 /** True only when `lstatSync` proves the path absent by ENOENT/ENOTDIR; EACCES and other errors return false. */
 function isPathAbsentEnoent(path: string): boolean {
   try {
@@ -877,7 +898,8 @@ async function objectFormat(
   gitDir: string,
   run: GitRun,
 ): Promise<
-  { status: "ok"; format: string } | { status: "unknown"; detail: string; vanished?: string; dirVanished?: true }
+  | { status: "ok"; format: string }
+  | { status: "unknown"; detail: string; vanished?: string; dirVanished?: true; emptyNonRepository?: string }
 > {
   const result = await run([`--git-dir=${gitDir}`, "rev-parse", "--show-object-format"])
   refuseSuccessfulStderr(result, `rev-parse --show-object-format in ${gitDir}`)
@@ -888,7 +910,13 @@ async function objectFormat(
     const dirAbsent = isPathAbsentEnoent(gitDir)
     if (dirAbsent) return { status: "unknown", detail, vanished: gitDir, dirVanished: true }
     const headAbsent = isPathAbsentEnoent(join(gitDir, "HEAD"))
-    return headAbsent ? { status: "unknown", detail, vanished: gitDir } : { status: "unknown", detail }
+    if (!headAbsent) return { status: "unknown", detail }
+    // #44485 (@cto, 2026-12-15): a folder that is not a repository and holds no files at any depth proves nothing and
+    // can lose nothing; it is skipped by name with its mtime, never deleted. One with any file stays the old refusal.
+    const empty = emptyDirectoryTreeMtime(gitDir)
+    return empty === undefined
+      ? { status: "unknown", detail, vanished: gitDir }
+      : { status: "unknown", detail, vanished: gitDir, emptyNonRepository: empty }
   }
   const format = result.stdout.trim()
   if (format !== "sha1" && format !== "sha256") {
@@ -1324,6 +1352,14 @@ async function readWitnessStore(
       // object or fragment; drop that one store by name instead of failing the walk. Any other error (including
       // EACCES) stays fatal.
       if (format.dirVanished === true) return { kind: "vanished", store, gitDir }
+      // #44485 (@cto, 2026-12-15): skipped by name like any store that proves nothing; excluding it keeps entries.
+      if (format.emptyNonRepository !== undefined) {
+        return {
+          kind: "corrupt",
+          gitDir,
+          detail: `empty non-repository witness, no files, mtime ${format.emptyNonRepository}`,
+        }
+      }
       if (format.vanished !== undefined) throw new VanishedStoreError(format.vanished, format.detail)
       throw new UnknownError(format.detail)
     }

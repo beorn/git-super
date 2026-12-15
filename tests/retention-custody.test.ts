@@ -3026,6 +3026,53 @@ describe("42533: the witness walk stops once every at-risk object has appeared",
     expect(result.detail).toContain(`${gone} (vanished)`)
   })
 
+  // #44485 (@cto, @cpo/plat note 2026-12-15 08:35): a witness folder that is not a repository and holds no files (the
+  // live /hh/var/@dev1/25073/apply-proof.tR5gCy/origin.git: six directories, no files) is skipped and named in the
+  // result with its mtime, never deleted. Before, rev-parse failed with HEAD absent and the whole entry stopped
+  // unknown, so every store whose walk reached it was kept for another night.
+  test("an empty non-repository witness folder is skipped by name and the store is still checked", async () => {
+    const fixture = threeStores("git-super-custody-empty-witness-")
+    const emptyGitDir = join(tmp("aaa-git-super-custody-empty-witness-"), "origin.git")
+    for (const dir of ["objects/info", "objects/pack", "refs/heads", "refs/tags"]) {
+      mkdirSync(join(emptyGitDir, dir), { recursive: true })
+    }
+    const sidecarDir = tmp("git-super-custody-empty-witness-sidecars-")
+    const component = await componentOf([fixture.source.head], sidecarDir, "owned", {
+      [fixture.source.head]: "commit",
+    })
+    const result = await scanCustody(
+      fixture.source.root,
+      [component],
+      [join(emptyGitDir, "objects"), ...fixture.stores],
+      [],
+      { sidecarDir, witnessWalk: "until-covered", witnessStoresAreCanonical: true },
+    )
+    expect(result.status, result.detail).toBe("pass")
+    expect(result.vanishedAtRead).toBeUndefined()
+    expect(result.detail).toContain(`${emptyGitDir} (empty non-repository witness, no files, mtime `)
+    expect(existsSync(emptyGitDir)).toBe(true)
+  })
+
+  test("a non-repository witness folder that holds a file is not skipped as empty", async () => {
+    const fixture = threeStores("git-super-custody-nonempty-witness-")
+    const strayGitDir = join(tmp("aaa-git-super-custody-nonempty-witness-"), "origin.git")
+    mkdirSync(join(strayGitDir, "objects", "pack"), { recursive: true })
+    writeFileSync(join(strayGitDir, "objects", "pack", "stray"), "x")
+    const sidecarDir = tmp("git-super-custody-nonempty-witness-sidecars-")
+    const component = await componentOf([fixture.source.head], sidecarDir, "owned", {
+      [fixture.source.head]: "commit",
+    })
+    const result = await scanCustody(
+      fixture.source.root,
+      [component],
+      [join(strayGitDir, "objects"), ...fixture.stores],
+      [],
+      { sidecarDir, witnessWalk: "until-covered", witnessStoresAreCanonical: true },
+    )
+    expect(result.status, result.detail).toBe("unknown")
+    expect(result.detail).not.toContain("empty non-repository witness")
+  })
+
   test.each(["another witness survives", "only witness vanishes"])(
     "a witness store deleted mid-walk is dropped by name and the run finishes (%s)",
     async (mode) => {
