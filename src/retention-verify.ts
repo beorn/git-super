@@ -477,7 +477,7 @@ function inside(parent: string, path: string): boolean {
 function insideAny(roots: readonly string[]): (path: string) => boolean {
   const resolved = new Set(roots.map((root) => resolve(root)))
   return (path: string): boolean => {
-    for (let current = resolve(path); ; ) {
+    for (let current = resolve(path); ;) {
       if (resolved.has(current)) return true
       const parent = dirname(current)
       if (parent === current) return false
