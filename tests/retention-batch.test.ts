@@ -495,6 +495,10 @@ describe("retention retirement batch (#33010)", async () => {
       JSON.stringify(result.rows),
     ).toEqual(["retired", "retired"])
     expect(result.windows[0]?.entries).toEqual([...input.entries].reverse())
+    expect(result.rows[0]).toMatchObject({
+      preliminaryOperations: { revParse: expect.any(Number) },
+      operations: { revParse: expect.any(Number) },
+    })
   })
 
   it("a borrower kept by held re-verification also keeps its candidate lender", async () => {
@@ -2263,6 +2267,7 @@ describe("retention retirement batch (#33010)", async () => {
     expect(vanishedOnce).toBe(true)
     expect(row?.outcome, row?.reason).toBe("would-retire")
     expect(row?.reason ?? "").not.toContain("vanished under it")
+    expect(row?.operations).toMatchObject({ revParse: expect.any(Number), witnessWalk: expect.any(Number) })
   })
 
   // #42533 (@cto 1fed80e2, @chief bf9f2fc5): a vanish round re-reads the vanished stores, never the whole estate. On hab1
