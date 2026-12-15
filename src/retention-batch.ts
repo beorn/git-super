@@ -184,8 +184,10 @@ export type BatchRow = Readonly<{
    * never reached is ABSENT, never zero, so "not evaluated" and "took no time" stay different answers.
    */
   gates?: Readonly<Record<string, number>>
-  /** Operation durations are inclusive of time also reported in the containing gate. */
+  /** Operations from held verification when reached, otherwise from the preliminary attempts. */
   operations?: Readonly<Record<string, number>>
+  /** Operations paid before held verification, including any fresh preliminary attempts. */
+  preliminaryOperations?: Readonly<Record<string, number>>
   /** Milliseconds spent removing the entry and cleaning up its pointers; absent when nothing was deleted. */
   deleteMs?: number
   /** Own loose and packed object records and packed data bytes, or the reason they were unreadable. */
@@ -662,6 +664,14 @@ export async function retireRetainedBatch(
   if (new Set(entries).size !== entries.length) throw new Error("batch names an entry twice")
   const rows = new Map<string, BatchRow>()
   const preliminary = new Map<string, RetentionVerifyResult>()
+  const preliminarySpends = new Map<string, Record<string, number>>()
+  const recordPreliminary = (entry: string, proof: RetentionVerifyResult): void => {
+    preliminary.set(entry, proof)
+    if (proof.operations === undefined) return
+    const spends = preliminarySpends.get(entry) ?? {}
+    for (const [name, ms] of Object.entries(proof.operations)) spends[name] = (spends[name] ?? 0) + ms
+    preliminarySpends.set(entry, spends)
+  }
   const warnings: { entry: string; phase: "pre" | "held"; message: string }[] = []
   // 34127 (@cto 2026-11-24): set once the preliminary pass has ordered its proved entries; absent until then.
   let candidatesForResult: readonly string[] | undefined = undefined
@@ -781,8 +791,8 @@ export async function retireRetainedBatch(
     /**
      * 34127 (@cto 536e2c15): a vanish rescan must not join the pass scopes. Both memoize what they read — the index
      * keeps a failed build for the rest of the phase, the run scope keeps per-store verdicts — so a store that came
-     * back would be replayed as still gone. Each round gets its own pair, and it reports no entry timings: those
-     * describe the preliminary proof, which already ended.
+     * back would be replayed as still gone. Each round gets its own pair. Its operations count toward preliminary
+     * spend, while the initial proof's entry intervals and deadline accounting remain its own.
      */
     rescan?: CustodyRunScope,
   ): RetentionVerifyOptions => {
@@ -794,9 +804,8 @@ export async function retireRetainedBatch(
       // 34127 (@cto turn58 (b)): the timings describe the PRELIMINARY proof only. A no-apply batch returns before the
       // held re-verification, and a held pass runs under the existing shared deadline with no per-entry slice to report,
       // so it keeps the existing held/window reporting rather than folding into these boundaries.
-      ...(rescan === undefined
-        ? { entryTimings: phase === "pre" ? recordEntryTiming(entry) : recordHeldTiming(entry) }
-        : {}),
+      entryTimings:
+        rescan !== undefined ? () => undefined : phase === "pre" ? recordEntryTiming(entry) : recordHeldTiming(entry),
       // 34127 (@cto turn58): one clock for the entry's boundaries and the proof deadline it is measured against.
       monotonic,
       entry,
@@ -999,13 +1008,20 @@ export async function retireRetainedBatch(
       const held = heldRows.get(entry)
       const proof = preliminary.get(entry)
       const gates = held === undefined ? gateTimings(proof, timings.get(entry)?.subphases) : held.gates
-      const operations = held === undefined ? proof?.operations : held.operations
+      const preliminaryOperations = preliminarySpends.get(entry)
+      const operations = held === undefined ? preliminaryOperations : held.operations
       const workload = held?.workload ?? proof?.workload
-      if (gates !== undefined || operations !== undefined || workload !== undefined) {
+      if (
+        gates !== undefined ||
+        operations !== undefined ||
+        preliminaryOperations !== undefined ||
+        workload !== undefined
+      ) {
         rows.set(entry, {
           ...row,
           ...(gates === undefined ? {} : { gates }),
           ...(operations === undefined ? {} : { operations }),
+          ...(held === undefined || preliminaryOperations === undefined ? {} : { preliminaryOperations }),
           ...(workload === undefined ? {} : { workload }),
         })
       }
@@ -1055,7 +1071,7 @@ export async function retireRetainedBatch(
       reused: preScope.fragmentUse.reused - fragmentsBefore.reused,
     }
     recordWarnings(proof, "pre")
-    preliminary.set(entry, proof)
+    recordPreliminary(entry, proof)
     cheapTally(proof)
     if (proof.verdict !== "candidate") {
       // An entry whose own share ran out is unknown because of the schedule, never because its store looked corrupt and
@@ -1117,7 +1133,7 @@ export async function retireRetainedBatch(
         roundIndex,
       )
       recordWarnings(proof, "pre")
-      preliminary.set(entry, proof)
+      recordPreliminary(entry, proof)
       if (proof.verdict === "candidate") {
         kept.delete(entry)
       } else {
