@@ -13,7 +13,7 @@
  * merge-joined against that index, so peak memory is the sort run buffer plus a line per stream,
  * not a 20,000,000-entry Map.
  */
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { alternateEntries } from "./alternates.ts"
 import { tryGit, withGitTimeout } from "./git.ts"
@@ -863,24 +863,99 @@ function alternateClosure(
 }
 
 /**
- * #44485: the folder's mtime (ISO) when it is a tree of directories only, with no file, link or other entry at any
- * depth; undefined otherwise, or when any part cannot be read (an unreadable tree is never called empty).
+ * #44485 part 1b: a folder that failed to open and changed this recently may be mid-write or mid-delete (#42533's raced
+ * HEAD), so it keeps the vanish path and its bounded re-read; one older than this is stable and is excluded by name.
+ * Either way nothing is freed on its account: exclusion and a kept vanish both leave the entry kept or unknown.
  */
-function emptyDirectoryTreeMtime(dir: string): string | undefined {
+const NOT_REPOSITORY_SETTLED_MS = 10 * 60 * 1000
+
+/** #44485: entries a not-a-repository witness's size walk visits before it reports a lower bound. */
+const NOT_REPOSITORY_SIZE_ENTRIES = 100_000
+
+/**
+ * #44485 part 1b (@cto fae5f893): why a witness folder failed to open as a repository, and what it holds, for the
+ * name it is excluded under. `empty non-repository` only when every entry at every depth was read and is a directory.
+ */
+export interface NotRepositoryWitness {
+  readonly kind: "empty non-repository" | "no HEAD" | "missing commondir" | "other"
+  readonly mtime: string
+  readonly files: number
+  readonly bytes: number
+  /** False when the walk stopped at its entry bound or met an entry it could not read: the size is a lower bound. */
+  readonly complete: boolean
+  /** False when the folder changed within {@link NOT_REPOSITORY_SETTLED_MS}: it may be moving, so it is not excluded. */
+  readonly settled: boolean
+}
+
+function notRepositoryWitness(gitDir: string, stderr: string, headAbsent: boolean): NotRepositoryWitness | undefined {
+  // An unreadable folder (EACCES) is not a folder that failed to open as a repository: it stays the fatal refusal
+  // @cto e22aae8c pinned, since nothing here can say what it holds.
   try {
-    const stack = [dir]
-    while (stack.length > 0) {
-      const current = stack.pop() as string
-      for (const entry of readdirSync(current, { withFileTypes: true })) {
-        if (!entry.isDirectory()) return undefined
-        stack.push(join(current, entry.name))
-      }
-    }
-    return lstatSync(dir).mtime.toISOString()
+    readdirSync(gitDir)
   } catch {
-    // silent-fallback-allow: an unreadable tree is never called empty; the caller keeps the old refusal, which names it
+    // silent-fallback-allow: the caller keeps the fatal refusal, which names the store and the error
     return undefined
   }
+  let files = 0
+  let bytes = 0
+  let visited = 0
+  let complete = true
+  const stack = [gitDir]
+  while (stack.length > 0) {
+    const current = stack.pop() as string
+    let entries: Dirent[]
+    try {
+      entries = readdirSync(current, { withFileTypes: true })
+    } catch {
+      // silent-fallback-allow: an unreadable folder makes the size a named lower bound, never an empty tree
+      complete = false
+      continue
+    }
+    for (const entry of entries) {
+      if (++visited > NOT_REPOSITORY_SIZE_ENTRIES) {
+        complete = false
+        stack.length = 0
+        break
+      }
+      const path = join(current, entry.name)
+      if (entry.isDirectory()) {
+        stack.push(path)
+        continue
+      }
+      files++
+      try {
+        bytes += lstatSync(path).size
+      } catch {
+        // silent-fallback-allow: a file that cannot be stat-ed makes the size a named lower bound
+        complete = false
+      }
+    }
+  }
+  let mtime = "unknown"
+  let settled = false
+  try {
+    const changed = lstatSync(gitDir).mtimeMs
+    mtime = new Date(changed).toISOString()
+    settled = Date.now() - changed >= NOT_REPOSITORY_SETTLED_MS
+  } catch {
+    // silent-fallback-allow: an unknown mtime is named in the detail and never counts as settled
+    complete = false
+  }
+  const kind = /commondir/u.test(stderr)
+    ? "missing commondir"
+    : !headAbsent
+      ? "other"
+      : files === 0 && complete
+        ? "empty non-repository"
+        : "no HEAD"
+  return { kind, mtime, files, bytes, complete, settled }
+}
+
+/** The name a not-a-repository witness is excluded under; the empty kind keeps part 1's wording. */
+function notRepositoryDetail(witness: NotRepositoryWitness): string {
+  if (witness.kind === "empty non-repository") return `empty non-repository witness, no files, mtime ${witness.mtime}`
+  const size = `${witness.complete ? "" : "at least "}${String(witness.files)} file(s), ${String(witness.bytes)} B`
+  return `${witness.kind} witness, not openable as a repository, ${size}, mtime ${witness.mtime}`
 }
 
 /** True only when `lstatSync` proves the path absent by ENOENT/ENOTDIR; EACCES and other errors return false. */
@@ -899,7 +974,14 @@ async function objectFormat(
   run: GitRun,
 ): Promise<
   | { status: "ok"; format: string }
-  | { status: "unknown"; detail: string; vanished?: string; dirVanished?: true; emptyNonRepository?: string }
+  | {
+      status: "unknown"
+      detail: string
+      vanished?: string
+      dirVanished?: true
+      /** #44485 part 1b: set for every failure to open that is neither a vanished folder nor a deadline cut. */
+      notRepository?: NotRepositoryWitness
+    }
 > {
   const result = await run([`--git-dir=${gitDir}`, "rev-parse", "--show-object-format"])
   refuseSuccessfulStderr(result, `rev-parse --show-object-format in ${gitDir}`)
@@ -909,14 +991,18 @@ async function objectFormat(
     // alone — never existsSync, which swallows EACCES as false. An unreadable (chmod 000) store is never vanished.
     const dirAbsent = isPathAbsentEnoent(gitDir)
     if (dirAbsent) return { status: "unknown", detail, vanished: gitDir, dirVanished: true }
+    // A child the shared budget killed is a scheduling result, never a folder that failed to open.
+    if (result.timedOut === true) return { status: "unknown", detail }
     const headAbsent = isPathAbsentEnoent(join(gitDir, "HEAD"))
-    if (!headAbsent) return { status: "unknown", detail }
-    // #44485 (@cto, 2026-12-15): a folder that is not a repository and holds no files at any depth proves nothing and
-    // can lose nothing; it is skipped by name with its mtime, never deleted. One with any file stays the old refusal.
-    const empty = emptyDirectoryTreeMtime(gitDir)
-    return empty === undefined
-      ? { status: "unknown", detail, vanished: gitDir }
-      : { status: "unknown", detail, vanished: gitDir, emptyNonRepository: empty }
+    // #44485 part 1 and 1b (@cto e22aae8c, fae5f893): a folder that fails to open as a repository is classified and
+    // sized here; a WITNESS read excludes it by name (it proves nothing), a candidate's own store still refuses.
+    const notRepository = notRepositoryWitness(gitDir, result.stderr, headAbsent)
+    return {
+      status: "unknown",
+      detail,
+      ...(headAbsent ? { vanished: gitDir } : {}),
+      ...(notRepository === undefined ? {} : { notRepository }),
+    }
   }
   const format = result.stdout.trim()
   if (format !== "sha1" && format !== "sha256") {
@@ -1352,13 +1438,13 @@ async function readWitnessStore(
       // object or fragment; drop that one store by name instead of failing the walk. Any other error (including
       // EACCES) stays fatal.
       if (format.dirVanished === true) return { kind: "vanished", store, gitDir }
-      // #44485 (@cto, 2026-12-15): skipped by name like any store that proves nothing; excluding it keeps entries.
-      if (format.emptyNonRepository !== undefined) {
-        return {
-          kind: "corrupt",
-          gitDir,
-          detail: `empty non-repository witness, no files, mtime ${format.emptyNonRepository}`,
-        }
+      // #44485 part 1 and 1b (@cto e22aae8c, fae5f893): a witness that fails to open as a repository, empty or not,
+      // is excluded by name with its kind, size and mtime. It contributes no ref, fragment or tip, so excluding it can
+      // only leave an entry kept or unknown, never make one pass.
+      // A folder that changed in the last ten minutes keeps the vanish path below, so a raced HEAD is re-read.
+      const notRepository = format.notRepository
+      if (notRepository !== undefined && (notRepository.settled || notRepository.kind === "empty non-repository")) {
+        return { kind: "corrupt", gitDir, detail: notRepositoryDetail(notRepository) }
       }
       if (format.vanished !== undefined) throw new VanishedStoreError(format.vanished, format.detail)
       throw new UnknownError(format.detail)

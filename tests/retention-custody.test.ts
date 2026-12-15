@@ -18,6 +18,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { spawnSync } from "node:child_process"
@@ -3053,25 +3054,43 @@ describe("42533: the witness walk stops once every at-risk object has appeared",
     expect(existsSync(emptyGitDir)).toBe(true)
   })
 
-  test("a non-repository witness folder that holds a file is not skipped as empty", async () => {
-    const fixture = threeStores("git-super-custody-nonempty-witness-")
-    const strayGitDir = join(tmp("aaa-git-super-custody-nonempty-witness-"), "origin.git")
-    mkdirSync(join(strayGitDir, "objects", "pack"), { recursive: true })
-    writeFileSync(join(strayGitDir, "objects", "pack", "stray"), "x")
-    const sidecarDir = tmp("git-super-custody-nonempty-witness-sidecars-")
-    const component = await componentOf([fixture.source.head], sidecarDir, "owned", {
-      [fixture.source.head]: "commit",
-    })
-    const result = await scanCustody(
-      fixture.source.root,
-      [component],
-      [join(strayGitDir, "objects"), ...fixture.stores],
-      [],
-      { sidecarDir, witnessWalk: "until-covered", witnessStoresAreCanonical: true },
-    )
-    expect(result.status, result.detail).toBe("unknown")
-    expect(result.detail).not.toContain("empty non-repository witness")
-  })
+  // #44485 part 1b (@cto fae5f893): the census found 164 witness folders that hold files and no HEAD (125 of them
+  // @dev5 fixtures); each stopped every walk that reached it. A witness only adds evidence, so one that fails to open
+  // is excluded by name with its kind, size and mtime and the walk goes on: covered by the others, the store passes;
+  // covered by nothing else, it is unknown and kept. The folder itself is never touched.
+  test.each(["other witnesses cover the store", "the broken folder is the only witness"])(
+    "a witness folder with files and no HEAD is excluded by name (%s)",
+    async (mode) => {
+      const fixture = threeStores("git-super-custody-nohead-witness-")
+      const strayGitDir = join(tmp("aaa-git-super-custody-nohead-witness-"), "origin.git")
+      mkdirSync(join(strayGitDir, "objects", "pack"), { recursive: true })
+      writeFileSync(join(strayGitDir, "objects", "pack", "stray"), "xyz")
+      // Untouched for an hour, as the census's fixtures are for weeks: a folder changed in the last ten minutes may be
+      // mid-delete and keeps the vanish path (#42533's raced HEAD) instead.
+      const hourAgo = new Date(Date.now() - 3_600_000)
+      utimesSync(strayGitDir, hourAgo, hourAgo)
+      const sidecarDir = tmp("git-super-custody-nohead-witness-sidecars-")
+      const component = await componentOf([fixture.source.head], sidecarDir, "owned", {
+        [fixture.source.head]: "commit",
+      })
+      const alone = mode === "the broken folder is the only witness"
+      const result = await scanCustody(
+        fixture.source.root,
+        [component],
+        [join(strayGitDir, "objects"), ...(alone ? [] : fixture.stores)],
+        [],
+        { sidecarDir, witnessWalk: "until-covered", witnessStoresAreCanonical: true },
+      )
+      // Covered by nothing else, the entry is blocked: kept, never retired.
+      expect(result.status, result.detail).toBe(alone ? "blocked" : "pass")
+      expect(result.vanishedAtRead).toBeUndefined()
+      expect(result.detail).toContain(
+        `${strayGitDir} (no HEAD witness, not openable as a repository, 1 file(s), 3 B, mtime `,
+      )
+      if (alone) expect(result.detail).toMatch(/have no durable witness/u)
+      expect(existsSync(join(strayGitDir, "objects", "pack", "stray"))).toBe(true)
+    },
+  )
 
   test.each(["another witness survives", "only witness vanishes"])(
     "a witness store deleted mid-walk is dropped by name and the run finishes (%s)",
