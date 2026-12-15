@@ -660,7 +660,7 @@ describe("retention retirement batch (#33010)", async () => {
           if (key === "ms" || key.endsWith("Ms")) return 0
           if (typeof value === "string") return value.replace(/\b\d+(?:\.\d+)?\s?ms\b/gu, "<ms>")
           if (
-            ["phases", "subphases", "proofPhases", "gates"].includes(key) &&
+            ["phases", "subphases", "proofPhases", "gates", "operations"].includes(key) &&
             value !== null &&
             typeof value === "object"
           ) {
