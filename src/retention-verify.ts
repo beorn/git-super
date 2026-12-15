@@ -469,6 +469,23 @@ function inside(parent: string, path: string): boolean {
   return part === "" || (part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part))
 }
 
+/**
+ * #44485: `inside(root, path)` for any of `roots`, by walking the path's parents through a Set. The witness filter
+ * asked every estate object directory (about 298k on hab1) against every member a run retires, once per entry: fine
+ * at 20 members, a CPU loop past its budget at the quick pass's 14,571 (measured 2026-12-15: 65% of a profiled run).
+ */
+function insideAny(roots: readonly string[]): (path: string) => boolean {
+  const resolved = new Set(roots.map((root) => resolve(root)))
+  return (path: string): boolean => {
+    for (let current = resolve(path); ; ) {
+      if (resolved.has(current)) return true
+      const parent = dirname(current)
+      if (parent === current) return false
+      current = parent
+    }
+  }
+}
+
 /** Count stored records from the proof's existing manifest, without walking the object graph or its alternates. */
 function readObjectWorkload(root: string, entries: Readonly<Record<string, ManifestEntry>>): RetainedObjectWorkload {
   let objectCount = 0
@@ -1424,10 +1441,8 @@ async function evaluateRetainedEntry(
   const broken = new Set(estate.danglingAlternates.map((line) => line.store))
   // In a batch every member is removed, so none of them may witness another's custody; nor may any entry this run
   // retires in another chunk (#42533, @cto c9569057 condition 1).
-  const notWitnesses = [...removalSet, ...(options.witnessExclusion ?? []).map((member) => resolve(member))]
-  witnessStores = estate.objectDirs.filter(
-    (path) => !notWitnesses.some((member) => inside(member, path)) && !broken.has(path),
-  )
+  const notWitness = insideAny([...removalSet, ...(options.witnessExclusion ?? [])])
+  witnessStores = estate.objectDirs.filter((path) => !notWitness(path) && !broken.has(path))
   const ownDangling = estate.danglingAlternates.filter((line) => inside(entryReal, line.store))
   const firstOwn = ownDangling[0]
   if (firstOwn !== undefined) {
