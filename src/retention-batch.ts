@@ -138,6 +138,17 @@ export type RetentionBatchOptions = Readonly<{
    */
   remoteRedundancy?: boolean
   /**
+   * #44485 (@cto 9463d1c2): the quick-first pass. An entry the redundancy fast path does not prove is kept by name with
+   * its `quickCheck` class and never walked.
+   */
+  quickOnly?: boolean
+  /**
+   * #44485 (@cto 6fc31882): the run's byte cap on what it deletes, checked before each delete against what the run had
+   * already deleted before this batch (`deletedBytes`, `deletedStores`). A delete that would cross it is refused and
+   * the batch stops by name; every later entry is kept. Absent, nothing is capped here (the caller's own cap rules).
+   */
+  byteCap?: Readonly<{ limit: number; deletedBytes: number; deletedStores: number }>
+  /**
    * #38246 (@cto 2026-11-24T21:28Z): by default every entry asks the cheap nothing-unpublished gate first, so a copy
    * that holds nothing unique retires without the content and custody gates. `true` demands the full gates for every
    * entry; the production CLI never sets it, and a case proving the expensive path does.
@@ -177,6 +188,10 @@ export type BatchRow = Readonly<{
   entry: string
   outcome: "would-retire" | "retired" | "kept" | "failed" | "not-reached"
   reason: string
+  /** #44485: on a row a quick-only pass kept because its fast path did not prove it; see RetentionVerifyResult. */
+  quickCheck?: "unproven" | "undecided"
+  /** #44485: allocated bytes measured just before this entry's delete; on retired rows of a byte-capped run. */
+  bytes?: number
   evidence?: string
   /**
    * 34127 (@cto 2026-11-26): milliseconds per gate for the pass that decided this row, under the names the certificate
@@ -343,6 +358,8 @@ export type RetentionBatchResult = Readonly<{
    * receipts cost (#34920, @cto 34920-ranking-and-bare-r2). A report, never a gate.
    */
   bytesEvidence?: number
+  /** #44485: bytes this batch deleted, measured before each delete; present only on a byte-capped run. */
+  bytesDeleted?: number
   /** Set when the batch stopped early; every entry not yet deleted is kept. */
   stopped?: string
   /**
@@ -664,6 +681,8 @@ export async function retireRetainedBatch(
   if (new Set(entries).size !== entries.length) throw new Error("batch names an entry twice")
   const rows = new Map<string, BatchRow>()
   const preliminary = new Map<string, RetentionVerifyResult>()
+  // #44485 (@cto 6fc31882): what this batch itself deleted under a byte cap, added to what the run deleted before it.
+  const deletedHere = { bytes: 0, stores: 0 }
   const preliminarySpends = new Map<string, Record<string, number>>()
   const recordPreliminary = (entry: string, proof: RetentionVerifyResult): void => {
     preliminary.set(entry, proof)
@@ -817,6 +836,7 @@ export async function retireRetainedBatch(
       ...(options.gitStream === undefined ? {} : { gitStream: options.gitStream }),
       ...(options.targetBranch === undefined ? {} : { custodyTargetBranch: options.targetBranch }),
       ...(options.remoteRedundancy === undefined ? {} : { remoteRedundancy: options.remoteRedundancy }),
+      ...(options.quickOnly === undefined ? {} : { quickOnly: options.quickOnly }),
       ...(options.fullProof === undefined ? {} : { fullProof: options.fullProof }),
       ...(options.witnessExclusion === undefined ? {} : { witnessExclusion: options.witnessExclusion }),
       custodyRunScope: rescan ?? runScopeFor(phase),
@@ -919,6 +939,7 @@ export async function retireRetainedBatch(
   }
   const batchResult = (windows: BatchWindow[], stopped?: string): RetentionBatchResult => ({
     apply,
+    ...(options.byteCap === undefined ? {} : { bytesDeleted: deletedHere.bytes }),
     ...(cheapTotals.live + cheapTotals.fallThrough === 0 ? {} : { cheapGate: { ...cheapTotals } }),
     warnings,
     ...(Object.keys(phases).length === 0 ? {} : { proofPhases: { ...phases } }),
@@ -1011,7 +1032,9 @@ export async function retireRetainedBatch(
       const preliminaryOperations = preliminarySpends.get(entry)
       const operations = held === undefined ? preliminaryOperations : held.operations
       const workload = held?.workload ?? proof?.workload
+      const quickCheck = row.outcome === "kept" ? proof?.quickCheck : undefined
       if (
+        quickCheck !== undefined ||
         gates !== undefined ||
         operations !== undefined ||
         preliminaryOperations !== undefined ||
@@ -1023,6 +1046,7 @@ export async function retireRetainedBatch(
           ...(operations === undefined ? {} : { operations }),
           ...(held === undefined || preliminaryOperations === undefined ? {} : { preliminaryOperations }),
           ...(workload === undefined ? {} : { workload }),
+          ...(quickCheck === undefined ? {} : { quickCheck }),
         })
       }
     }
@@ -1670,6 +1694,24 @@ export async function retireRetainedBatch(
               rows.set(entry, { entry, outcome: "kept", reason: stopped })
               break
             }
+            let entryBytes: number | undefined
+            if (options.byteCap !== undefined) {
+              // #44485 (@cto 6fc31882): measured before the delete; the lstat above proved the entry is still here, so
+              // an empty answer cannot stand in for a path that was never read.
+              const measured = await measureRetainedBytes([entry])
+              const cap = options.byteCap
+              if (measured.unreadable > 0) {
+                stopped = `byte cap ${String(cap.limit)} B: ${entry} could not be measured (${String(measured.unreadable)} unreadable path(s)); rest kept`
+                rows.set(entry, { entry, outcome: "kept", reason: stopped })
+                break
+              }
+              if (cap.deletedBytes + deletedHere.bytes + measured.bytes > cap.limit) {
+                stopped = `byte cap ${String(cap.limit)} B reached after ${String(cap.deletedStores + deletedHere.stores)} stores (${String(cap.deletedBytes + deletedHere.bytes)} B deleted): deleting ${entry} (${String(measured.bytes)} B) would cross it; rest kept`
+                rows.set(entry, { entry, outcome: "kept", reason: stopped })
+                break
+              }
+              entryBytes = measured.bytes
+            }
             let phase = "deletion"
             const deleteStarted = monotonic()
             try {
@@ -1688,6 +1730,10 @@ export async function retireRetainedBatch(
                 }
               }
               verifiedRemoved.push(entry)
+              if (entryBytes !== undefined) {
+                deletedHere.bytes += entryBytes
+                deletedHere.stores += 1
+              }
             } catch (error) {
               const state = lstatSync(entry, { throwIfNoEntry: false }) === undefined ? "gone" : "partly present"
               rows.set(entry, {
@@ -1710,6 +1756,7 @@ export async function retireRetainedBatch(
                   : `absence verified; retired with no content or custody gate: ${held.cheapGate.reason} (${String(held.cheapGate.ms)} ms)`,
               evidence: after.path,
               deleteMs: Math.round(monotonic() - deleteStarted),
+              ...(entryBytes === undefined ? {} : { bytes: entryBytes }),
             })
           }
           lastEntryMs = monotonic() - entryStarted

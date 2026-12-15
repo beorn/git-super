@@ -78,6 +78,8 @@ export type RetentionBatchParams = Pick<
   | "proofDeadlineMs"
   | "targetBranch"
   | "retiredMaxAgeMs"
+  | "quickOnly"
+  | "byteCap"
 >
 export type RetentionRankParams = Readonly<{ entries: readonly string[]; root: string; deadlineMs: number }>
 export type RetentionChunksParams = Pick<
@@ -94,6 +96,8 @@ export type RetentionChunksParams = Pick<
   | "retiredMaxAgeMs"
   | "deadlineMs"
   | "targetBranch"
+  | "quickOnly"
+  | "byteCap"
 >
 export type PrivateStoreVerifyParams = Omit<PrivateStoreCandidateOptions, "git">
 export type PrivateStoreVerifyNode = CommandNode<CommandContext, PrivateStoreVerifyParams, PrivateStoreCandidateResult>
@@ -534,6 +538,27 @@ function retiredMaxAge(input: Readonly<Record<string, unknown>>): { retiredMaxAg
   return { retiredMaxAgeMs: age }
 }
 
+/**
+ * #44485 (@cto 9463d1c2, 6fc31882): the quick-only switch and the run's byte cap. The cap starts from nothing deleted;
+ * a quick-only apply without a cap is refused, as the CLI refuses it.
+ */
+function quickAndCap(input: Readonly<Record<string, unknown>>): Pick<RetentionBatchOptions, "quickOnly" | "byteCap"> {
+  if (input.quickOnly !== undefined && typeof input.quickOnly !== "boolean") {
+    throw new Error("retire-batch quickOnly must be a boolean")
+  }
+  const cap = input.maxDeleteBytes
+  if (cap !== undefined && (typeof cap !== "number" || !Number.isSafeInteger(cap) || cap < 0)) {
+    throw new Error("retire-batch maxDeleteBytes must be a whole number of bytes")
+  }
+  if (input.quickOnly === true && input.apply === true && cap === undefined) {
+    throw new Error("retire-batch quickOnly with apply needs maxDeleteBytes; an uncapped quick pass is refused")
+  }
+  return {
+    ...(input.quickOnly === true ? { quickOnly: true } : {}),
+    ...(cap === undefined ? {} : { byteCap: { limit: cap as number, deletedBytes: 0, deletedStores: 0 } }),
+  }
+}
+
 function batchBorrowerNamespaces(input: Readonly<Record<string, unknown>>): string[] {
   const roots = stringArray(input.borrowerNamespaceRoots, "borrowerNamespaceRoots")
   if (roots.some((root) => root.trim() === "")) throw new Error("--borrower-namespace requires a nonempty path")
@@ -567,6 +592,7 @@ const retentionBatch = commandNode<CommandContext, RetentionBatchParams, Retenti
       ...(input.apply === true ? { apply: true } : {}),
       ...(deadline === undefined ? {} : { proofDeadlineMs: deadline as number }),
       ...retiredMaxAge(input),
+      ...quickAndCap(input),
     }
   }),
   run: (context, input) =>
@@ -622,6 +648,7 @@ export const retentionChunks = commandNode<CommandContext, RetentionChunksParams
       ...(input.cursorFile === undefined ? {} : { cursorFile: input.cursorFile as string }),
       ...(deadline === undefined ? {} : { deadlineMs: deadline as number }),
       ...retiredMaxAge(input),
+      ...quickAndCap(input),
     }
   }),
   run: (context, input) =>

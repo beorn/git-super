@@ -1150,6 +1150,14 @@ async function runInvocation(
       "--custody-target-branch <branch>",
       "published branch gate 5 proves component heads against (37792); omitted keeps the witness and patch proofs",
     )
+    .option(
+      "--quick-only",
+      "keep by name every entry the redundancy fast path does not prove, never walking it (#44485 quick-first pass)",
+    )
+    .option(
+      "--max-delete-bytes <bytes>",
+      "byte cap on what this run deletes, checked before each delete; the delete that would cross it stops the run by name (#44485)",
+    )
     .argument("<entries...>", "exact retained entries selected by the caller")
     .action((entries: string[], _options, command) => {
       const globals = command.optsWithGlobals() as { json?: boolean }
@@ -1167,6 +1175,8 @@ async function runInvocation(
         cursorFile?: string
         batchDeadlineSeconds?: string
         custodyTargetBranch?: string
+        quickOnly?: boolean
+        maxDeleteBytes?: string
       }
       if (options.rankOnly === true) {
         if (options.borrowerNamespace.length > 0) {
@@ -1203,6 +1213,20 @@ async function runInvocation(
         usage = "git super worktree retention retire-batch: --rank-deadline-seconds applies only with --rank-only"
         return
       }
+      const maxDeleteBytes = options.maxDeleteBytes === undefined ? undefined : Number(options.maxDeleteBytes)
+      if (maxDeleteBytes !== undefined && (!Number.isSafeInteger(maxDeleteBytes) || maxDeleteBytes < 0)) {
+        usage = `git super worktree retention retire-batch: --max-delete-bytes must be a whole number of bytes, got ${String(options.maxDeleteBytes)}`
+        return
+      }
+      // #44485 (@cto 6fc31882): the quick pass may reach a thousand stores a night, so its deletes are always capped.
+      if (options.quickOnly === true && options.apply === true && maxDeleteBytes === undefined) {
+        usage = "git super worktree retention retire-batch: --quick-only --apply needs --max-delete-bytes; an uncapped quick pass is refused"
+        return
+      }
+      const capAndQuick = {
+        ...(options.quickOnly === true ? { quickOnly: true } : {}),
+        ...(maxDeleteBytes === undefined ? {} : { maxDeleteBytes }),
+      }
       const proofSeconds = options.proofDeadlineSeconds === undefined ? 960 : Number(options.proofDeadlineSeconds)
       if (!Number.isFinite(proofSeconds) || proofSeconds <= 0) {
         usage = `git super worktree retention retire-batch: --proof-deadline-seconds must be a positive number, got ${options.proofDeadlineSeconds}`
@@ -1235,6 +1259,7 @@ async function runInvocation(
             ...(options.cursorFile === undefined ? {} : { cursorFile: options.cursorFile }),
             deadlineMs: totalSeconds * 1000,
             retiredMaxAgeMs: RETIRED_MAX_AGE_MS,
+            ...capAndQuick,
           },
           json: globals.json === true,
           nul: false,
@@ -1260,6 +1285,7 @@ async function runInvocation(
           ...(options.custodyTargetBranch === undefined ? {} : { targetBranch: options.custodyTargetBranch }),
           proofDeadlineMs: proofSeconds * 1000,
           retiredMaxAgeMs: RETIRED_MAX_AGE_MS,
+          ...capAndQuick,
         },
         json: globals.json === true,
         nul: false,

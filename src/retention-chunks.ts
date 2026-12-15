@@ -84,6 +84,8 @@ export type RetentionChunkResult = Readonly<{
    * every chunk. Any skip makes the run partial, never complete.
    */
   skippedVanished: number
+  /** #44485: bytes deleted, measured before each delete, summed over chunks; present only on a byte-capped run. */
+  bytesDeleted?: number
   /** Every chunk's own byte figures summed, so a caller reads one total for the run. */
   bytesPlanned: number
   bytesEvidence: number
@@ -174,7 +176,9 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
     deadline === undefined ? Number.POSITIVE_INFINITY : Math.max(0, deadline - monotonic())
   const chunkSize = Math.max(1, Math.floor(options.chunkSize ?? DEFAULT_CHUNK_SIZE))
   const cursorFile = options.cursorFile ?? join(options.artifactDir, "cursor.json")
-  const ordered = rotate(options.entries, readCursor(cursorFile))
+  // #44485 (@cto 9463d1c2): a quick-only run keeps the caller's seeded order; rotating it by the walk's cursor would
+  // put the same stores at the head every night.
+  const ordered = options.quickOnly === true ? options.entries : rotate(options.entries, readCursor(cursorFile))
   // #43140: one walk record for the whole run, so each chunk's unlimited-depth delta compares against the same known
   // estate instead of rediscovering every store.
   const estateRecord = newEstateWalkRecord()
@@ -215,6 +219,7 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
   let bytesEvidence = 0
   let bytesSharedLinked = 0
   let bytesUnreadable = 0
+  let bytesDeleted = 0
   let at = 0
   let scanMs = 0
   let proofMs = 0
@@ -237,10 +242,23 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
       // #42533 (@cto c9569057 condition 1): no entry of this run witnesses another, whichever chunk it falls in.
       witnessExclusion: ordered,
       estateRecord,
+      // #44485 (@cto 6fc31882): the cap spans the run; each chunk learns what earlier chunks deleted.
+      ...(options.byteCap === undefined
+        ? {}
+        : {
+            byteCap: {
+              limit: options.byteCap.limit,
+              deletedBytes: options.byteCap.deletedBytes + bytesDeleted,
+              deletedStores: options.byteCap.deletedStores + retired,
+            },
+          }),
     }
     const remainingScanBounds = () => ({ ...scanBounds, scanMs: Math.min(remaining(), scanBounds.scanMs) })
     const proofBudgetAfterScan = (scanFinishedAt: number): number => {
       const proofTimeLeft = deadline === undefined ? Number.POSITIVE_INFINITY : Math.max(0, deadline - scanFinishedAt)
+      // #44485: a quick-only chunk takes what is left. Its entries cost seconds each and are already in random order, so
+      // an even share per chunk would only stop each chunk after its first few stores.
+      if (options.quickOnly === true) return proofTimeLeft
       return Math.min(proofTimeLeft, Math.max(MIN_CHUNK_MS, Math.floor(proofTimeLeft / chunksLeft)))
     }
     const apply = () =>
@@ -292,10 +310,12 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
     bytesEvidence += chunk.bytesEvidence ?? 0
     bytesSharedLinked += chunk.bytesSharedLinked ?? 0
     bytesUnreadable += chunk.bytesUnreadable ?? 0
+    bytesDeleted += chunk.bytesDeleted ?? 0
     at += slice.length
     const last = slice[slice.length - 1] as string
     nextCursor = at < ordered.length ? last : null
-    writeCursor(cursorFile, { lastExamined: last })
+    // #44485: the cursor is the walk pass's rotation; a quick-only run neither reads nor moves it.
+    if (options.quickOnly !== true) writeCursor(cursorFile, { lastExamined: last })
     options.afterChunk?.(chunk)
     if (chunk.stoppedKind === "shifted") {
       // #43140 (@cto cdf0aac0): the delta already kept every entry this chunk would have deleted, and there is no
@@ -339,6 +359,7 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
     skippedVanished,
     bytesPlanned,
     bytesEvidence,
+    ...(options.byteCap === undefined ? {} : { bytesDeleted }),
     ...(bytesSharedLinked === 0 ? {} : { bytesSharedLinked }),
     ...(bytesUnreadable === 0 ? {} : { bytesUnreadable }),
     ...(stopped === undefined ? {} : { stopped }),

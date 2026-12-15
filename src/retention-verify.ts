@@ -187,6 +187,11 @@ export type RetentionVerifyResult = Readonly<{
   vanishedAtRead?: readonly string[] | undefined
   explicitLoss?: RetentionExplicitLoss | undefined
   /**
+   * #44485 (@cto 9463d1c2): set only in a quick-only pass whose fast path did not prove the entry. `unproven`: every
+   * read answered and a tip is on none of the advertised refs. `undecided`: something was not read. Neither is deleted.
+   */
+  quickCheck?: "unproven" | "undecided" | undefined
+  /**
    * #38246 (@cto 2026-11-24T21:28Z): the cheap gate's answer for this entry, present whenever a retirement batch
    * asked it. `published` means every head is on a remote-tracking ref and no store the entry holds has a stash or a
    * note, so the content and custody gates were not paid for; `unpublished` and `unknown` fall through to the full
@@ -286,6 +291,12 @@ export type RetentionVerifyOptions = Readonly<{
    * case that proves the walk's own bounds — turns it off. The production CLI never sets it.
    */
   readonly remoteRedundancy?: boolean | undefined
+  /**
+   * #44485 (@cto 9463d1c2, 6fc31882): the quick-first pass. An entry whose redundancy fast path is not proven is kept by
+   * name and never walked: the walk costs 25 to 45 minutes a store, and the quick pass spends its budget on the stores
+   * the fast path proves in seconds. Refused with `remoteRedundancy: false` or a discard, which leave no fast path.
+   */
+  readonly quickOnly?: boolean | undefined
   /**
    * 37792 (@cto c1f3a921): the custody scan's own phase timings (connectivity, ref graph, certificates), handed up so
    * a batch receipt can separate a cold store's fsck from its ordered ref walk instead of reporting one proof total.
@@ -622,7 +633,7 @@ export async function redundancyCensus(
       proofs: readonly Readonly<{ component: string; proof: RemoteRedundancyProof }>[]
       detail: string
     }>
-  | Readonly<{ status: "unproven"; detail: string }>
+  | Readonly<{ status: "unproven"; detail: string; unreached?: true }>
 > {
   if (components.length === 0) return { status: "unproven", detail: "the entry names no component" }
   const run = options.gitRun ?? defaultGitRun
@@ -646,7 +657,11 @@ export async function redundancyCensus(
   )
   const proofs: Array<Readonly<{ component: string; proof: RemoteRedundancyProof }>> = []
   for (const [index, outcome] of outcomes.entries()) {
-    if (outcome.status !== "redundant") return { status: "unproven", detail: outcome.detail }
+    if (outcome.status !== "redundant") {
+      return outcome.unreached === true
+        ? { status: "unproven", detail: outcome.detail, unreached: true }
+        : { status: "unproven", detail: outcome.detail }
+    }
     proofs.push({ component: (components[index] as ComponentContents).component, proof: outcome.proof })
   }
   return {
@@ -788,6 +803,7 @@ async function evaluateRetainedEntry(
     vanishedAtRead?: RetentionVerifyResult["vanishedAtRead"]
     explicitLoss?: RetentionExplicitLoss | undefined
     cheapGate?: RetentionVerifyResult["cheapGate"]
+    quickCheck?: RetentionVerifyResult["quickCheck"]
     certificate?:
       | Readonly<{ path: string; digest: string; commonArtifactDir: string; warnings?: readonly string[] }>
       | undefined
@@ -1494,6 +1510,11 @@ async function evaluateRetainedEntry(
   // there (84 of 84 live certificates took it), so gate 4 checks only that every root is present. The ledger is built
   // below only if gate 5 falls to the witness walk, which reads the at-risk set.
   const fastPathPossible = options.discard === undefined && options.remoteRedundancy !== false
+  if (options.quickOnly === true && !fastPathPossible) {
+    throw new Error(
+      "a quick-only pass needs the redundancy fast path: it cannot run with a discard or with remoteRedundancy off",
+    )
+  }
   const contents: ContentsScan | ContentRootsScan = fastPathPossible
     ? await scanContentRoots(expectedCopyRoot, proof.entries, [entryReal], contentsOptions)
     : await scanContents(expectedCopyRoot, proof.entries, [entryReal], contentsOptions)
@@ -1560,6 +1581,23 @@ async function evaluateRetainedEntry(
       message: redundantCustody.detail,
       path: expectedCopyRoot,
     })
+  } else if (options.quickOnly === true) {
+    // #44485 (@cto 9463d1c2): the quick-first pass never walks. The entry is kept by name with the fast path's answer,
+    // and a later night's walk (or a quick pass after a push) decides it.
+    const quickCheck =
+      "unreached" in redundantCustody && redundantCustody.unreached === true ? "unproven" : "undecided"
+    result.quickCheck = quickCheck
+    push(
+      incomplete(
+        "positive-custody",
+        `quick check ${quickCheck}, witness walk not attempted in the quick-first pass: ${redundantCustody.detail}`,
+        {
+          path: expectedCopyRoot,
+          remedy: "Kept. The nightly walk pass, or a later quick pass once the tip is pushed, decides this entry.",
+        },
+      ),
+    )
+    return finish()
   } else {
     // 37792 (@cto 78e96f64 part 1): the heads each component's store holds, so the existing 37455-A ancestry proof runs
     // on this route too. A component whose heads cannot be read keeps the witness proof and is named, never dropped.

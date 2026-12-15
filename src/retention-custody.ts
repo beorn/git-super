@@ -2338,7 +2338,11 @@ export type RemoteRedundancyProof = Readonly<{
 
 export type RemoteRedundancyOutcome =
   | Readonly<{ status: "redundant"; proof: RemoteRedundancyProof }>
-  | Readonly<{ status: "unproven"; detail: string }>
+  /**
+   * #44485 (@cto 9463d1c2): `unreached` is the one definite no: every read answered and a tip is on none of the
+   * advertised refs. Every other unproven answer (no remote, a failed or cut read, an unreadable ref) is undecided.
+   */
+  | Readonly<{ status: "unproven"; detail: string; unreached?: true }>
 
 /**
  * How many advertised tips ONE `rev-list --not` walk carries. Every carried candidate is asked, chunk by chunk, so the
@@ -2673,9 +2677,11 @@ export async function proveRemoteRedundancy(
         }
       }
       if (remoteRef === undefined) {
-        return unproven(
-          `${label}: ${refs.join(", ")} at ${tip} is reachable from none of the ${String(advertised.length)} ref(s) ${remote} advertised at ${snapshot.takenAt}`,
-        )
+        return {
+          status: "unproven",
+          detail: `${label}: ${refs.join(", ")} at ${tip} is reachable from none of the ${String(advertised.length)} ref(s) ${remote} advertised at ${snapshot.takenAt}`,
+          unreached: true,
+        }
       }
       for (const ref of refs) reached.push({ ref, tip, remoteRef })
     }
