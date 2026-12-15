@@ -4,8 +4,8 @@
  *   eats the night, or a wrong proof that frees an unbounded set.
  * @level l2 (real git-super retained entries written by `worktree remove --retain`)
  * @consumer the nightly host-store-cleanup retained arm through yrd's `env retained --quick-first-seconds`
- * @testonly a fake monotonic clock and the afterChunk seam, so "the budget runs out after the first store" is a fact of
- *   the test rather than a race; no production path reads either.
+ * @testonly monotonic+afterChunk: a fake clock and a seam between chunks, so "the budget runs out after the first store"
+ *   is a fact of the test rather than a race; no production path reads either.
  * @reach fs-walk <fixture-only: estate scans visit mkdtempSync(tmpdir()) Git repositories>
  */
 import { execFileSync } from "node:child_process"
@@ -92,12 +92,15 @@ beforeAll(async () => {
 }, 180_000)
 
 afterAll(() => {
+  // raw-delete-allow: this file's own mkdtemp fixture root.
   rmSync(fixtureRoot, { recursive: true, force: true })
 })
 
 beforeEach(() => {
+  // raw-delete-allow: the retained root and artifacts under this file's own mkdtemp fixture root, restored from pristine.
   rmSync(root, { recursive: true, force: true })
   cpSync(pristine, root, { recursive: true })
+  // raw-delete-allow: the artifact directory under this file's own mkdtemp fixture root.
   rmSync(join(fixtureRoot, "artifacts"), { recursive: true, force: true })
 })
 

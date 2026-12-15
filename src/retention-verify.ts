@@ -1584,8 +1584,7 @@ async function evaluateRetainedEntry(
   } else if (options.quickOnly === true) {
     // #44485 (@cto 9463d1c2): the quick-first pass never walks. The entry is kept by name with the fast path's answer,
     // and a later night's walk (or a quick pass after a push) decides it.
-    const quickCheck =
-      "unreached" in redundantCustody && redundantCustody.unreached === true ? "unproven" : "undecided"
+    const quickCheck = "unreached" in redundantCustody && redundantCustody.unreached === true ? "unproven" : "undecided"
     result.quickCheck = quickCheck
     push(
       incomplete(

@@ -1220,7 +1220,8 @@ async function runInvocation(
       }
       // #44485 (@cto 6fc31882): the quick pass may reach a thousand stores a night, so its deletes are always capped.
       if (options.quickOnly === true && options.apply === true && maxDeleteBytes === undefined) {
-        usage = "git super worktree retention retire-batch: --quick-only --apply needs --max-delete-bytes; an uncapped quick pass is refused"
+        usage =
+          "git super worktree retention retire-batch: --quick-only --apply needs --max-delete-bytes; an uncapped quick pass is refused"
         return
       }
       const capAndQuick = {
