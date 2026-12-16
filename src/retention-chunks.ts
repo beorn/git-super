@@ -329,7 +329,7 @@ export async function retireRetainedBatchInChunks(options: RetentionChunkOptions
       stopped = chunk.stopped
       break
     }
-    if (chunk.stoppedKind === "deadline" || chunk.stoppedKind === "budget") {
+    if (chunk.stoppedKind === "deadline" || chunk.stoppedKind === "budget" || chunk.stoppedKind === "taken") {
       stopped = chunk.stopped
       // The chunk ended at its own share of the budget; the next one starts fresh only if time is left, which the loop
       // head decides. This record names the stop for the report either way.

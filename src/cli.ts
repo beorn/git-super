@@ -1691,7 +1691,10 @@ async function runInvocation(
     const batch = result as RetentionBatchResult
     // 34127 (@cto 2026-11-24 chunk ruling): a time stop is a success with a remainder. Only a condition stop (a shifted
     // census, a held lease, a partial retirement) or a failed row is a failure.
-    return (batch.stoppedKind === undefined || batch.stoppedKind === "deadline" || batch.stoppedKind === "budget") &&
+    return (batch.stoppedKind === undefined ||
+      batch.stoppedKind === "deadline" ||
+      batch.stoppedKind === "budget" ||
+      batch.stoppedKind === "taken") &&
       !batch.rows.some((row) => row.outcome === "failed")
       ? 0
       : 2

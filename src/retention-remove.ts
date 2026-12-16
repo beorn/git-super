@@ -3,7 +3,7 @@ import { lstatSync, readFileSync, readdirSync, realpathSync, rmSync } from "node
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { tmpdir } from "node:os"
 import { acquireFlockWithTimeout, type FlockHandle } from "@bearly/flock"
-import { DEFAULT_MUTATION_LOCK_WAIT_MS } from "./exclusive.ts"
+import { bumpWriterGeneration, DEFAULT_MUTATION_LOCK_WAIT_MS } from "./exclusive.ts"
 import { canonicalEstateScan, scanEstate, type EstateScan } from "./retention-estate.ts"
 import { runGit } from "./git.ts"
 import { publishArtifact } from "./retention-stream.ts"
@@ -386,6 +386,8 @@ async function runRetentionOperation(
       })
       if (acquired === null) return kept("lease-held", `Existing common lease ${commonPath} is held; entry preserved.`)
       commonLease = acquired
+      // #45701 (@cto c7db9a14): count this take while holding it, before anything is written under it.
+      bumpWriterGeneration(dirname(commonPath))
       phase = "owner-leases"
       leases = acquireRemovalWriterLeases(entry, undefined, {
         existingOnly: true,

@@ -5,16 +5,24 @@
  * @consumer Yrd worktree mutation store
  */
 
-import { existsSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { describe, expect, test, vi } from "vitest"
 import { setTimeout as delay } from "node:timers/promises"
 import { spawn } from "node:child_process"
 import { tryAcquireFlock } from "@bearly/flock"
 import { fileLockHolders, formatLockHolders } from "@bearly/flock/holders"
-import { acquireExclusive, DEFAULT_MUTATION_LOCK_WAIT_MS, reapStaleWriterLease } from "../src/exclusive.ts"
+import {
+  acquireExclusive,
+  bumpWriterGeneration,
+  DEFAULT_MUTATION_LOCK_WAIT_MS,
+  readWriterGeneration,
+  reapStaleWriterLease,
+  WRITER_GENERATION_FILE,
+} from "../src/exclusive.ts"
 
 vi.mock("node:timers/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:timers/promises")>()
@@ -355,6 +363,64 @@ describe("exclusive writer policy", () => {
         expect(existsSync(path)).toBe(true)
       } finally {
         holder?.release()
+      }
+    })
+  })
+
+  // #45701 (@cto c7db9a14): retention walks the estate without the lease and trusts that no leased writer ran since by
+  // the take count beside the lease, so every take must count, while holding, before it writes anything.
+  describe("the writer generation", () => {
+    test("counts each take: a missing count reads 0, a bump returns what it found and leaves no temporary file", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "git-super-generation-"))
+      try {
+        expect(readWriterGeneration(dir)).toBe(0)
+        expect(bumpWriterGeneration(dir)).toBe(0)
+        expect(bumpWriterGeneration(dir)).toBe(1)
+        expect(readWriterGeneration(dir)).toBe(2)
+        expect(readdirSync(dir)).toEqual([WRITER_GENERATION_FILE])
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+
+    test("a count it cannot read is loud, never read as 0", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "git-super-generation-"))
+      try {
+        await writeFile(join(dir, WRITER_GENERATION_FILE), "not a number\n")
+        expect(() => readWriterGeneration(dir)).toThrow(/holds no writer generation/u)
+        expect(() => bumpWriterGeneration(dir)).toThrow(/holds no writer generation/u)
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+
+    test("acquireExclusive counts its take while holding, before its operation runs", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "git-super-generation-"))
+      try {
+        const lock = await acquireExclusive(dir, { timeoutMs: 0 })
+        // Counted already, with the lease still held: a holder killed now has still counted.
+        expect(readWriterGeneration(dir)).toBe(1)
+        lock.release()
+        expect(readWriterGeneration(dir)).toBe(1)
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+
+    // A fifth site that flocks a writer lease without counting would let retention delete past a write it never saw.
+    test("every git-super source that flocks a lease also counts its take", () => {
+      const src = join(dirname(fileURLToPath(import.meta.url)), "..", "src")
+      const flocking = readdirSync(src)
+        .filter((name) => name.endsWith(".ts"))
+        .filter((name) => /\b(tryAcquireFlock|acquireFlockWithTimeout)\(/u.test(readFileSync(join(src, name), "utf8")))
+      expect(flocking.sort()).toEqual([
+        "exclusive.ts",
+        "retention-batch.ts",
+        "retention-remove.ts",
+        "worktree-removal.ts",
+      ])
+      for (const name of flocking) {
+        expect(readFileSync(join(src, name), "utf8"), name).toMatch(/\bbumpWriterGeneration\(/u)
       }
     })
   })

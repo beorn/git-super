@@ -4,14 +4,18 @@
  * per-entry bound. Every other gate still runs per entry, twice: a preliminary pass with no lease, then a held
  * re-verify under the lease whose facts must equal the preliminary ones before that entry is deleted.
  *
- * The lease is NOT held across the scan. Instead one lease window opens with {@link estateDelta}: the estate's SET of
- * object directories, alternates files, `objects` links and borrower registries must still be what the scan saw.
- * Writers that never take the lease exist (a hand-run clone or `git worktree add` writes an alternates file with no
- * lease); that comparison catches their changes before the delta. A new borrower added without a lease DURING
- * the held window is not detected by the reused scan (accepted limitation, @cto d35ae483). A changed delta ends the batch
- * with nothing deleted. The lease is then held with no gap through that window's deletes, and its hold time is
- * measured; the command stops once its deletion work after the delta would pass the budget (about 60 s, #42533). A
- * subsequent invocation scans afresh.
+ * The lease is NOT held across the scan, nor across {@link estateDelta} (#45701, @cto f2049fe0): the estate's SET of
+ * object directories, alternates files, `objects` links and borrower registries must still be what the scan saw, and
+ * that walk runs just BEFORE the lease, since under it a walk held every submit's lock for over 5 minutes. Writers
+ * that never take the lease exist (a hand-run clone or `git worktree add` writes an alternates file with no lease); the
+ * delta catches their changes up to its own walk. A new borrower added without a lease after that walk and during the
+ * held window is not detected (accepted limitation, @cto d35ae483; #45701 widens its window by the walk's length, the
+ * same class of risk, accepted by @cto f2049fe0). Writers that take the lease are caught by count instead: every taker
+ * counts its take beside the lease ({@link bumpWriterGeneration}), retention reads the counts before the walk, and under
+ * the lease a count that moved means another writer ran in between, so the window ends with nothing deleted, a time
+ * stop the next pass retries. A changed delta also ends the batch with nothing deleted. The lease is then held with no
+ * gap through that window's deletes, and the whole hold stops at the budget (about 60 s, #42533). A subsequent
+ * invocation scans afresh.
  *
  * Dry run by default: `apply: false` reports the entries that would be retired and why every other one is kept.
  *
@@ -41,7 +45,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { acquireFlockWithTimeout, type FlockHandle } from "@bearly/flock"
 import { reapStaleWriterLease } from "./exclusive.ts"
-import { DEFAULT_MUTATION_LOCK_WAIT_MS } from "./exclusive.ts"
+import { bumpWriterGeneration, DEFAULT_MUTATION_LOCK_WAIT_MS, readWriterGeneration } from "./exclusive.ts"
 import {
   BATCH_ESTATE_BOUNDS,
   estateDelta,
@@ -115,6 +119,8 @@ export type RetentionBatchOptions = Readonly<{
   openingEstateScanAt?: () => string | undefined
   /** Test seam: runs between the scan and the first lease window, as a writer with no lease would. */
   afterScan?: () => void
+  /** Test seam (#45701): runs between the walk before the lease and the lease, as a writer taking the lease would. */
+  afterWalk?: () => void | Promise<void>
   /**
    * Test seam (#42533, @cto 95111154): more paths in an entry's census, as a scanned alternate or custody witness would
    * add them. A sealed copy cannot be made to borrow from an outside owner, so a case that needs an entry tied to an
@@ -370,7 +376,8 @@ export type RetentionBatchResult = Readonly<{
    * `shifted` (#33010, @cto c9e2666a) is the census-shifted condition on its own: the batch still fails, but the chunk
    * driver re-proves the entries it kept once, on a fresh scan, rather than ending every remaining chunk.
    */
-  stoppedKind?: "deadline" | "budget" | "shifted" | "stop"
+  /** #45701: "taken" is a time stop too: another writer took a lease between the walk and the window. */
+  stoppedKind?: "deadline" | "budget" | "taken" | "shifted" | "stop"
   /**
    * 34127 (@cto 2026-11-24): the entries this batch's preliminary pass proved ready to retire, in borrower order. The
    * chunk driver subtracts what it retired to report "proved but unreached", so a deadline cut names the work it cost.
@@ -916,6 +923,7 @@ export async function retireRetainedBatch(
     if (message === undefined) return undefined
     if (message.startsWith("proof-deadline")) return "deadline"
     if (message.startsWith("lease budget")) return "budget"
+    if (message.startsWith("writer-taken")) return "taken"
     if (message.startsWith("census-shifted")) return "shifted"
     return "stop"
   }
@@ -1456,12 +1464,47 @@ export async function retireRetainedBatch(
     const reportReapedLease = (path: string, detail: string): void => {
       report(`retention: ${detail} (${path})`)
     }
-    const takeCommonLease = (create: boolean): FlockHandle | null =>
-      acquireFlockWithTimeout(commonPath, DEFAULT_MUTATION_LOCK_WAIT_MS, {
+    // #45701 (@cto f2049fe0, c7db9a14): the take count beside each lease this window takes, read before the walk. Each
+    // take this window makes must find exactly the count it expects; a count that moved means another writer took that
+    // lease after the walk began, so the window deletes nothing. Retention's own takes (a retake after waiting on an
+    // owner) move the expectation with them. An entry's own leases, taken later, are covered by its held re-verify.
+    const lockDirOf = (owner: string): string => join(owner, "yrd-worktree-mutations")
+    const generations = new Map<string, number>()
+    for (const owner of new Set([common, ...leasedOwners])) {
+      if (owner !== common && lstatSync(owner, { throwIfNoEntry: false }) === undefined) continue
+      generations.set(lockDirOf(owner), readWriterGeneration(lockDirOf(owner)))
+    }
+    let takenBetween: string | undefined
+    const sawGeneration = (lockPath: string, found: number): void => {
+      const dir = dirname(lockPath)
+      const expected = generations.get(dir)
+      if (expected === undefined) return
+      if (found !== expected) {
+        takenBetween ??= `${lockPath} was taken ${String(found - expected)} time(s) by another writer since the walk began`
+      }
+      generations.set(dir, found + 1)
+    }
+    // #45701 (@cto f2049fe0): the walk, before the lease. Scoped by reference (#33010): only a changed or new alternates
+    // file that names an entry this window still deletes ends the batch; unrelated churn is counted and ignored.
+    const walkStarted = monotonic()
+    const preDelta = await estateDelta(record, scan, { selected: candidates.slice(next) })
+    const walkMs = Math.round(monotonic() - walkStarted)
+    await options.afterWalk?.()
+    const takeCommonLease = (create: boolean): FlockHandle | null => {
+      const lease = acquireFlockWithTimeout(commonPath, DEFAULT_MUTATION_LOCK_WAIT_MS, {
         ...(create ? {} : { create: false }),
         createParent: false,
         noFollow: true,
       })
+      if (lease === null) return null
+      try {
+        sawGeneration(commonPath, bumpWriterGeneration(dirname(commonPath)))
+      } catch (error) {
+        lease.release()
+        throw error
+      }
+      return lease
+    }
     let commonLease = takeCommonLease(false)
     if (commonLease === null) {
       // #33010 (@cto 2026-11-25): a lease whose recorded pid is dead and which no process holds a flock on is reaped
@@ -1532,8 +1575,9 @@ export async function retireRetainedBatch(
     }
     let stopped: string | undefined
     try {
-      // Acquire outside owners BEFORE checking the delta; otherwise a leased writer could change an alternate
-      // after that check and before its lease is acquired. Hold the first entry's leases through its deletion too.
+      // Take the outside owners' leases too: each take's count must match what was read before the walk, so a leased
+      // writer that changed an alternate after the walk began ends the window (#45701). Hold the first entry's leases
+      // through its deletion too.
       const first = candidates[next] as string
       // #41781: Yrd's queue holds an outside owner's writer lease (its repo, for each worktree removal) for seconds at a
       // time, and one try here stopped every scheduled drain that met it. A held owner lease releases the common lease
@@ -1550,6 +1594,7 @@ export async function retireRetainedBatch(
               additionalGitDirs: presentOwners,
               skip: [commonPath],
               onReapedLease: reportReapedLease,
+              onGeneration: sawGeneration,
             }),
           )
           break
@@ -1581,10 +1626,7 @@ export async function retireRetainedBatch(
         )
       }
       heldFrom = monotonic()
-      // #33010 (@cto 2026-11-25): scoped by reference — only a changed or new alternates file that names an entry
-      // this window still deletes ends the batch, so unrelated churn (a queue worktree, a build clone) is counted
-      // and ignored instead of stopping every store on the host.
-      const delta = await estateDelta(record, scan, { selected: candidates.slice(next) })
+      const delta = preDelta
       if (delta.status === "unchanged") {
         deltaCounts = {
           filesStatted: delta.filesStatted,
@@ -1596,14 +1638,15 @@ export async function retireRetainedBatch(
           vanishedStores: delta.vanishedStores,
         }
       }
-      // #42533 (@cto 1fed80e2): the budget is for deletion work, so it is charged from here, the end of the delta. On
-      // hab1 the delta alone took 112 s against the 60 s budget and every candidate was kept untried. The lease is held
-      // for the delta plus the budget, and holdMs below still reports the whole hold.
-      const budgetFrom = monotonic()
-      deltaMs = Math.round(budgetFrom - heldFrom)
+      // #45701 (@cto f2049fe0): with the walk off the lease, the budget is the whole hold again (it was charged from the
+      // delta's end while the delta ran under the lease, #42533 1fed80e2). deltaMs is the walk's cost, before the lease.
+      const budgetFrom = heldFrom
+      deltaMs = walkMs
       if (delta.status === "changed") {
         deltaStatus = "changed"
         stopped = `census-shifted: ${delta.detail}; the batch deleted nothing more`
+      } else if (takenBetween !== undefined) {
+        stopped = `writer-taken: ${takenBetween}; the window deleted nothing; the next pass walks again`
       } else {
         // Each entry costs about what the last one did; stop before the hold would pass the budget.
         let lastEntryMs = 0

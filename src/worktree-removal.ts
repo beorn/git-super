@@ -22,7 +22,13 @@ import {
   type Dirent,
 } from "node:fs"
 import { lstat, open, readdir, readlink, realpath, rmdir, stat, unlink } from "node:fs/promises"
-import { createExclusive, DEFAULT_MUTATION_LOCK_WAIT_MS, reapStaleWriterLease } from "./exclusive.ts"
+import {
+  bumpWriterGeneration,
+  createExclusive,
+  DEFAULT_MUTATION_LOCK_WAIT_MS,
+  reapStaleWriterLease,
+  WRITER_GENERATION_FILE,
+} from "./exclusive.ts"
 import { tryAcquireFlock, type FlockHandle } from "@bearly/flock"
 import { fileLockHolders, formatLockHolders } from "@bearly/flock/holders"
 import { spawnNativeGitSync } from "./native-git.ts"
@@ -1754,6 +1760,8 @@ export function acquireRemovalWriterLeases(
     existingOnly?: boolean
     /** Called once per lease file reaped before it was taken; the caller reports it by name. */
     onReapedLease?: (path: string, detail: string) => void
+    /** #45701: called once per lease taken, with the take count found beside it before this take counted itself. */
+    onGeneration?: (path: string, found: number) => void
   }> = {},
 ): RemovalWriterLeases {
   const handles: FlockHandle[] = []
@@ -1853,6 +1861,12 @@ export function acquireRemovalWriterLeases(
         named.ino !== opened.ino
       ) {
         throw new Error(`writer lease ${path} changed identity during acquisition; worktree preserved`)
+      }
+      // #45701 (@cto c7db9a14): count this take while holding it, before anything is written under it. A lease inside the
+      // removal root is deleted with it, so its count has no reader, and writing one there would change the copy its held
+      // proof compares against the manifest; only the leases that outlive this removal count.
+      if (!resolve(path).startsWith(`${removalRoot}${sep}`)) {
+        options.onGeneration?.(path, bumpWriterGeneration(dirname(path)))
       }
       const entry: WriterLockProof = { path, body: readFileSync(handle.fd, "utf8"), lease: "free" }
       if (before === null) created.push(entry)
@@ -1962,6 +1976,10 @@ export async function manifest(
         await visit(path)
         continue
       }
+      // #45701: the take count beside a writer lease is the lease's bookkeeping, not store content. Every lease take
+      // moves it, retention's own takes on a retained copy it leases as an owner included, so a manifest that hashed it
+      // would refuse that copy for good.
+      if (entry.name === WRITER_GENERATION_FILE && basename(directory) === "yrd-worktree-mutations") continue
       if (entry.isSymbolicLink()) {
         if (workingTree && !metadata) {
           entries[key] = { kind: "symlink", declaration: await readlink(path) }

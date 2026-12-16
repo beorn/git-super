@@ -1,4 +1,5 @@
-import { readFileSync, unlinkSync } from "node:fs"
+import { randomUUID } from "node:crypto"
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { tryAcquireFlock } from "@bearly/flock"
@@ -73,7 +74,15 @@ export async function acquireExclusive(
       ...(holder === undefined ? {} : { holder }),
     })
     const lock = tryAcquireFlock(path, { body })
-    if (lock !== null) return { release: () => lock.release() }
+    if (lock !== null) {
+      try {
+        bumpWriterGeneration(dir)
+      } catch (error) {
+        lock.release()
+        throw error
+      }
+      return { release: () => lock.release() }
+    }
     const now = Date.now()
     if (!contended) {
       contended = true
@@ -125,6 +134,43 @@ function describeLiveLockHolders(path: string): string {
   if ("unreadable" in file) return `holder unknown (${file.unreadable})`
   if (file.locks.every((lock) => lock.waiter)) return `holder: none found in the kernel lock table (${file.id})`
   return `holder: ${formatLockHolders(report)}`
+}
+
+/** The file beside `writer.lock` that counts the lease's takes (#45701). */
+export const WRITER_GENERATION_FILE = "writer.generation"
+
+/**
+ * #45701 (@cto c7db9a14): every taker of a `yrd-worktree-mutations/writer.lock` lease counts its take here, while it
+ * holds the lease and before it writes anything, so a writer killed mid-hold has still counted (a count on release
+ * would be lost with it, and {@link reapStaleWriterLease} would hand the lock on unchanged). Retention reads the count
+ * before its estate walk, which runs without the lease, and compares under the lease: any other take in between ends
+ * its window with nothing deleted. Returns the count it found (a missing file is 0) and writes that plus one, through a
+ * temporary file in the same directory and a rename, so a reader never sees half a number.
+ */
+export function bumpWriterGeneration(lockDir: string): number {
+  const path = join(lockDir, WRITER_GENERATION_FILE)
+  const found = readWriterGeneration(lockDir)
+  const temporary = `${path}.${String(process.pid)}.${randomUUID()}.tmp`
+  writeFileSync(temporary, `${String(found + 1)}\n`)
+  renameSync(temporary, path)
+  return found
+}
+
+/** The take count {@link bumpWriterGeneration} keeps for `lockDir`: 0 when no taker has counted yet; loud when unreadable. */
+export function readWriterGeneration(lockDir: string): number {
+  const path = join(lockDir, WRITER_GENERATION_FILE)
+  let text: string
+  try {
+    text = readFileSync(path, "utf8")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0
+    throw error
+  }
+  const value = Number(text.trim())
+  if (text.trim() === "" || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`git-super: ${path} holds no writer generation: ${JSON.stringify(text)}`)
+  }
+  return value
 }
 
 /** How {@link reapStaleWriterLease} answers: reaped by name, or why it left the lease alone. */

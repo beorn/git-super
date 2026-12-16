@@ -7,7 +7,7 @@
  * @testonly none
  * @reach fs-walk <fixture-only: estate scans visit mkdtempSync(tmpdir()) Git repositories>
  */
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
   chmodSync,
@@ -28,7 +28,9 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, relative } from "node:path"
+import { fileURLToPath } from "node:url"
 import { tryAcquireFlock } from "@bearly/flock"
+import { acquireExclusive, bumpWriterGeneration } from "../src/exclusive.ts"
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { runCli } from "git-super/cli"
 import { selectedCustodyAdapters } from "git-super/worktree"
@@ -1219,6 +1221,23 @@ describe("retention retirement batch (#33010)", async () => {
     expect(preliminary[1] as number).toBeLessThanOrEqual(preliminary[2] as number)
   })
 
+  // #45701: retention leases retained copies outside its window as owners, and every take counts beside the lease. The
+  // count is the lease's bookkeeping, so a copy whose lease was taken still matches the manifest it was retained with.
+  it("a take counted inside a retained copy leaves that copy's manifest proof intact", async () => {
+    const leases = readdirSync(root).map((name) =>
+      join(root, name, "modules", "vendor", "dep", "yrd-worktree-mutations"),
+    )
+    for (const lockDir of leases) {
+      expect(existsSync(join(lockDir, "writer.lock")), lockDir).toBe(true)
+      bumpWriterGeneration(lockDir)
+    }
+    const result = await retireRetainedBatch(options())
+    expect(
+      result.rows.map((row) => row.outcome),
+      JSON.stringify(result.rows),
+    ).toEqual(["would-retire", "would-retire", "would-retire"])
+  })
+
   it("dry run names every candidate it would retire and deletes nothing", async () => {
     const result = await retireRetainedBatch(options())
     expect(result.apply).toBe(false)
@@ -1569,11 +1588,11 @@ describe("retention retirement batch (#33010)", async () => {
     expect(result.rows.slice(1).every((row) => row.reason.includes("lease budget"))).toBe(true)
   })
 
-  // #42533 (@cto 1fed80e2): the hold budget is for deletion work, charged from the end of the delta. On hab1 the delta
-  // alone took 112 s against the 60 s budget, so every candidate was kept "lease budget exhausted" without one being
-  // tried. From the scan on, each clock read here is 60 ms later, so a delta that reads the clock once already spends
-  // more than the 100 ms budget if the budget counts it.
-  it("charges the hold budget from the end of the delta, so a long delta still retires an entry", async () => {
+  // #42533 (@cto 1fed80e2): on hab1 the delta alone took 112 s against the 60 s budget, so every candidate was kept
+  // "lease budget exhausted" without one being tried. #45701 (@cto f2049fe0) moved that walk before the lease, so the
+  // budget is the whole hold again and the walk spends none of it. From the scan on, each clock read here is 60 ms later,
+  // so a walk that reads the clock already spends more than the 100 ms budget if the budget counts it.
+  it("a long walk before the lease spends none of the hold budget, so an entry still retires", async () => {
     let now = 0
     let step = 0
     const result = await retireRetainedBatch({
@@ -1702,6 +1721,79 @@ describe("retention retirement batch (#33010)", async () => {
   // owner with no lease protects the stores it BORROWS FROM (survivorIntoRemoval / entryView), never a sibling that
   // merely borrows from the same common store: alternates is borrower -> lender, one direction only. Amends
   // @cto 76cc52e6, whose guard was kept for the lender case and deleted for the sibling case (see the next test).
+  // #45701 (@cto c7db9a14 (a)): the walk runs before the lease, so a writer that takes a lease this window takes,
+  // between the walk and the window, is caught by the take count beside that lease, and the window deletes nothing:
+  // a time stop the next pass retries. The common lease and an outside owner's lease alike.
+  it.each([
+    ["the common lease", () => join(common, "yrd-worktree-mutations")],
+    ["an outside owner's lease", () => join(common, "modules", "vendor", "dep", "yrd-worktree-mutations")],
+  ])("a writer taking %s between the walk and the window ends it with nothing deleted", async (_, lockDir) => {
+    const result = await retireRetainedBatch(
+      options({ apply: true, afterWalk: async () => (await acquireExclusive(lockDir(), { timeoutMs: 0 })).release() }),
+    )
+    expect(result.stoppedKind, result.stopped).toBe("taken")
+    expect(result.stopped).toContain(
+      `writer-taken: ${join(lockDir(), "writer.lock")} was taken 1 time(s) by another writer`,
+    )
+    expect(result.stopped).toContain("the window deleted nothing")
+    expect(
+      result.rows.every((row) => row.outcome === "kept"),
+      JSON.stringify(result.rows),
+    ).toBe(true)
+    expect(readdirSync(root)).toHaveLength(3)
+    expect(result.windows).toEqual([expect.objectContaining({ entries: [], delta: "unchanged" })])
+  })
+
+  // #45701 (@cto c7db9a14 (b)): a writer killed while it holds the lease never releases it, and its lease file is left
+  // behind; it counted on taking, so the window still sees it.
+  it("a writer killed while holding the common lease still ends the window with nothing deleted", async () => {
+    const lockDir = join(common, "yrd-worktree-mutations")
+    const exclusive = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "exclusive.ts")
+    const script = `const { acquireExclusive } = await import(${JSON.stringify(exclusive)}); await acquireExclusive(${JSON.stringify(lockDir)}, { timeoutMs: 0 }, "killed writer"); console.log("taken"); setInterval(() => {}, 1000)`
+    const result = await retireRetainedBatch(
+      options({
+        apply: true,
+        afterWalk: async () => {
+          const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "inherit"] })
+          const exited = new Promise<unknown>((resolve) => child.once("exit", resolve))
+          await new Promise<void>((resolve, reject) => {
+            child.stdout.on("data", (chunk) => String(chunk).includes("taken") && resolve())
+            void exited.then((code) =>
+              reject(new Error(`the writer exited (${String(code)}) before it took the lease`)),
+            )
+          })
+          child.kill("SIGKILL")
+          await exited
+        },
+      }),
+    )
+    expect(result.stoppedKind, result.stopped).toBe("taken")
+    expect(result.stopped).toContain("was taken 1 time(s) by another writer")
+    expect(
+      result.rows.every((row) => row.outcome === "kept"),
+      JSON.stringify(result.rows),
+    ).toBe(true)
+    expect(readdirSync(root)).toHaveLength(3)
+  })
+
+  // #45701 (@cto c7db9a14 (c)): retention counts its own takes too; with no other writer, an earlier pass never ends
+  // the next, because each pass reads the counts afresh before its walk.
+  it("with no other writer, retention's own earlier pass never ends the next one", async () => {
+    const input = options()
+    const first = input.entries[0] as string
+    const one = await retireRetainedBatch({
+      ...input,
+      apply: true,
+      holdBudgetMs: 100,
+      monotonic: () => (existsSync(first) ? 0 : 1000),
+    })
+    expect(one.rows.map((row) => row.outcome)).toEqual(["retired", "kept", "kept"])
+    const two = await retireRetainedBatch(options({ apply: true }))
+    expect(two.stopped, JSON.stringify(two.rows)).toBeUndefined()
+    expect(two.rows.map((row) => row.outcome)).toEqual(["retired", "retired"])
+    expect(readdirSync(root)).toEqual([])
+  })
+
   it("a live owner with no lease does not keep a sibling borrower of the same common store", async () => {
     const lock = join(common, "modules", "vendor", "dep", "yrd-worktree-mutations", "writer.lock")
     const keptAside = `${lock}.moved`
