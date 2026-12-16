@@ -3,6 +3,7 @@
  * flock core and lose holder diagnostics or same-process exclusion.
  * @level l1
  * @consumer Yrd worktree mutation store
+ * @reach fs-walk vendor/git-super/src/*.ts
  */
 
 import { existsSync, readdirSync, readFileSync } from "node:fs"
