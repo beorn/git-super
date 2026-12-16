@@ -16,6 +16,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { spawn } from "node:child_process"
 import { tryAcquireFlock } from "@bearly/flock"
 import { fileLockHolders, formatLockHolders } from "@bearly/flock/holders"
+import { safeRemove } from "removely"
 import {
   acquireExclusive,
   bumpWriterGeneration,
@@ -380,7 +381,7 @@ describe("exclusive writer policy", () => {
         expect(readWriterGeneration(dir)).toBe(2)
         expect(readdirSync(dir)).toEqual([WRITER_GENERATION_FILE])
       } finally {
-        await rm(dir, { recursive: true, force: true })
+        await safeRemove(dir, { within: tmpdir() })
       }
     })
 
@@ -391,7 +392,7 @@ describe("exclusive writer policy", () => {
         expect(() => readWriterGeneration(dir)).toThrow(/holds no writer generation/u)
         expect(() => bumpWriterGeneration(dir)).toThrow(/holds no writer generation/u)
       } finally {
-        await rm(dir, { recursive: true, force: true })
+        await safeRemove(dir, { within: tmpdir() })
       }
     })
 
@@ -404,11 +405,16 @@ describe("exclusive writer policy", () => {
         lock.release()
         expect(readWriterGeneration(dir)).toBe(1)
       } finally {
-        await rm(dir, { recursive: true, force: true })
+        await safeRemove(dir, { within: tmpdir() })
       }
     })
 
     // A fifth site that flocks a writer lease without counting would let retention delete past a write it never saw.
+    /**
+     * @source-grep the invariant spans four source files: a site that flocks a writer lease but never counts its take
+     *   lets retention delete past a write it never saw. Asserting it through the code's own interface would need a
+     *   fake lease at each of the four callers, so this reads the sources and pairs every flocking site with its count.
+     */
     test("every git-super source that flocks a lease also counts its take", () => {
       const src = join(dirname(fileURLToPath(import.meta.url)), "..", "src")
       const flocking = readdirSync(src)
