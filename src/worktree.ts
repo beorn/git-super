@@ -83,7 +83,7 @@ import {
 import { shellQuote } from "./shell-command.ts"
 import { ignoredPayloadCheck } from "./ignored-payload.ts"
 import { materializeSubmodulesWithProcess } from "./submodules.ts"
-import type { SuperStatusResult } from "./status.ts"
+import type { IgnoredAllowlist, SuperStatusResult } from "./status.ts"
 import { driveAsync, statusWithGit } from "./status-traversal.ts"
 import { removalBorrowers } from "./worktree-administration.ts"
 import {
@@ -2083,10 +2083,10 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       return mutate(`detach worktree ${path}`, () => detachAt(path, expectedTip, expectedBranch))
     },
     /** Refuse an ignored path before a caller runs its declared teardown. */
-    async assertNoIgnoredPayload(path: string): Promise<void> {
+    async assertNoIgnoredPayload(path: string, derivable?: IgnoredAllowlist): Promise<void> {
       await assertRemovalRoot(path)
       const signal = ignoredReadSignal()
-      const check = await ignoredPayloadCheck(path, git, timeouts.operation)
+      const check = await ignoredPayloadCheck(path, git, timeouts.operation, derivable)
       await checkIgnoredAt(check, path, signal)
     },
     async remove(
@@ -2113,6 +2113,8 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         checkStagedWorktree?: StagedWorktreeCheck
         /** Keep ignored payload through admission and native staging. */
         keepIgnoredPayload?: boolean
+        /** With keepIgnoredPayload: ignored paths whose loss is not a loss, so they do not keep the worktree. */
+        derivable?: IgnoredAllowlist
       }> = {},
     ): Promise<
       | void
@@ -2243,7 +2245,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         let stagedCheck = removeOptions.checkStagedWorktree
         if (removeOptions.keepIgnoredPayload === true) {
           const signal = ignoredReadSignal()
-          const check = await ignoredPayloadCheck(path, git, timeouts.operation)
+          const check = await ignoredPayloadCheck(path, git, timeouts.operation, removeOptions.derivable)
           await checkIgnoredAt(check, path, signal)
           stagedCheck = async (stagedPath, stagedSignal) => {
             await checkIgnoredAt(check, stagedPath, stagedSignal)

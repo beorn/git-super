@@ -74,7 +74,25 @@ export type IgnoredAllowlist = Readonly<{
   dirs?: readonly string[]
   paths?: readonly string[]
   suffixes?: readonly string[]
+  /** Directory names derivable at any depth, such as node_modules in every workspace package. */
+  segments?: readonly string[]
 }>
+
+/** True when an ignored path is a build product the allowlist calls derivable (its loss is not a loss). */
+export function ignoredIsDerivable(path: string, allow: IgnoredAllowlist | undefined): boolean {
+  if (allow === undefined) return false
+  const normalized = path.replace(/\/+$/u, "")
+  const underDir = (allow.dirs ?? []).some((dir) => {
+    const base = dir.replace(/\/+$/u, "")
+    return normalized === base || normalized.startsWith(`${base}/`)
+  })
+  return (
+    underDir ||
+    (allow.paths ?? []).includes(normalized) ||
+    (allow.suffixes ?? []).some((suffix) => normalized.endsWith(suffix)) ||
+    (allow.segments ?? []).some((segment) => normalized.split("/").includes(segment))
+  )
+}
 
 export type SuperStatusResult = Readonly<{
   records: readonly string[]

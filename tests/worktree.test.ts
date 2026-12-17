@@ -3819,6 +3819,24 @@ describe("createGitWorktreeStore", () => {
     },
   )
 
+  /** @failure Automatic removal kept every installed worktree: package node_modules are ignored, with no way to
+   * call them derivable. @level l2 @consumer Yrd automatic worktree removal @testonly none */
+  it("removes a worktree whose only ignored paths are derivable", async () => {
+    const root = await createOwnedTmpRoot("git-super-derivable-payload-")
+    try {
+      const store = createLocalGitWorktreeStore({ repo: createProductFixture(root).product })
+      const { linked } = await addAlphaWorktree(store, root, "target")
+      const checkout = join(linked, "packages/alpha")
+      await writeFile(git(checkout, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]).trim(), "node_modules/\n")
+      await mkdir(join(checkout, "lib", "node_modules", ".bin"), { recursive: true })
+      await writeFile(join(checkout, "lib", "node_modules", ".bin", "tool"), "installed\n")
+      await store.remove(linked, { keepIgnoredPayload: true, derivable: { segments: ["node_modules"] } })
+      expect(existsSync(linked)).toBe(false)
+    } finally {
+      await releaseOwnedTmpRoot(root)
+    }
+  })
+
   it.each([
     ...(process.platform === "linux" ? [{ mode: "late holder", reason: "holder cwd moved to staging" }] : []),
     { mode: "unreadable", reason: "process CWD census incomplete" },

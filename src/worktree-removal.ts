@@ -35,6 +35,7 @@ import { spawnNativeGitSync } from "./native-git.ts"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import {
   classifyExcludedPath,
+  ignoredIsDerivable,
   inspectExcludedCheckout,
   superStatus,
   type IgnoredAllowlist,
@@ -1172,20 +1173,6 @@ function* componentSelectionOnRemote(
 /** What a path-custody read proves beyond gitlink records: ignored entries and live refs/HEAD against the remote. */
 export type PathCustodyOptions = Readonly<{ derivable?: IgnoredAllowlist }>
 
-/** True when an ignored path is a build product the allowlist calls derivable (its loss is not a loss). */
-function ignoredIsDerivable(path: string, allow: IgnoredAllowlist | undefined): boolean {
-  if (allow === undefined) return false
-  const normalized = path.replace(/\/+$/u, "")
-  const underDir = (allow.dirs ?? []).some((dir) => {
-    const base = dir.replace(/\/+$/u, "")
-    return normalized === base || normalized.startsWith(`${base}/`)
-  })
-  return (
-    underDir ||
-    (allow.paths ?? []).includes(normalized) ||
-    (allow.suffixes ?? []).some((suffix) => normalized.endsWith(suffix))
-  )
-}
 
 /**
  * #44145: a worktree opened before a submodule was removed from the superproject keeps its old submodule checkout as

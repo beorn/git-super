@@ -2,6 +2,7 @@ import { lstatSync, readdirSync } from "node:fs"
 import { isAbsolute, join, sep } from "node:path"
 import type { GitRun } from "./retention-contents.ts"
 import { parsePorcelain, porcelainStatusArgs, statusWithGit } from "./status-traversal.ts"
+import { ignoredIsDerivable, type IgnoredAllowlist } from "./status.ts"
 import type { Git } from "./worktree.ts"
 
 type Checkout = Readonly<{ component: string; gitDir: string; index: string; marker: string; indexIdentity: string }>
@@ -34,7 +35,7 @@ function witness(path: string, kind: "index" | "marker"): string {
 }
 
 /** Capture the original admin and index locations before the worktree is staged. */
-export async function ignoredPayloadCheck(path: string, git: Git, timeoutMs: number) {
+export async function ignoredPayloadCheck(path: string, git: Git, timeoutMs: number, derivable?: IgnoredAllowlist) {
   const status = await statusWithGit({ repo: path }, git, timeoutMs)
   const problem = status.submoduleProblems[0]
   if (problem !== undefined) throw new Error(`cannot inspect ignored paths in ${problem.path}: ${problem.reason}`)
@@ -98,7 +99,9 @@ export async function ignoredPayloadCheck(path: string, git: Git, timeoutMs: num
       }
       checkIdentity()
       const records = parsePorcelain(result.stdout)
-      const ignored = records.find((record) => record.startsWith("!! "))
+      const ignored = records.find(
+        (record) => record.startsWith("!! ") && !ignoredIsDerivable(join(checkout.component, record.slice(3)), derivable),
+      )
       if (ignored !== undefined) {
         throw new Error(
           `ignored payload at ${JSON.stringify(join(checkout.component, ignored.slice(3)))}; worktree kept`,
