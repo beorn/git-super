@@ -1173,7 +1173,6 @@ function* componentSelectionOnRemote(
 /** What a path-custody read proves beyond gitlink records: ignored entries and live refs/HEAD against the remote. */
 export type PathCustodyOptions = Readonly<{ derivable?: IgnoredAllowlist }>
 
-
 /**
  * #44145: a worktree opened before a submodule was removed from the superproject keeps its old submodule checkout as
  * an untracked nested repository (`?? <path>/`). When the superproject history proves `<path>` was once a submodule

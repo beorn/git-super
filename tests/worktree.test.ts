@@ -3827,7 +3827,10 @@ describe("createGitWorktreeStore", () => {
       const store = createLocalGitWorktreeStore({ repo: createProductFixture(root).product })
       const { linked } = await addAlphaWorktree(store, root, "target")
       const checkout = join(linked, "packages/alpha")
-      await writeFile(git(checkout, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]).trim(), "node_modules/\n")
+      await writeFile(
+        git(checkout, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]).trim(),
+        "node_modules/\n",
+      )
       await mkdir(join(checkout, "lib", "node_modules", ".bin"), { recursive: true })
       await writeFile(join(checkout, "lib", "node_modules", ".bin", "tool"), "installed\n")
       await store.remove(linked, { keepIgnoredPayload: true, derivable: { segments: ["node_modules"] } })

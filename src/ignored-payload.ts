@@ -100,7 +100,8 @@ export async function ignoredPayloadCheck(path: string, git: Git, timeoutMs: num
       checkIdentity()
       const records = parsePorcelain(result.stdout)
       const ignored = records.find(
-        (record) => record.startsWith("!! ") && !ignoredIsDerivable(join(checkout.component, record.slice(3)), derivable),
+        (record) =>
+          record.startsWith("!! ") && !ignoredIsDerivable(join(checkout.component, record.slice(3)), derivable),
       )
       if (ignored !== undefined) {
         throw new Error(
