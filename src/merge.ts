@@ -251,8 +251,8 @@ export type SuperMergeOptions = Readonly<{
   /**
    * Whether this merge keeps what it fetches and composes under permanent `refs/git-super/pins/<sha>`, here and at a
    * composed child's origin. Defaults to TRUE: a merge whose result lands must never name an object no store retains.
-   * `false` is a PREVIEW's policy (27510): the caller owns custody of the composed closure (yrd's preview anchors),
-   * so this merge writes no pin ref anywhere and pushes nothing.
+   * `false` is a PREVIEW's policy: nobody keeps its result, so this merge writes no pin and no receipt ref anywhere
+   * and pushes nothing.
    */
   retainPins?: boolean
 }>
@@ -1536,7 +1536,7 @@ async function mergeObserved(
     )
   }
   try {
-    await writeRootReceipt(git, root, mergeCommit, head, target, raises, timeoutMs)
+    if (retainPins) await writeRootReceipt(git, root, mergeCommit, head, target, raises, timeoutMs)
   } catch (error) {
     return partial(
       root,
@@ -2304,7 +2304,7 @@ async function ensureCompositionCommit(
       : taskBranch.startsWith("refs/heads/")
         ? taskBranch
         : `refs/heads/${taskBranch}`
-  // A preview (retainPins false) fetches the objects and writes no ref: its caller anchors what it keeps (27510).
+  // A preview (retainPins false) fetches the objects and writes no ref.
   const refspecs = retainPins
     ? [`+${pin}:${pin}`, `+${sha}:${pin}`, ...(branchRef === undefined ? [] : [`+${branchRef}:${pin}`])]
     : [pin, sha, ...(branchRef === undefined ? [] : [branchRef])]
@@ -3078,7 +3078,7 @@ async function composeGitlinks(
 
   for (const [path, sha] of substituted) {
     if (!composed.has(path)) continue
-    // A preview keeps the composed child in its own custody and publishes nothing (27510).
+    // A preview publishes nothing.
     if (!retainPins) continue
     /**
      * RETAINED ONLY ONCE THE TREE IS CLEAN, AND BEFORE THE ROOT MERGE RECORDS

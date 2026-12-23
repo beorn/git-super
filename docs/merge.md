@@ -37,7 +37,7 @@ Each submodule commit is compared with its fetched branch:
 - **Other origins:** a configured origin that differs from the declared URL is named and refreshed from the declared URL.
 - **Errors:** an unreadable entry or a failed write gives a named error and no retry.
 
-`--unbounded-local-main` (with `--no-fetch`) reads unchanged Equal branches locally with no age limit. `--no-retain-pins` is for previews: it writes no `refs/git-super/pins` refs and pushes nothing.
+`--unbounded-local-main` (with `--no-fetch`) reads unchanged Equal branches locally with no age limit. `--no-retain-pins` is for previews: it writes no `refs/git-super/pins` refs and no receipt, and pushes nothing.
 
 `--predecessor <oid>` is for a queue composing on an earlier checked merge. Give the full commit ID at the compose HEAD. Each child publication uses the predecessor's frozen source as its expected destination. A changed component without matching frozen authority ends this train slot, so the queue can compose it in a new round on published main.
 

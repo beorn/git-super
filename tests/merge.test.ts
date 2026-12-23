@@ -1699,7 +1699,7 @@ describe("git super merge", () => {
     expect(git(remote, "rev-parse", "main")).toBe(merge)
   })
 
-  it("raises behind pins to the submodule destination", async () => {
+  it.each([[], ["--no-retain-pins"]])("raises behind pins to the submodule destination %s", async (...preview) => {
     const raisedRoot = mkdtempSync(join(tmpdir(), "git-super-merge-raised-"))
     roots.push(raisedRoot)
     const raised = createProductFixture(raisedRoot)
@@ -1710,7 +1710,7 @@ describe("git super merge", () => {
 
     expect(
       await runCli(
-        ["--repo", raised.product, "merge", raisedCandidate, "-m", "merge and raise"],
+        ["--repo", raised.product, "merge", raisedCandidate, "-m", "merge and raise", ...preview],
         raisedStdout,
         raisedStderr,
       ),
@@ -1720,6 +1720,7 @@ describe("git super merge", () => {
     )
     expect(git(raised.product, "ls-tree", "HEAD", "packages/alpha")).toContain(newestAlpha)
     expect(git(raised.product, "show", "-s", "--format=%B", "HEAD")).toContain(`Settled: packages/alpha@${newestAlpha}`)
+    if (preview.length > 0) return expect(git(raised.product, "for-each-ref", "refs/git-super/")).toBe("")
     const merge = git(raised.product, "rev-parse", "HEAD")
     const receipt = git(raised.product, "rev-parse", `refs/git-super/receipts/${merge}`)
     expect(git(raised.product, "show", "-s", "--format=%P", receipt)).toBe(merge)
@@ -5607,8 +5608,8 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
   })
 
   /** @failure A preview's merge publishes the composed child as a permanent pin at the component origin and in its
-   *          store, though its caller keeps custody of the result itself (27510). */
-  it("composes the same child with no pin anywhere when the caller keeps custody (retainPins false, 27510)", async () => {
+   *          store, though nobody keeps its result (27510). */
+  it("composes the same child with no pin anywhere for a preview (retainPins false, 27510)", async () => {
     const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-compose-no-retain-"))
     roots.push(fixtureRoot)
     const fixture = createProductFixture(fixtureRoot)

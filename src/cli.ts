@@ -717,7 +717,7 @@ async function runInvocation(
     )
     .option(
       "--no-retain-pins",
-      "preview only: write no refs/git-super/pins and push no composed child; the caller keeps custody of the result",
+      "preview only: write no refs/git-super/pins or receipts and push no composed child; nothing keeps the result",
     )
     .argument("<commit>", "commit to merge into the current branch")
     .action((commit, options, command) => {
