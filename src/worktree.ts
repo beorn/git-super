@@ -2389,7 +2389,6 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           nestedObservations = nestedObservations.map((row) =>
             row.path === entry.path ? { ...row, disposition: "deleted" } : row,
           )
-          await git.run(entry.store, ["--git-dir=" + entry.store, "worktree", "prune"])
           removedNested.push(entry.path)
           options.report?.(`${entry.path}: removed (clean, contained)\n`)
         }

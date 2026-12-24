@@ -6,7 +6,7 @@
  * @reach fs-walk <fixture-only: isolated Git repositories and their retained children>
  * @testonly none
  */
-import { existsSync, writeFileSync } from "node:fs"
+import { existsSync, renameSync, writeFileSync } from "node:fs"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -254,6 +254,10 @@ describe("#37579 nested component worktree outside the removed parent", () => {
     const root = await mkdtemp(join(canonicalTmpdir(), "git-super-40869-partial-"))
     try {
       const { fixture, target, external } = nestedFixture(root)
+      const component = join(target, "packages/alpha")
+      const missing = join(root, "alpha-missing")
+      git(component, "worktree", "add", "--detach", missing, "HEAD")
+      renameSync(missing, join(root, "alpha-elsewhere"))
       const result = await superWorktreeRemove({
         repo: fixture.product,
         path: target,
@@ -271,6 +275,9 @@ describe("#37579 nested component worktree outside the removed parent", () => {
       })
       expect(existsSync(target)).toBe(true)
       expect(existsSync(external)).toBe(false)
+      const registered = git(component, "worktree", "list", "--porcelain")
+      expect(registered, "the removed checkout's own registration").not.toContain(external)
+      expect(registered, "a missing folder's registration").toContain(missing)
     } finally {
       // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root.
       await rm(root, { recursive: true, force: true })
