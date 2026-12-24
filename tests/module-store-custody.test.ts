@@ -159,6 +159,7 @@ describe("slot module store custody", () => {
         repo: slot.fixture.product,
         env: {
           ...process.env,
+          GIT_ALLOW_PROTOCOL: undefined,
           GIT_CONFIG_COUNT: "1",
           GIT_CONFIG_KEY_0: "protocol.file.allow",
           GIT_CONFIG_VALUE_0: "never",
