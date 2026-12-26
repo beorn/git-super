@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.12.0 — 2026-12-26
+
+### Security
+
+- `worktree remove` and `retire-batch` could delete commits for good; update.
+  - A removal judged the worktree, could then wait minutes for its lock, and deleted what was written or committed
+    there in the meantime. It now judges again right before anything is moved or deleted, and keeps the worktree when
+    something changed.
+  - `retire-batch` could delete a retained copy without looking at everything in its submodule stores, so work that was
+    only there could be lost. A copy now goes only once every commit it knows is on main, in a pin, or under an archive
+    name, and has been read back from there. A copy that can't be read stays.
+  - Removing a worktree now also gives commits that only its submodule stores hold a name under
+    `refs/archive/preserve-worktree/` in the lasting store. If one can't be kept, the worktree stays.
+
+### Worktrees
+
+- With `keepIgnoredPayload`, a removal keeps a worktree that holds ignored files, except ones that can be built again.
+- A removal drops only its own registration, keeps a linked worktree's submodule settings out of the shared ones, and
+  refuses borrowed stores whose records are incomplete or ambiguous.
+- `status --removal --stdin` answers for many worktrees in one process.
+- A calling program can have a branch delete filed as a request (`git-super/ref-delete-requests`) when Git may not lock
+  the packed refs.
+- `--retain` refuses a folder that doesn't exist or holds a glob.
+
+### Retired copies
+
+- The search for stores that borrow objects uses `fd`, which has to be on the PATH for `retire-batch`; it is much
+  faster on large trees. One opening search serves all the chunks of a run.
+- A run can stop at a number of bytes, waits for a store in use, and reports the time of each step.
+- A witness store that vanishes or won't open is left out by name instead of ending the run.
+
+### Merge, push and exports
+
+- A merge preview (`--no-retain-pins`) leaves no receipt; `--main-refresh-max-age` sets how old a reused submodule main may be.
+- A merge catches a submodule up only from that submodule's own main, and names published nested pins it can't find.
+- A failed push keeps the server's own reason.
+- Under an authentication policy, a caller's trace2 capture now reaches Git, without variable names that look like
+  secrets.
+- New exports: `git-super/diff`, `git-super/git` and `git-super/ref-delete-requests`.
+- Uses gitomic 0.11, loggily 0.14 and silvery 0.31.1.
+
 ## 0.11.0 — 2026-12-08
 
 A summary of the 315 commits since 0.10.0, grouped by area. No breaking change is intended; report one if you find it.
