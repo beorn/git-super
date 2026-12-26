@@ -932,6 +932,7 @@ describe("retention retirement batch (#33010)", async () => {
     execFileSync("git", ["-C", submodule, ...identity, "commit", "-q", "--allow-empty", "-m", "unpublished"], {
       env: environment,
     })
+    const unpublished = execFileSync("git", ["-C", submodule, "rev-parse", "HEAD"], { encoding: "utf8" }).trim()
     const lender = join(fixtureRoot, "exclusion-lender.git")
     rmSync(lender, { recursive: true, force: true })
     execFileSync("git", ["init", "-q", "--bare", lender], { env: environment })
@@ -943,6 +944,11 @@ describe("retention retirement batch (#33010)", async () => {
     expect(
       await runCli(["--repo", dirname(common), "worktree", "remove", worktree, "--retain", root], sink(), sink()),
     ).toBe(0)
+    const lasting = join(common, "modules", "vendor", "dep")
+    execFileSync("git", ["--git-dir", lasting, "update-ref", "-d", `refs/archive/preserve-worktree/${unpublished}`], {
+      env: environment,
+    })
+    execFileSync("git", ["--git-dir", lasting, "repack", "-a", "-d", "-q"], { env: environment })
     const entry = join(root, readdirSync(root).find((candidate) => !before.has(candidate)) as string)
     const run = async (witnessExclusion?: readonly string[]) => {
       const result = await retireRetainedBatch(

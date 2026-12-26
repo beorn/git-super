@@ -244,6 +244,8 @@ export type GitProcessStreamRequest = Readonly<{
   /** LF by default; NUL records retain delimiters for exact query reconstruction. */
   framing?: "lf" | "nul"
   onQueueHighWater?: (depth: number) => void
+  /** What Git reads on its stdin. Only a process with `streamsInput` hands it on. */
+  stdin?: string | Buffer | AsyncIterable<string | Buffer>
 }>
 
 export type GitProcessResult = Readonly<{
@@ -527,6 +529,11 @@ export type GitProcess = Readonly<{
   run(request: GitProcessRequest): Promise<GitProcessResult>
   /** Optional because some supervised process hosts expose buffered output only. */
   stream?(request: GitProcessStreamRequest): GitLineStream
+  /**
+   * `stream` hands `stdin` to Git. Without it a caller must refuse a read that has input: Git would answer the empty
+   * question with exit 0 and nothing found (#48167).
+   */
+  streamsInput?: true
 }>
 
 /** The supervised runner capability Git needs; its owner retains process lifetime and teardown. */
@@ -672,6 +679,7 @@ export function createLocalGitProcess(environment?: NodeJS.ProcessEnv, options: 
   const local = withReadRetry({ run: runOnce }, options, baseEnvironment)
   return {
     ...local,
+    streamsInput: true,
     stream(request) {
       const env = applyGitObjectContext(
         {
@@ -689,6 +697,7 @@ export function createLocalGitProcess(environment?: NodeJS.ProcessEnv, options: 
         ...(request.maxLines === undefined ? {} : { maxLines: request.maxLines }),
         ...(request.framing === undefined ? {} : { framing: request.framing }),
         ...(request.onQueueHighWater === undefined ? {} : { onQueueHighWater: request.onQueueHighWater }),
+        ...(request.stdin === undefined ? {} : { stdin: request.stdin }),
       })
     },
   }

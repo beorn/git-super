@@ -213,6 +213,7 @@ async function rollback(store: GitWorktreeStore, path: string): Promise<Readonly
   try {
     await store.remove(path, {
       operation: `git super worktree add rollback ${path}`,
+      throwaway: true,
     })
     return {}
   } catch (error) {

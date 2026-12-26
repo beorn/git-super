@@ -3,8 +3,10 @@ import { gitError, tryGit } from "./git.ts"
 
 /** One archive namespace shared by branch-retirement callers. */
 export const ARCHIVE_REF_PREFIX = "refs/archive"
+/** One ref per commit that only a removed worktree still named; `preserve-<label>/<sha>` is the preservation grammar. */
+export const WORKTREE_COMMIT_REF_PREFIX = `${ARCHIVE_REF_PREFIX}/preserve-worktree`
 /** Match Gitomic's per-invocation durable publication settings. */
-const DURABLE_GIT_CONFIG = ["-c", "core.fsync=loose-object,reference", "-c", "core.fsyncMethod=fsync"] as const
+export const DURABLE_GIT_CONFIG = ["-c", "core.fsync=loose-object,reference", "-c", "core.fsyncMethod=fsync"] as const
 
 /** Convert the caller-supplied actor into a ref-safe path segment. */
 export function archiveActorSegment(actor: string): string {

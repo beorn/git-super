@@ -210,7 +210,7 @@ export type WorktreeRemovalProof = Readonly<{
     scopeExclusions: readonly string[]
     refusal?: string
   }>[]
-  componentCustody?: ComponentCustodyProof
+  componentCustody?: ComponentCustodyProof | typeof WALK_NOT_RUN
   /**
    * 34787 (@cto 34787-component-retention-ruling correction 3): each repository's HEAD in the verified snapshot the
    * copy was proved against (root first), so the selected root and component identities outlive the checkout.
@@ -285,7 +285,7 @@ export function notRetainedRemovalProof(
     reason: string
     provedBy: readonly string[]
     publicationDecision?: RetentionPublicationDecision
-    componentCustody?: ComponentCustodyProof
+    componentCustody?: ComponentCustodyProof | typeof WALK_NOT_RUN
     attribution?: RetentionAttribution
   }>,
 ): WorktreeRemovalProof {
@@ -328,6 +328,13 @@ export function checkRetentionAttribution(value: unknown): RetentionAttribution 
   }
   return value as RetentionAttribution
 }
+
+/**
+ * What a certificate says when nobody compared the components' commits one by one. Certificates of Yrd's automatic
+ * closes from before #48698 can carry a proof with `effectiveCommitCount: 0` instead: its list was lost on the way to
+ * Git (#48167), so it had looked at nothing.
+ */
+export const WALK_NOT_RUN = "walk not run"
 
 export type ComponentCustodyProof = Readonly<{
   targetBranch: string
@@ -2564,7 +2571,7 @@ export async function retainWorktreeModules(
   retirePrivate?: () => void,
   preserved: readonly string[] = [],
   destroyed?: Readonly<{ gitDir: string; common: string; head: string }>,
-  componentCustody?: ComponentCustodyProof,
+  componentCustody?: ComponentCustodyProof | typeof WALK_NOT_RUN,
 ): Promise<WorktreeRemovalProof> {
   const prepared = await prepareWorktreeModulesRetention(
     git,
@@ -2610,7 +2617,7 @@ export async function prepareWorktreeModulesRetention(
   retirePrivate?: () => void,
   preserved: readonly string[] = [],
   destroyed?: Readonly<{ gitDir: string; common: string; head: string }>,
-  componentCustody?: ComponentCustodyProof,
+  componentCustody?: ComponentCustodyProof | typeof WALK_NOT_RUN,
   preparation: Readonly<{
     unpublished: boolean
     execution?: RemovalExecution
@@ -2685,7 +2692,7 @@ async function prepareResolvedWorktreeModules(context: {
   retirePrivate: (() => void) | undefined
   preserved: readonly string[]
   destroyedHead: string | undefined
-  componentCustody: ComponentCustodyProof | undefined
+  componentCustody: ComponentCustodyProof | typeof WALK_NOT_RUN | undefined
   publicationDecision?: RetentionPublicationDecision | undefined
   unpublished: boolean
   execution?: RemovalExecution | undefined

@@ -775,10 +775,12 @@ const worktreeRemove = commandNode<CommandContext, WorktreeRemoveParams, GitSupe
     if (input.localOnly !== undefined && typeof input.localOnly !== "boolean") {
       throw new Error("worktree remove localOnly must be a boolean")
     }
-    let componentCustody: Readonly<{ primaryRoot: string; targetBranch: string }> | undefined
+    let componentCustody: Readonly<{ primaryRoot: string; targetBranch: string; walk?: false }> | undefined
     if (input.componentCustody !== undefined) {
       const custody = record(input.componentCustody)
-      const unknown = Object.keys(custody).filter((key) => key !== "primaryRoot" && key !== "targetBranch")
+      const unknown = Object.keys(custody).filter(
+        (key) => key !== "primaryRoot" && key !== "targetBranch" && key !== "walk",
+      )
       if (unknown.length > 0) throw new Error(`componentCustody has unknown property ${unknown[0]}`)
       if (typeof custody.primaryRoot !== "string" || !isAbsolute(custody.primaryRoot)) {
         throw new Error("componentCustody.primaryRoot must be an absolute path")
@@ -786,7 +788,14 @@ const worktreeRemove = commandNode<CommandContext, WorktreeRemoveParams, GitSupe
       if (typeof custody.targetBranch !== "string" || custody.targetBranch === "") {
         throw new Error("componentCustody.targetBranch must be a non-empty branch name")
       }
-      componentCustody = { primaryRoot: custody.primaryRoot, targetBranch: custody.targetBranch }
+      if (custody.walk !== undefined && custody.walk !== false) {
+        throw new Error("worktree remove component custody: walk may only be false")
+      }
+      componentCustody = {
+        primaryRoot: custody.primaryRoot,
+        targetBranch: custody.targetBranch,
+        ...(custody.walk === false ? { walk: false } : {}),
+      }
     }
     assertLocalOnlyExcludesComponentCustody(input.localOnly === true || input.dryRun === true, componentCustody)
     return {

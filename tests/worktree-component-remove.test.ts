@@ -31,6 +31,14 @@ import {
   git,
   retainRoot,
 } from "./fixture.ts"
+import type { ComponentCustodyProof, WorktreeRemovalProof } from "../src/worktree-removal.ts"
+
+/** The proof of a removal that did compare the components' commits. */
+function walked(proof: WorktreeRemovalProof | undefined): ComponentCustodyProof | undefined {
+  const custody = proof?.componentCustody
+  if (custody === "walk not run") throw new Error("this removal was asked to walk")
+  return custody
+}
 
 // These fixtures exercise Git custody and cleanup independently of the host's process census.
 vi.mock("removely", async (original) => ({
@@ -245,7 +253,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       })
 
       expect(result.state, result.detail?.message ?? JSON.stringify(result)).toBe("updated")
-      const proof = result.proof?.componentCustody
+      const proof = walked(result.proof)
       expect(proof).toMatchObject({
         targetBranch: "main",
         componentCount: 2,
@@ -294,7 +302,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         componentCustody: { primaryRoot: product, targetBranch: "main" },
       })
 
-      const proof = result.proof?.componentCustody
+      const proof = walked(result.proof)
       const proven = proof?.reachability?.map((entry) => entry.component) ?? []
       // The stash commit is no ancestor of main, so the component must not be proven by ancestry alone; the commit
       // survives in the component store or is named missing, never silently dropped with the private store.
@@ -349,7 +357,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         componentCustody: { primaryRoot: product, targetBranch: "main" },
       })
 
-      const proof = result.proof?.componentCustody
+      const proof = walked(result.proof)
       const proven = proof?.reachability?.map((entry) => entry.component) ?? []
       const holds = (gitDir: string): boolean => {
         try {
@@ -463,6 +471,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
       expect(phases).toHaveProperty("globalWriterHeldAfterProof")
       expect(phases).toHaveProperty("retainedCopy")
       expect(phases).toHaveProperty("preserveModuleStoreValue")
+      expect(phases).toHaveProperty("keepCommits")
       expect(phases.globalWriterHeld).toBe(phases.globalWriterHeldBeforeProof! + phases.globalWriterHeldAfterProof!)
     } finally {
       console.error = original
@@ -517,6 +526,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         repo: product,
         gitProcess: {
           ...local,
+          streamsInput: true,
           stream(request) {
             const stream = localStream(request)
             if (
@@ -682,6 +692,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         let copiedStore = ""
         let changedPreparedCopy = false
         let blockedPublication = false
+        let rootWriterHeld = false
         let reports = 0
         const store = createGitWorktreeStore({
           repo: product,
@@ -691,7 +702,9 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
               if (mode === "linked-donor" && copiedStore === "" && request.args.includes("status")) {
                 const preparationWriter = tryAcquireFlock(join(common, "yrd-worktree-mutations", "writer.lock"))
                 preparationWriter?.release()
-                expect(preparationWriter, "donor-dependent preparation must keep the root writer").toBeNull()
+                // The removal reads what the folder holds before it asks for the writer; preparation comes after that.
+                if (preparationWriter === null) rootWriterHeld = true
+                else expect(rootWriterHeld, "donor-dependent preparation must keep the root writer").toBe(false)
               }
               // Completion reads status after preparation, on both removal paths.
               if (
@@ -790,6 +803,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
           expect(changedPreparedCopy, "the prepared copy was actually changed after hashing").toBe(true)
         }
         expect(readFileSync(join(unrelatedEntry, "keep.txt"), "utf8")).toBe("another invocation's custody\n")
+        if (mode === "linked-donor") expect(rootWriterHeld, "preparation was seen under the root writer").toBe(true)
         if (mode === "unchanged" || mode === "linked-donor") {
           expect(outcome.error).toBeUndefined()
           expect(outcome.value ?? {}).not.toHaveProperty("custodyRefusal")
@@ -1018,6 +1032,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         repo: product,
         gitProcess: {
           run: local.run,
+          streamsInput: true,
           stream: (request) => {
             // AC: the selected custody query adapter must carry NUL framing through to
             // native Git; isolated reader tests cannot catch a lost request option.
@@ -1141,6 +1156,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         repo: fixture.product,
         gitProcess: {
           run: local.run,
+          streamsInput: true,
           stream: (request) => {
             const changesIdentity =
               !changed &&
@@ -1344,6 +1360,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         repo: fixture.product,
         gitProcess: {
           run: (request) => local.run(request),
+          streamsInput: true,
           stream: (request) => {
             if (request.args[0] === "-C" && request.args[1] === child && request.args.includes("--show-toplevel")) {
               if (mode === "capped") {
@@ -1817,6 +1834,7 @@ describe("git-super worktree remove of a vendor component worktree (28393)", () 
         repo: product,
         gitProcess: {
           run: local.run,
+          streamsInput: true,
           stream: (request) => {
             // Gate 5's ref listing, which every witness store reaches (#35062): with target "release" no store admits
             // a durable root, so fsck never runs. The freshness fingerprint's listing carries --no-optional-locks.

@@ -39,7 +39,7 @@ export type SuperWorktreeRemoveOptions = Readonly<{
   report?: (message: string) => void
   excludedSubmodules?: readonly string[]
   noRehome?: boolean
-  componentCustody?: Readonly<{ primaryRoot: string; targetBranch: string }>
+  componentCustody?: Readonly<{ primaryRoot: string; targetBranch: string; walk?: false }>
   /**
    * 29073: refs the caller preserved the dirty stores to, so the retention gate admits each dirty
    * store only against a named ref that resolves to a commit in that same store. Existence and store

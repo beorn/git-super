@@ -37,6 +37,7 @@ import {
   retainedCopyOf,
   deleteStagedTree,
   type ComponentCustodyProof,
+  WALK_NOT_RUN,
   type RemovalExecution,
   type RetentionPublicationDecision,
   type WorktreeRemovalProof,
@@ -81,7 +82,9 @@ import {
   type RefDeleteEnvLink,
 } from "./ref-delete-requests.ts"
 import { shellQuote } from "./shell-command.ts"
-import { ignoredPayloadCheck } from "./ignored-payload.ts"
+import { WORKTREE_COMMIT_REF_PREFIX } from "./archive-ref.ts"
+import { describeKeptCommit, keepComponentCommits } from "./keep-commits.ts"
+import { removalWork, type RemovalWorkCheck } from "./removal-work.ts"
 import { materializeSubmodulesWithProcess } from "./submodules.ts"
 import type { IgnoredAllowlist, SuperStatusResult } from "./status.ts"
 import { driveAsync, statusWithGit } from "./status-traversal.ts"
@@ -248,7 +251,15 @@ async function planAdminRecovery(git: Git, repo: string, common: string, path: s
   return { path: checkout, head, writes }
 }
 
-export type ComponentCustodyPolicy = Readonly<{ primaryRoot: string; targetBranch: string }>
+export type ComponentCustodyPolicy = Readonly<{
+  primaryRoot: string
+  targetBranch: string
+  /**
+   * `false` leaves out the walk over every commit of every component, and keeps the census, the freshness check and the
+   * leases. With its list the walk doesn't finish within its two minutes on our folders (#48698); #48697 replaces it.
+   */
+  walk?: false
+}>
 
 /**
  * #40856: a local-only route promises no network access, and the component-custody proof reads each component
@@ -481,6 +492,11 @@ export function selectedCustodyAdapters(
     if (gitProcess.stream === undefined) {
       throw new Error("selected Git process does not support bounded output streaming")
     }
+    if (streamOptions.stdin !== undefined && gitProcess.streamsInput !== true) {
+      throw new Error(
+        `selected Git process can't hand input to a streamed read, so nothing was read: git ${args.join(" ")}`,
+      )
+    }
     const selectedSignal = streamOptions.signal ?? signal
     return gitProcess.stream({
       repo,
@@ -498,6 +514,7 @@ export function selectedCustodyAdapters(
       maxLines: Math.min(streamOptions.maxLines ?? COMPONENT_STREAM_MAX_LINES, COMPONENT_STREAM_MAX_LINES),
       ...(streamOptions.framing === undefined ? {} : { framing: streamOptions.framing }),
       ...(streamOptions.onQueueHighWater === undefined ? {} : { onQueueHighWater: streamOptions.onQueueHighWater }),
+      ...(streamOptions.stdin === undefined ? {} : { stdin: streamOptions.stdin }),
     })
   }
   const run: GitRun = async (args, options: GitRunOptions = {}) => {
@@ -1641,15 +1658,16 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
     throw new Error("git-super: Git worktree capability requires one injected GitProcess")
   }
   const git = createGit(options.gitProcess, options.env ?? process.env, timeouts.operation, options.signal)
-  const checkIgnoredAt = (
-    check: Awaited<ReturnType<typeof ignoredPayloadCheck>>,
-    path: string,
-    signal: AbortSignal,
-  ) => {
+  /** `strict` refuses a read that Git warned about; otherwise the check compares the warnings. */
+  const checkWorkAt = (work: RemovalWorkCheck, path: string, signal: AbortSignal, strict: boolean) => {
     const deadline = Date.now() + timeouts.operation
-    return check(
+    return work.check(
       path,
-      (cwd) => selectedCustodyAdapters(options.gitProcess, cwd, options.env ?? process.env, signal, deadline).run,
+      (cwd) =>
+        !strict || options.gitProcess.stream === undefined
+          ? (args, runOptions) =>
+              git.run(cwd, args, false, timeouts.operation, { env: { GIT_OPTIONAL_LOCKS: "0", ...runOptions?.env } })
+          : selectedCustodyAdapters(options.gitProcess, cwd, options.env ?? process.env, signal, deadline).run,
       signal,
     )
   }
@@ -1697,6 +1715,38 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
     for (const store of stores) {
       const line = `${describeModuleStores([store]).join("")}\n`
       if (options.report !== undefined) options.report(line)
+    }
+  }
+  /** The commit a worktree stands on without a branch, when no branch, server branch, tag or archive ref holds it. */
+  const unheldHead = async (repository: string, adminDir: string): Promise<string | undefined> => {
+    const head = (await readFile(join(adminDir, "HEAD"), "utf8")).trim()
+    if (head.startsWith("ref: ")) return undefined
+    const unheld = await git.run(repository, [
+      "rev-list",
+      "-n",
+      "1",
+      head,
+      "--not",
+      "--branches",
+      "--remotes",
+      "--tags",
+      "--glob=refs/archive/*",
+    ])
+    return unheld.stdout.trim() === "" ? undefined : head
+  }
+  const keepUnheldCommits = async (
+    commonDir: string,
+    adminDir: string,
+    path: string,
+    copied: boolean,
+  ): Promise<void> => {
+    const head = await unheldHead(commonDir, adminDir)
+    if (head !== undefined) await git.run(commonDir, ["update-ref", `${WORKTREE_COMMIT_REF_PREFIX}/${head}`, head])
+    for (const kept of [
+      ...(head === undefined ? [] : [{ repository: repo, commit: head }]),
+      ...(await keepComponentCommits(git, adminDir, commonDir, copied)),
+    ]) {
+      options.report?.(describeKeptCommit(path, kept))
     }
   }
   const prepareRemoval = async (path: string, excludedSubmodules?: readonly string[], retained = false) => {
@@ -2086,8 +2136,11 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
     async assertNoIgnoredPayload(path: string, derivable?: IgnoredAllowlist): Promise<void> {
       await assertRemovalRoot(path)
       const signal = ignoredReadSignal()
-      const check = await ignoredPayloadCheck(path, git, timeouts.operation, derivable)
-      await checkIgnoredAt(check, path, signal)
+      const work = await removalWork(path, git, timeouts.operation, {
+        refuseIgnored: true,
+        ...(derivable === undefined ? {} : { derivable }),
+      })
+      await checkWorkAt(work, path, signal, true)
     },
     async remove(
       path: string,
@@ -2115,6 +2168,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         keepIgnoredPayload?: boolean
         /** With keepIgnoredPayload: ignored paths whose loss is not a loss, so they do not keep the worktree. */
         derivable?: IgnoredAllowlist
+        throwaway?: boolean
       }> = {},
     ): Promise<
       | void
@@ -2133,6 +2187,35 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       if (removeOptions.retention !== undefined) assertRetainRoot(removeOptions.retention.root)
       if (removeOptions.componentCustody !== undefined && removeOptions.retention === undefined) {
         throw new Error("component custody requires the existing retention proof on worktree removal")
+      }
+      let work: RemovalWorkCheck | undefined
+      let workUnread: unknown
+      if (removeOptions.dryRun !== true && removeOptions.throwaway !== true) {
+        try {
+          work = await removalWork(path, git, timeouts.operation, {
+            ...(removeOptions.keepIgnoredPayload === true ? { refuseIgnored: true } : {}),
+            ...(removeOptions.derivable === undefined ? {} : { derivable: removeOptions.derivable }),
+            ...(removeOptions.excludedSubmodules === undefined
+              ? {}
+              : { excludedSubmodules: removeOptions.excludedSubmodules }),
+          })
+          await checkWorkAt(work, path, ignoredReadSignal(), removeOptions.keepIgnoredPayload === true)
+        } catch (error) {
+          if (removeOptions.keepIgnoredPayload === true) throw error
+          // The admission below says better what is wrong with this worktree; only one that it admits stops on this.
+          work = undefined
+          workUnread = error
+        }
+      }
+      const checkWork = async (at: string, signal: AbortSignal) => {
+        if (removeOptions.throwaway === true) return
+        if (work === undefined) {
+          const why = workUnread instanceof Error ? workUnread.message : String(workUnread)
+          throw new Error(`${path}: its work could not be read before the removal (${why}); worktree kept`, {
+            cause: workUnread,
+          })
+        }
+        await checkWorkAt(work, at, signal, removeOptions.keepIgnoredPayload === true)
       }
       // #38198: before writing the retained copy, ask whether it would hold anything that exists nowhere else. Only a
       // positive `published` answer skips the copy; `unpublished` and every broken read (`unknown`: a failed fetch, no
@@ -2192,7 +2275,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       let removalProof: WorktreeRemovalProof | undefined
       let nestedProofBase: WorktreeRemovalProof | undefined
       let nestedObservations: NestedCheckout[] = []
-      let componentCustodyProof: ComponentCustodyProof | undefined
+      let componentCustodyProof: ComponentCustodyProof | typeof WALK_NOT_RUN | undefined
       let compaction: CompactionResult | undefined
       let children: Awaited<ReturnType<typeof captureLinkedChildren>> = []
       let custodyRefusal: ComponentCustodyRefusal | undefined
@@ -2242,15 +2325,10 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         if (removeOptions.retention !== undefined && removeOptions.unlock === true) {
           throw new Error(`retained worktree removal cannot unlock ${path}; resolve its holder first`)
         }
-        let stagedCheck = removeOptions.checkStagedWorktree
-        if (removeOptions.keepIgnoredPayload === true) {
-          const signal = ignoredReadSignal()
-          const check = await ignoredPayloadCheck(path, git, timeouts.operation, removeOptions.derivable)
-          await checkIgnoredAt(check, path, signal)
-          stagedCheck = async (stagedPath, stagedSignal) => {
-            await checkIgnoredAt(check, stagedPath, stagedSignal)
-            return removeOptions.checkStagedWorktree?.(stagedPath, stagedSignal) ?? { ok: true }
-          }
+        const mustStage = removeOptions.checkStagedWorktree !== undefined || removeOptions.keepIgnoredPayload === true
+        const stagedCheck: StagedWorktreeCheck = async (stagedPath, stagedSignal) => {
+          await checkWork(stagedPath, stagedSignal)
+          return removeOptions.checkStagedWorktree?.(stagedPath, stagedSignal) ?? { ok: true }
         }
         const prepareStarted = Date.now()
         // A skipped retained copy destroys the module stores with the slot, so it needs the same inventory and
@@ -2362,6 +2440,10 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           prepared.recheckIncompleteBorrowers(nested.map(({ path: checkoutPath }) => checkoutPath))
         }
         if (removeOptions.dryRun === true) return
+        if (nested.length > 0) {
+          await checkWork(path, ignoredReadSignal())
+          if (removeOptions.throwaway !== true) await keepUnheldCommits(removalRepo, gitDir, path, false)
+        }
         for (const entry of nested) {
           checkRemovalExecution(execution)
           // A component whose own checkout carries initialized submodules (km and its vendors) makes plain
@@ -2390,6 +2472,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             row.path === entry.path ? { ...row, disposition: "deleted" } : row,
           )
           removedNested.push(entry.path)
+          work?.forget(entry.path)
           options.report?.(`${entry.path}: removed (clean, contained)\n`)
         }
         markPhase("nestedComponentWorktrees", nestedStarted)
@@ -2513,8 +2596,13 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                   )
                 }
                 const ledgerSources = initialCensus.sources.filter((source) => source.component !== ".")
+                const walk = removeOptions.componentCustody.walk !== false
+                if (!walk) {
+                  componentCustodyProof = WALK_NOT_RUN
+                  options.report?.(`${path}: commits in components not compared one by one: ${WALK_NOT_RUN} (#48698)\n`)
+                }
                 const contents =
-                  ledgerSources.length === 0
+                  ledgerSources.length === 0 || !walk
                     ? undefined
                     : await scanContents(path, {}, initialCensus.removal, {
                         sidecarDir: proofSidecarDir,
@@ -2609,7 +2697,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                   }
                   if (custodyFailure !== undefined) {
                     custodyRefusal = custodyFailure
-                  } else {
+                  } else if (walk) {
                     const sourceSummary = initialCensus.identities.map(
                       ({ component, gitDir: sourceGitDir, commonDir, objectDirectory }) => ({
                         component,
@@ -2758,8 +2846,11 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                     )
                     // A ref can advance after preFreshness and be read at that newer tip by custody proof.
                     // Keep the gap's starting tips and every actual witness tip used between scans.
-                    const used =
-                      componentCustodyProof?.witnesses.filter((witness) => witness.store === before.store) ?? []
+                    const used = (
+                      componentCustodyProof === undefined || componentCustodyProof === WALK_NOT_RUN
+                        ? []
+                        : componentCustodyProof.witnesses
+                    ).filter((witness) => witness.store === before.store)
                     const proofRefs = new Set([
                       ...beforeRefs.map((row) => row.split("\t").slice(0, 2).join("\t")),
                       ...used.map((witness) => `${witness.ref}\t${witness.tip}`),
@@ -2965,7 +3056,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
               copyFileSync(join(targetStaging, ".git"), gitlinkPath)
             } catch (stageError) {
               if (
-                stagedCheck === undefined &&
+                !mustStage &&
                 stagingPath === undefined &&
                 stageError !== null &&
                 typeof stageError === "object" &&
@@ -2976,7 +3067,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                   `git-super: worktree removal staging rename across devices failed (EXDEV); falling back to in-lock removal for '${path}'`,
                 )
               } else {
-                if (stagedCheck !== undefined) {
+                if (mustStage) {
                   throw new Error(`could not stage worktree '${path}': ${String(stageError)}`, { cause: stageError })
                 }
                 throw stageError
@@ -2984,11 +3075,15 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             }
           }
 
-          if (stagedCheck !== undefined) {
-            if (stagingPath === undefined) {
-              throw new Error(`could not stage worktree '${path}': the .git link is missing`)
-            }
-            await checkStagedWorktree(stagedCheck, stagingPath, execution)
+          if (stagingPath === undefined && mustStage) {
+            throw new Error(`could not stage worktree '${path}': the .git link is missing`)
+          }
+          // Staged, nobody finds the folder at its place any more. Only across devices it's read where it stands.
+          await checkStagedWorktree(stagedCheck, stagingPath ?? resolvedPath, execution)
+          if (removeOptions.throwaway !== true) {
+            const keepStarted = Date.now()
+            await keepUnheldCommits(removalRepo, gitDir, path, preparedRetention !== undefined)
+            markPhase("keepCommits", keepStarted)
           }
 
           const removeStarted = Date.now()
@@ -3271,24 +3366,11 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         }
         if (pointer === "") throw new Error("its gitdir pointer is empty; its module stores are unjudged")
         const path = dirname(resolve(adminDir, pointer))
-        const head = (await readFile(join(adminDir, "HEAD"), "utf8")).trim()
-        if (!head.startsWith("ref: ")) {
-          const unheld = await git.run(repo, [
-            "rev-list",
-            "-n",
-            "1",
-            head,
-            "--not",
-            "--branches",
-            "--remotes",
-            "--tags",
-            "--glob=refs/archive/*",
-          ])
-          if (unheld.stdout.trim() !== "") {
-            throw new Error(
-              `worktree ${path}: detached HEAD ${head.slice(0, 12)} held by no ref (refs/heads, refs/remotes, refs/tags, refs/archive); archive it before pruning`,
-            )
-          }
+        const head = await unheldHead(repo, adminDir)
+        if (head !== undefined) {
+          throw new Error(
+            `worktree ${path}: detached HEAD ${head.slice(0, 12)} held by no ref (refs/heads, refs/remotes, refs/tags, refs/archive); archive it before pruning`,
+          )
         }
         try {
           await createGitWorktreeStore(options).recoverDestroyed(path, `${operation}: recover ${path}`)
@@ -3675,6 +3757,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
               await unlockWorktree(git, repo, path)
             }
           }
+          await keepUnheldCommits(common, directory, path, preparedRetention !== undefined)
           await git.run(repo, ["worktree", "remove", "--force", path], false, timeouts.cleanup)
           if ((await inspectWorktree(git, repo, path)).registered) {
             throw new Error(`yrd: destroyed worktree '${path}' survived explicit recovery`)
