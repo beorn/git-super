@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- `worktree remove` could lose commits of another worktree that borrowed submodule objects from the removed one: commits
+  there on no branch, tag or log were dropped, or stayed without a parent or files. They now get a name under
+  `refs/archive/preserve-worktree/` in that worktree's own submodule store first, with everything they need. If one can't
+  be read whole, the removal stops and names it.
+
 ## 0.12.0 — 2026-12-26
 
 ### Security

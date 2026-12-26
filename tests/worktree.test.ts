@@ -3657,6 +3657,99 @@ describe("createGitWorktreeStore", () => {
     }
   })
 
+  it.each([
+    { lies: "packed", base: "named here" },
+    { lies: "loose", base: "only in the lender" },
+    { lies: "packed", base: "only in the lender" },
+  ])("keeps a borrower's $lies commit without a name whole, its base $base (#48697)", async ({ lies, base }) => {
+    const root = await mkdtemp(join(tmpdir(), "git-super-unnamed-"))
+    try {
+      const lenderModules = join(root, "lender/modules")
+      const lender = join(lenderModules, "sub")
+      const borrower = join(root, "worktrees/borrower/modules/sub")
+      const [author, work] = [join(root, "author"), join(root, "work")]
+      const first = createRepository(author, "one.txt", "one\n")
+      await writeFile(join(author, "two.txt"), "two\n")
+      git(author, ["add", "two.txt"])
+      git(author, ["commit", "-q", "-m", "second"])
+      const second = git(author, ["rev-parse", "HEAD"]).trim()
+      git(root, ["clone", "-q", "--bare", author, lender])
+      await mkdir(dirname(borrower), { recursive: true })
+      git(root, ["clone", "-q", "--shared", "--separate-git-dir", borrower, lender, work])
+      git(work, ["config", "user.email", "test@example.com"])
+      git(work, ["config", "user.name", "Test"])
+      git(work, ["remote", "remove", "origin"])
+      git(work, ["checkout", "-q", "--detach", second])
+      await writeFile(join(work, "three.txt"), "three\n")
+      git(work, ["add", "three.txt"])
+      git(work, ["commit", "-q", "-m", "without a name"])
+      const unnamed = git(work, ["rev-parse", "HEAD"]).trim()
+      await writeFile(join(work, "note.txt"), "in no commit\n")
+      const loose = git(work, ["hash-object", "-w", "note.txt"]).trim()
+      if (lies === "packed") {
+        git(work, ["add", "note.txt"])
+        git(work, ["repack", "-a", "-d", "-l", "-q"])
+        git(work, ["rm", "-q", "--cached", "note.txt"])
+      }
+      await rm(join(work, "note.txt"))
+      git(work, ["checkout", "-q", "-B", "main", base === "named here" ? second : first])
+      git(work, ["reflog", "expire", "--expire=now", "--all"])
+
+      expect(await rehomeBorrowers(root, join(root, "lender"), lenderModules)).toHaveLength(1)
+      await rm(join(root, "lender"), { recursive: true })
+
+      expect(git(work, ["rev-list", "--objects", unnamed])).toContain("three.txt")
+      expect(git(work, ["show", `${unnamed}:one.txt`])).toBe("one\n")
+      expect(git(work, ["cat-file", "blob", loose])).toBe("in no commit\n")
+      expect(git(work, ["for-each-ref", "--format=%(refname)"]).trim().split("\n")).toEqual([
+        `refs/archive/preserve-worktree/${unnamed}`,
+        "refs/heads/main",
+      ])
+      expect(readdirSync(borrower).filter((name) => name.startsWith("unnamed-"))).toEqual([])
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it("stops at a borrower's commit that is broken already, and names the others first (#48697)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "git-super-broken-"))
+    try {
+      const lenderModules = join(root, "lender/modules")
+      const lender = join(lenderModules, "sub")
+      const borrower = join(root, "worktrees/borrower/modules/sub")
+      const [author, work] = [join(root, "author"), join(root, "work")]
+      createRepository(author, "one.txt", "one\n")
+      git(root, ["clone", "-q", "--bare", author, lender])
+      await mkdir(dirname(borrower), { recursive: true })
+      git(root, ["clone", "-q", "--shared", "--separate-git-dir", borrower, lender, work])
+      git(work, ["config", "user.email", "test@example.com"])
+      git(work, ["config", "user.name", "Test"])
+      const unnamed = async (file: string) => {
+        git(work, ["checkout", "-q", "--detach", "main"])
+        await writeFile(join(work, file), `${file}\n`)
+        git(work, ["add", file])
+        git(work, ["commit", "-q", "-m", file])
+        return git(work, ["rev-parse", "HEAD"]).trim()
+      }
+      const whole = await unnamed("whole.txt")
+      const broken = await unnamed("broken.txt")
+      const file = git(work, ["rev-parse", "HEAD:broken.txt"]).trim()
+      git(work, ["checkout", "-q", "main"])
+      git(work, ["reflog", "expire", "--expire=now", "--all"])
+      await rm(join(borrower, "objects", file.slice(0, 2), file.slice(2)), { force: true })
+      const alternates = join(borrower, "objects/info/alternates")
+      const loan = await readFile(alternates, "utf8")
+
+      await expect(rehomeBorrowers(root, join(root, "lender"), lenderModules)).rejects.toThrow(
+        `holds 1 commit(s) on no branch or tag that can't be read whole (${broken.slice(0, 12)})`,
+      )
+      expect(await readFile(alternates, "utf8")).toBe(loan)
+      expect(git(work, ["for-each-ref", "--format=%(objectname)", "refs/archive"]).trim()).toBe(whole)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
   it("reports the timeout bound in seconds when repack times out (25908 P4)", async () => {
     const root = await mkdtemp(join(tmpdir(), "git-super-repack-timeout-"))
     try {
@@ -3716,15 +3809,9 @@ describe("createGitWorktreeStore", () => {
         return (original as (input: unknown, opts: unknown) => unknown)(path, options)
       }) as typeof readdirSync)
 
-      const fakeSpawn = (() => ({
-        status: 0,
-        error: undefined,
-        stdout: "",
-        stderr: "",
-        signal: null,
-        output: [],
-        pid: 1,
-      })) as unknown as typeof spawnSync
+      const answered = { status: 0, error: undefined, stdout: "", stderr: "", signal: null, output: [], pid: 1 }
+      const fakeSpawn = ((command: string, args: string[], options: object) =>
+        args[0] === "init" ? spawnSync(command, args, options) : answered) as unknown as typeof spawnSync
       try {
         await rehomeBorrowers(root, join(root, "lender"), lenderModules, { spawn: fakeSpawn })
         expect(await readFile(alternates, "utf8")).toBe("")

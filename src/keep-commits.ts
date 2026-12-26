@@ -214,6 +214,55 @@ async function viewOf(git: CopyGit, view: string, objects: string | undefined, n
   return view
 }
 
+/**
+ * The store at `store` is about to lose the store it borrows from. Its own commits that no name reaches get archive names
+ * here, so that the repack that follows copies the parents and files they borrowed too (#48697). Throws when one of them
+ * can't be read whole, after the others have their names: the caller must then keep the lender.
+ */
+export async function nameOwnCommits(git: CopyGit, store: string): Promise<void> {
+  const scratch = mkdtempSync(join(store, "unnamed-"))
+  try {
+    const named = (await git(inStore(store, ["for-each-ref", "--format=%(objectname)"]))).filter(Boolean)
+    const reached = new Set(
+      named.length === 0 ? [] : await git(inStore(store, ["rev-list", "--stdin"]), named.join("\n")),
+    )
+    const view = await viewOf(git, join(scratch, "view"), join(store, "objects"), named)
+    const own = (await git(inStore(view, ONLY_COMMITS))).filter((line) => COMMIT.test(line) && !reached.has(line))
+    if (own.length === 0) return
+    const broken = await unreadable(git, store, own, named)
+    const whole = own.filter((commit) => !broken.includes(commit))
+    if (whole.length > 0) {
+      const tips = await tipsBeyond(git, store, whole, named)
+      const names = tips.map((commit) => `update ${WORKTREE_COMMIT_REF_PREFIX}/${commit} ${commit}\n`)
+      await git(inStore(store, ["update-ref", "--stdin"]), names.join(""))
+    }
+    if (broken.length > 0) {
+      throw new Error(
+        `${store} holds ${String(broken.length)} commit(s) on no branch or tag that can't be read whole (${broken.map((commit) => commit.slice(0, 12)).join(", ")})`,
+      )
+    }
+  } finally {
+    // raw-delete-allow: this call's own mkdtemp folder; its links to the store's objects are removed, never followed.
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+/** Those of `commits` that lack a parent, a folder or a file in `store`. */
+async function unreadable(git: CopyGit, store: string, commits: readonly string[], named: readonly string[]) {
+  const read = (some: readonly string[]) =>
+    git(
+      inStore(store, ["rev-list", "--objects", "--quiet", "--stdin"]),
+      `${[...some, "--not", ...named].join("\n")}\n`,
+    ).then(
+      () => true,
+      () => false,
+    )
+  if (await read(commits)) return []
+  const broken: string[] = []
+  for (const commit of commits) if (!(await read([commit]))) broken.push(commit)
+  return broken
+}
+
 /** The lines of an alternates file that lets a view of `objects` read on where the copy itself did. */
 function lendersOf(objects: string, lasting: string): string {
   const file = join(objects, "info", "alternates")

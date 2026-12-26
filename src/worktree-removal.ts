@@ -33,7 +33,7 @@ import { tryAcquireFlock, type FlockHandle } from "@bearly/flock"
 import { fileLockHolders, formatLockHolders } from "@bearly/flock/holders"
 import { spawnNativeGitSync } from "./native-git.ts"
 import { withoutPinOnly } from "./removal-work.ts"
-import type { KeptCommit } from "./keep-commits.ts"
+import { nameOwnCommits, type CopyGit, type KeptCommit } from "./keep-commits.ts"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import {
   classifyExcludedPath,
@@ -605,7 +605,7 @@ function checkIncompleteBorrower(
 
 /**
  * Any live worktree in the superproject whose submodule alternates point into `lenderModules`
- * is dissociated using git repack -a -d while alternates still resolve, and its alternates are updated
+ * is dissociated using git repack -a -d --keep-unreachable while alternates still resolve, and its alternates are updated
  * before `lenderModules` is destroyed, preventing dangling alternates and silent object loss (hh 25908).
  *
  * If dissociation fails, throws before removing anything, naming the borrowers.
@@ -874,22 +874,24 @@ async function rehomeBorrowerCandidates(
           const subRel = relative(candidateModules, subGitDir)
           const timeoutMs = options?.repackTimeoutMs ?? 120_000
           const runSpawn = options?.spawn ?? spawnNativeGitSync
-          const repacked = runSpawn("git", ["--git-dir", subGitDir, "repack", "-a", "-d"], {
-            encoding: "utf8",
-            timeout: timeoutMs,
-          })
-          if (repacked.error || repacked.status !== 0) {
-            const timeoutDetail =
-              (repacked.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT"
-                ? `timed out after ${timeoutMs / 1000}s bound`
-                : undefined
+          const git: CopyGit = async (args, stdin) => {
+            const ran = runSpawn("git", args, {
+              encoding: "utf8",
+              timeout: timeoutMs,
+              maxBuffer: Number.POSITIVE_INFINITY,
+              ...(stdin === undefined ? {} : { input: stdin }),
+            })
+            if (!ran.error && ran.status === 0) return ran.stdout.split("\n")
             const detail =
-              timeoutDetail ??
-              (repacked.error?.message || repacked.stderr || repacked.stdout || `exit ${String(repacked.status)}`)
+              (ran.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT"
+                ? `timed out after ${timeoutMs / 1000}s bound`
+                : ran.error?.message || ran.stderr || ran.stdout || `exit ${String(ran.status)}`
             throw new Error(
-              `git repack -a -d failed for submodule ${subRel} in borrower ${borrowerIdentity}: ${detail}`,
+              `git ${args.join(" ")} failed for submodule ${subRel} in borrower ${borrowerIdentity}: ${detail}`,
             )
           }
+          await nameOwnCommits(git, subGitDir)
+          await git(["--git-dir", subGitDir, "repack", "-a", "-d", "--keep-unreachable"])
 
           const updated = lines.filter((line) => {
             const abs = isAbsolute(line) ? line : resolve(objectsDir, line)
