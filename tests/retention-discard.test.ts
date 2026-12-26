@@ -51,6 +51,7 @@ async function retainedLocalCommit(): Promise<Fixture> {
   const removed = await superWorktreeRemove({ repo: fixture.product, path: linked, retain, preserved: [] })
   expect(removed.state, removed.detail?.message ?? "").toBe("updated")
   if (removed.proof === undefined) throw new Error("removal returned no proof")
+  git(join(fixture.product, "packages/alpha"), "update-ref", "-d", `refs/archive/preserve-worktree/${local}`, local)
   const entry = dirname(retainedManifestOf(removed.proof))
   const manifestPath = join(entry, "manifest.json")
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>
