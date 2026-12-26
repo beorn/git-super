@@ -10,13 +10,22 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs"
 import { rm } from "node:fs/promises"
 import { join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { acquireExclusive } from "../src/exclusive.ts"
 import { adaptProcessGit, createLocalGitProcess, type GitProcess } from "../src/process.ts"
 import { shellQuote } from "../src/shell-command.ts"
 import { createGitWorktreeStore, selectedCustodyAdapters } from "../src/worktree.ts"
 import type { WorktreeRemovalProof } from "../src/worktree-removal.ts"
 import { canonicalTmpdir, createRepository, git, retainRoot } from "./fixture.ts"
+
+// Whether a checkout elsewhere can go depends on the host's own processes; these tests are about its work.
+vi.mock("removely", async (original) => ({
+  ...(await original<typeof import("removely")>()),
+  inspectPathHolderCensus: async () => ({
+    holders: [],
+    coverage: { platform: "darwin", mechanism: "lsof", complete: true },
+  }),
+}))
 
 const ALPHA = "packages/alpha"
 
