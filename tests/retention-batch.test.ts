@@ -179,9 +179,6 @@ function options(extra: Partial<RetentionBatchOptions> = {}): RetentionBatchOpti
     // 37792 (@cto 1a773179): every case in this file proves the WITNESS WALK's own machinery, so each entry is forced
     // through it; the redundancy fast path has its own cases.
     remoteRedundancy: false,
-    // #38246: for the same reason, every case here proves the FULL gate path (certificates, custody phases, witnesses,
-    // borrowers), so the cheap nothing-unpublished gate is turned off; its own cases set `fullProof: false`.
-    fullProof: true,
     ...extra,
   }
 }
@@ -634,6 +631,9 @@ describe("retention retirement batch (#33010)", async () => {
     )
     const gitRun = vi.fn(selected.run)
     const gitStream = vi.fn(selected.stream)
+    /** Elapsed times, and the certificate's own digest, which covers when it was made. */
+    const steady = (output: string) =>
+      output.replace(/\b\d+(?:\.\d+)?\s?ms\b/gu, "<ms>").replace(/(?<=certificate-)[0-9a-f]{16}/gu, "<digest>")
     const invoke = async (selected: boolean) => {
       let stdout = ""
       let stderr = ""
@@ -654,8 +654,12 @@ describe("retention retirement batch (#33010)", async () => {
       )
       return { code, stdout, stderr }
     }
+    // The artifacts lie in the fixture's own folder, which must not count as a temporary one.
+    vi.stubEnv("TMPDIR", mkdtempSync(join(fixtureRoot, "tmp-")))
     const before = await invoke(false)
+    rmSync(join(fixtureRoot, "artifacts"), { recursive: true, force: true })
     const after = await invoke(true)
+    vi.unstubAllEnvs()
     expect(gitRun).toHaveBeenCalled()
     expect(after.code, after.stderr).toBe(before.code)
     expect(after.stderr).toBe(before.stderr)
@@ -664,7 +668,7 @@ describe("retention retirement batch (#33010)", async () => {
       const normalize = (output: string) =>
         JSON.parse(output, (key, value: unknown) => {
           if (key === "ms" || key.endsWith("Ms")) return 0
-          if (typeof value === "string") return value.replace(/\b\d+(?:\.\d+)?\s?ms\b/gu, "<ms>")
+          if (typeof value === "string") return steady(value)
           if (
             ["phases", "subphases", "proofPhases", "gates", "operations"].includes(key) &&
             value !== null &&
@@ -676,9 +680,7 @@ describe("retention retirement batch (#33010)", async () => {
         }) as unknown
       expect(normalize(after.stdout)).toEqual(normalize(before.stdout))
     } else {
-      expect(after.stdout.replace(/\b\d+(?:\.\d+)?\s?ms\b/gu, "<ms>")).toBe(
-        before.stdout.replace(/\b\d+(?:\.\d+)?\s?ms\b/gu, "<ms>"),
-      )
+      expect(steady(after.stdout)).toBe(steady(before.stdout))
     }
     expect(readdirSync(root)).toHaveLength(3)
   })
@@ -1404,9 +1406,9 @@ describe("retention retirement batch (#33010)", async () => {
   })
 
   /**
-   * Retained entries whose own module store holds a commit no other store has, each pushed to its own branch of the
-   * dependency repository so a surviving ref witnesses it. Returns the new entries, their branches and the last
-   * entry's new blob, which the dependency repository keeps as a loose object.
+   * Retained entries whose own module store holds a file object that no commit there names, so that it gets no name in
+   * the lasting store (#48697); a branch of the dependency repository has it and witnesses it. Returns the new entries,
+   * their branches and the last entry's object, which the dependency repository keeps as a loose one.
    */
   async function atRiskEntries(
     names: readonly string[],
@@ -1420,13 +1422,18 @@ describe("retention retirement batch (#33010)", async () => {
       const worktree = join(fixtureRoot, name)
       expect(await runCli(["--repo", product, "worktree", "add", worktree, "HEAD"], sink(), sink())).toBe(0)
       const dep = join(worktree, "vendor", "dep")
-      writeFileSync(join(dep, `${name}.ts`), `export const value = "${name}"\n`)
-      git(dep, ["add", "."])
-      git(dep, ["commit", "-q", "-m", name])
       const branch = `keep-${name}`
-      git(dep, ["push", "-q", dependency, `HEAD:refs/heads/${branch}`])
+      const file = join(fixtureRoot, `${name}.ts`)
+      writeFileSync(file, `export const value = "${name}"\n`)
+      for (const store of [dep, dependency]) blob = git(store, ["hash-object", "-w", file])
+      rmSync(file)
+      const tree = execFileSync("git", ["-C", dependency, "mktree"], {
+        encoding: "utf8",
+        env: environment,
+        input: `100644 blob ${blob}\t${name}.ts\n`,
+      }).trim()
+      git(dependency, ["branch", "-q", branch, git(dependency, ["commit-tree", tree, "-m", name])])
       branches.push(branch)
-      blob = git(dependency, ["rev-parse", `${branch}:${name}.ts`])
       const before = new Set(readdirSync(root))
       expect(
         await runCli(["--repo", product, "--json", "worktree", "remove", worktree, "--retain", root], sink(), sink()),
@@ -2479,56 +2486,6 @@ describe("retention retirement batch (#33010)", async () => {
     expect(row?.reason).toContain("round 2:")
     expect(row?.reason).toContain("round 3:")
   })
-
-  // #38246 (@cto 2026-11-24T21:28Z): the other side of #38198's trade. A copy whose every head is on a remote-tracking
-  // ref and whose stores hold no stash or note is retired on that answer, without the content and custody gates, and
-  // the run reports what that cost — the figure #38198's acceptance asks for per entry.
-  it("retires a provably redundant copy on the cheap gate and reports its cost", async () => {
-    const entries = readdirSync(root)
-      .sort()
-      .slice(0, 1)
-      .map((name) => join(root, name))
-    const result = await retireRetainedBatch(options({ entries, fullProof: false }))
-    const row = result.rows[0]
-    expect(row?.outcome).toBe("would-retire")
-    expect(row?.reason).toContain("nothing-unpublished")
-    expect(row?.evidence).toBeUndefined()
-    expect(result.cheapGate).toMatchObject({ live: 1, fallThrough: 0 })
-    expect(result.cheapGate?.ms).toBeGreaterThanOrEqual(0)
-    // No certificate was written for this entry: the cheap pass paid no receipt, which is the spend it saves.
-    expect(existsSync(join(fixtureRoot, "artifacts", basename(entries[0] as string), "pre"))).toBe(false)
-    // The retirement's own row is the only record it leaves, so it names the environment, its heads and the remote
-    // refs that proved them — not only the fact that something was deleted.
-    const applied = await retireRetainedBatch(options({ entries, fullProof: false, apply: true }))
-    const retired = applied.rows[0]
-    expect(retired?.outcome).toBe("retired")
-    expect(retired?.reason).toContain(entries[0] as string)
-    expect(retired?.reason).toContain("refs/remotes/")
-    expect(existsSync(entries[0] as string)).toBe(false)
-  })
-
-  it("holds a copy back to the full gates when its stores cannot be proved cheaply", async () => {
-    const entries = readdirSync(root)
-      .sort()
-      .slice(0, 1)
-      .map((name) => join(root, name))
-    const result = await retireRetainedBatch(
-      options({
-        entries,
-        fullProof: false,
-        // A git that cannot answer the predicate's ref reads is `unknown`, never a clean answer: the entry goes to the
-        // full gates, which still prove it, so a broken cheap read changes the cost and never the decision.
-        gitRun: (args, options) => {
-          if (args.includes("refs/stash")) return { code: 128, stdout: "", stderr: "fatal: unreadable store" }
-          return defaultGitRun(args, options)
-        },
-      }),
-    )
-    const row = result.rows[0]
-    expect(row?.outcome).toBe("would-retire")
-    expect(row?.reason).not.toContain("nothing-unpublished")
-    expect(result.cheapGate).toMatchObject({ live: 0, fallThrough: 1 })
-  })
 })
 
 // #34127 (@chief ce94a977, @cto 6817f70d + GO b682a7ed): `<namespace>/.retired/<date>` is the retained arm's own
@@ -2755,6 +2712,7 @@ describe("retired-namespace ageing (#34127)", () => {
       const parsed = JSON.parse(readFileSync(manifest, "utf8")) as { retainUntil: string }
       writeFileSync(manifest, JSON.stringify({ ...parsed, retainUntil: new Date(Date.now() - 60_000).toISOString() }))
     }
+    vi.stubEnv("TMPDIR", mkdtempSync(join(fixtureRoot, "tmp-")))
     let output = ""
     let errors = ""
     const code = await runCli(
@@ -2788,6 +2746,7 @@ describe("retired-namespace ageing (#34127)", () => {
         },
       },
     )
+    vi.unstubAllEnvs()
     expect(code, errors).toBe(0)
     const line = output.split("\n").find((row) => row.startsWith("lease hold "))
     if (line === undefined) throw new Error(`stdout=${output}\nstderr=${errors}`)

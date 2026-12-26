@@ -256,7 +256,7 @@ describe("the walk over every component commit can be left out", () => {
       expect(proofs).toHaveLength(1)
       if (walk) expect(proofs[0]?.componentCustody).toMatchObject({ effectiveCommitCount: expect.any(Number) })
       else expect(proofs[0]?.componentCustody).toBe("walk not run")
-      expect(lines.join("").includes("not compared one by one")).toBe(!walk)
+      expect(lines.join("").includes("get a name in the store that stays")).toBe(!walk)
     })
   })
 })

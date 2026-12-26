@@ -848,6 +848,7 @@ function* statusRepository(
                 `component's working files with the pinned commit; if any of them are edits, copy them out first)`) +
             `; or move its files out and run: git -C ${shellQuote(root)} submodule update --init ${path}`,
           ...(gitDir === undefined ? {} : { gitDir }),
+          ...(pin === undefined ? {} : { pin }),
         })
         continue
       }

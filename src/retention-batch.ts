@@ -60,7 +60,8 @@ import {
 } from "./retention-estate.ts"
 import { pointers, proofFacts } from "./retention-remove.ts"
 import { CustodyRunScope } from "./retention-custody.ts"
-import type { GitRun, GitStreamFactory } from "./retention-contents.ts"
+import { defaultGitStream, type GitRun, type GitStreamFactory } from "./retention-contents.ts"
+import { assertStreamComplete } from "./retention-stream.ts"
 import {
   inspectRetainedEntryInBatch,
   type RetainedObjectWorkload,
@@ -68,6 +69,9 @@ import {
   type RetentionVerifyResult,
 } from "./retention-verify.ts"
 import { acquireRemovalWriterLeases, removeRetainedPointer } from "./worktree-removal.ts"
+import { describeKeptCommit, keepCopyCommits, type CopyCommits, type CopyGit } from "./keep-commits.ts"
+
+const COPY_GIT_TIMEOUT_MS = 120_000
 
 export type RetentionBatchOptions = Readonly<{
   entries: readonly string[]
@@ -154,12 +158,6 @@ export type RetentionBatchOptions = Readonly<{
    * the batch stops by name; every later entry is kept. Absent, nothing is capped here (the caller's own cap rules).
    */
   byteCap?: Readonly<{ limit: number; deletedBytes: number; deletedStores: number }>
-  /**
-   * #38246 (@cto 2026-11-24T21:28Z): by default every entry asks the cheap nothing-unpublished gate first, so a copy
-   * that holds nothing unique retires without the content and custody gates. `true` demands the full gates for every
-   * entry; the production CLI never sets it, and a case proving the expensive path does.
-   */
-  fullProof?: boolean
   /**
    * #42533 (@cto c9569057 condition 1): every entry this run may retire, in this chunk or any other. None of them is
    * ever a custody witness: two retained copies could otherwise vouch for each other in different chunks, and only the
@@ -383,12 +381,6 @@ export type RetentionBatchResult = Readonly<{
    * chunk driver subtracts what it retired to report "proved but unreached", so a deadline cut names the work it cost.
    */
   candidates?: readonly string[]
-  /**
-   * #38246 (@cto 2026-11-24T21:28Z): the cheap gate's spend across this run. The `live` count is the entries it
-   * retired on its own answer (no content or custody gate paid for), `fallThrough` the ones it sent to the full
-   * gates, and `ms` the sum of each entry's own cost — the figure #38198's acceptance asks for per entry.
-   */
-  cheapGate?: Readonly<{ live: number; fallThrough: number; ms: number }>
   /** #34127: each `.retired/<date>` directory's verdict; absent when the caller set no {@link RetentionBatchOptions.retiredMaxAgeMs}. */
   retiredAged?: readonly RetiredAgedRow[]
 }>
@@ -681,6 +673,25 @@ export async function retireRetainedBatch(
   const proofDeadlinePassed = (): boolean => proofDeadline !== undefined && monotonic() >= proofDeadline
   const root = realpathSync(options.root)
   const common = realpathSync(options.common)
+  const targetBranch = options.targetBranch ?? "main"
+  /** Any warning counts as a failure: Git says there that it left out a store it could not read. */
+  const copyGit: CopyGit = async (args, stdin) => {
+    const child = (options.gitStream ?? defaultGitStream)(["-C", common, ...args], {
+      timeoutMs: COPY_GIT_TIMEOUT_MS,
+      ...(stdin === undefined ? {} : { stdin }),
+    })
+    const lines: string[] = []
+    for await (const line of child.lines) lines.push(line)
+    const outcome = await child.outcome
+    const asked = `git ${args.join(" ")}`
+    assertStreamComplete(outcome, {
+      timedOut: `${asked} timed out after ${String(COPY_GIT_TIMEOUT_MS)}ms`,
+      capped: `${asked} said more than can be read`,
+      failed: `${asked} failed (exit ${String(outcome.code)}): ${outcome.stderr.trim()}`,
+      warned: `${asked} warned: ${outcome.stderr.trim()}`,
+    })
+    return lines
+  }
   const entries = options.entries.map((entry) => realpathSync(resolve(entry)))
   for (const entry of entries) {
     if (dirname(entry) !== root) throw new Error(`batch entry ${entry} is not a direct child of ${root}`)
@@ -844,7 +855,6 @@ export async function retireRetainedBatch(
       ...(options.targetBranch === undefined ? {} : { custodyTargetBranch: options.targetBranch }),
       ...(options.remoteRedundancy === undefined ? {} : { remoteRedundancy: options.remoteRedundancy }),
       ...(options.quickOnly === undefined ? {} : { quickOnly: options.quickOnly }),
-      ...(options.fullProof === undefined ? {} : { fullProof: options.fullProof }),
       ...(options.witnessExclusion === undefined ? {} : { witnessExclusion: options.witnessExclusion }),
       custodyRunScope: rescan ?? runScopeFor(phase),
       ...(options.clock === undefined ? {} : { clock: options.clock }),
@@ -927,13 +937,6 @@ export async function retireRetainedBatch(
     if (message.startsWith("census-shifted")) return "shifted"
     return "stop"
   }
-  const cheapTotals = { live: 0, fallThrough: 0, ms: 0 }
-  const cheapTally = (proof: RetentionVerifyResult | undefined): void => {
-    if (proof?.cheapGate === undefined) return
-    if (proof.cheapGate.state === "published" && proof.verdict === "candidate") cheapTotals.live += 1
-    else cheapTotals.fallThrough += 1
-    cheapTotals.ms += proof.cheapGate.ms
-  }
   // 34127 (@cto 2026-11-26): one gate's milliseconds, from the pass that decided the row plus that entry's custody
   // sub-phases. Undefined when the pass recorded neither, so a row never claims a timing it did not measure.
   const gateTimings = (
@@ -948,7 +951,6 @@ export async function retireRetainedBatch(
   const batchResult = (windows: BatchWindow[], stopped?: string): RetentionBatchResult => ({
     apply,
     ...(options.byteCap === undefined ? {} : { bytesDeleted: deletedHere.bytes }),
-    ...(cheapTotals.live + cheapTotals.fallThrough === 0 ? {} : { cheapGate: { ...cheapTotals } }),
     warnings,
     ...(Object.keys(phases).length === 0 ? {} : { proofPhases: { ...phases } }),
     ...(timings.size === 0
@@ -1067,6 +1069,34 @@ export async function retireRetainedBatch(
   }
 
   // ---- Preliminary gates per entry, no lease ----------------------------------------------------
+  const copyCommits = new Map<string, CopyCommits>()
+  const copyWork = (entry: string): string[] => {
+    const { unnamed = [], read = [] } = copyCommits.get(entry) ?? {}
+    const said = (commits: CopyCommits["read"]) =>
+      commits.map(({ repository, commit }) => `${commit.slice(0, 12)} in ${repository}`).join(", ")
+    if (!apply)
+      return unnamed.length === 0 ? [] : [`${String(unnamed.length)} commit(s) need a name first: ${said(unnamed)}`]
+    return [
+      ...(unnamed.length === 0 ? [] : [`${String(unnamed.length)} commit(s) got a name first: ${said(unnamed)}`]),
+      ...(read.length === 0 ? [] : [`everything not on ${targetBranch} read back up to ${said(read)}`]),
+    ]
+  }
+  /** Name what only this copy knows, before anything proves that it can go; the reason to keep it when that fails. */
+  const keepWorkOf = async (entry: string): Promise<string | undefined> => {
+    try {
+      const { retainUntil } = JSON.parse(readFileSync(join(entry, "manifest.json"), "utf8")) as { retainUntil?: string }
+      if ((options.clock ?? new Date()).getTime() <= Date.parse(retainUntil ?? "")) return undefined
+      const scratch = join(options.artifactDir, basename(entry))
+      mkdirSync(scratch, { recursive: true })
+      const commits = await keepCopyCommits(copyGit, join(entry, "modules"), common, { targetBranch, scratch, apply })
+      copyCommits.set(entry, commits)
+      if (!apply) return undefined
+      for (const kept of commits.unnamed) report(describeKeptCommit(entry, kept).trimEnd())
+      return undefined
+    } catch (error) {
+      return `its work could not be given a name or read back: ${error instanceof Error ? error.message : String(error)}`
+    }
+  }
   // #35062: one witness index for the whole preliminary pass, built by the first member with at-risk objects.
   const preliminaryIndex = new CustodyIndexScope(join(options.artifactDir, "common", "custody-index", "pre"))
   const kept = new Map<string, string>()
@@ -1092,6 +1122,12 @@ export async function retireRetainedBatch(
     // its proof. Read before and after the call, and set even when the entry is cut inside the walk.
     const preScope = runScopeFor("pre")
     const fragmentsBefore = { walked: preScope.fragmentUse.walked, reused: preScope.fragmentUse.reused }
+    const refused = await keepWorkOf(entry)
+    if (refused !== undefined) {
+      entryTiming.endMs = monotonic() - batchStarted
+      kept.set(entry, refused)
+      continue
+    }
     const proof = await inspectRetainedEntryInBatch(
       verifyOptions(entry, "pre", share.deadline),
       entryView(scan, entry),
@@ -1104,7 +1140,6 @@ export async function retireRetainedBatch(
     }
     recordWarnings(proof, "pre")
     recordPreliminary(entry, proof)
-    cheapTally(proof)
     if (proof.verdict !== "candidate") {
       // An entry whose own share ran out is unknown because of the schedule, never because its store looked corrupt and
       // never as a reusable negative custody verdict; the reason names the slice so a later run can tell them apart.
@@ -1392,6 +1427,7 @@ export async function retireRetainedBatch(
         ? `lease-missing: common owner ${common} has no existing writer lease`
         : undefined
   closeOverKeptBorrowers(entries, scan.borrowers, kept)
+  if (!apply) for (const [entry, reason] of kept) kept.set(entry, [...copyWork(entry), reason].join("; "))
   const candidates = borrowerOrder(entries, scan.borrowers, kept)
   candidatesForResult = candidates
   for (const [entry, reason] of kept) rows.set(entry, { entry, outcome: "kept", reason })
@@ -1400,16 +1436,15 @@ export async function retireRetainedBatch(
     for (const entry of candidates) {
       const proof = preliminary.get(entry)
       const evidence = proof?.certificate?.path
-      const cheap = proof?.cheapGate
       rows.set(entry, {
         entry,
         outcome: "would-retire",
-        reason:
-          cheap?.state === "published"
-            ? `nothing-unpublished: ${cheap.reason} (${String(cheap.ms)} ms); a held re-verify answers the same question at delete time`
-            : ownerStop === undefined
-              ? "every gate passed against the shared scan; a held re-verify runs at delete time"
-              : `every gate passed, but apply would stop first: ${ownerStop}`,
+        reason: [
+          ...copyWork(entry),
+          ownerStop === undefined
+            ? "every gate passed against the shared scan; a held re-verify runs at delete time"
+            : `every gate passed, but apply would stop first: ${ownerStop}`,
+        ].join("; "),
         ...(evidence === undefined ? {} : { evidence }),
       })
     }
@@ -1791,12 +1826,7 @@ export async function retireRetainedBatch(
             rows.set(entry, {
               entry,
               outcome: "retired",
-              // #38246: with no certificate, this row is the only record of why the copy was deletable, so it carries
-              // the whole answer: the environment, its heads and the remote refs that proved them, plus what it cost.
-              reason:
-                held.cheapGate === undefined
-                  ? "absence verified"
-                  : `absence verified; retired with no content or custody gate: ${held.cheapGate.reason} (${String(held.cheapGate.ms)} ms)`,
+              reason: ["absence verified", ...copyWork(entry)].join("; "),
               evidence: after.path,
               deleteMs: Math.round(monotonic() - deleteStarted),
               ...(entryBytes === undefined ? {} : { bytes: entryBytes }),

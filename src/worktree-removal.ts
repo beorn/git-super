@@ -32,6 +32,8 @@ import {
 import { tryAcquireFlock, type FlockHandle } from "@bearly/flock"
 import { fileLockHolders, formatLockHolders } from "@bearly/flock/holders"
 import { spawnNativeGitSync } from "./native-git.ts"
+import { withoutPinOnly } from "./removal-work.ts"
+import type { KeptCommit } from "./keep-commits.ts"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import {
   classifyExcludedPath,
@@ -186,15 +188,10 @@ export type WorktreeRemovalProof = Readonly<{
   /**
    * #38198 (@cto 2026-11-24T18:22Z): what the caller gets for its `--retain`. A discriminated union rather than
    * nullable fields, so every reader has to say what it does when no copy was written instead of printing an empty
-   * path. `not-retained` is only ever the nothing-unpublished predicate's answer, with the refs that proved it; a
-   * caller that passed no `--retain` produces no `retention` at all, which is a different fact and stays absent.
+   * path. `--retain` always writes a copy (#48697); `not-retained` stands in receipts from before. A caller that
+   * passed no `--retain` produces no `retention` at all, which is a different fact and stays absent.
    */
   retention?: RetentionOutcome
-  /**
-   * #44723 (@cto a754cccb): the nothing-unpublished publication decision behind `--retain`, recorded on both
-   * `retained` (including `manifest.json`) and `not-retained` close receipts.
-   */
-  publicationDecision?: RetentionPublicationDecision
   rehomedBorrowers?: readonly string[]
   writerLocks: readonly WriterLockProof[]
   createdWriterLocks: readonly WriterLockProof[]
@@ -211,6 +208,15 @@ export type WorktreeRemovalProof = Readonly<{
     refusal?: string
   }>[]
   componentCustody?: ComponentCustodyProof | typeof WALK_NOT_RUN
+  /** What the removal did for the commits this folder alone knew (#48697). Absent on manifests written before it. */
+  commits?: Readonly<{
+    /** Each got a name in the store that stays. */
+    kept: readonly KeptCommit[]
+    /** Known only to the root checkout's own log: still in the store, under no name. */
+    onlyInRootLog: readonly string[]
+    /** What nobody looked for, so that this record isn't read as "everything". */
+    notCompared: "loose objects other than commits"
+  }>
   /**
    * 34787 (@cto 34787-component-retention-ruling correction 3): each repository's HEAD in the verified snapshot the
    * copy was proved against (root first), so the selected root and component identities outlive the checkout.
@@ -224,29 +230,6 @@ export type WorktreeRemovalProof = Readonly<{
 export type RetentionOutcome =
   | Readonly<{ kind: "retained"; manifest: string; retainUntil: string }>
   | Readonly<{ kind: "not-retained"; reason: string; provedBy: readonly string[] }>
-
-/**
- * #44723 (@cto a754cccb): publication verdict recorded on a close receipt. `overrideReason` is set only when a
- * `published` verdict was overridden by a downstream custody guard (such as `assertModuleRefsRecoverable`), and is
- * never an empty string.
- */
-export type RetentionPublicationDecision =
-  | Readonly<{
-      state: "published"
-      heads: readonly string[]
-      provedBy: readonly string[]
-      overrideReason?: string
-    }>
-  | Readonly<{
-      state: "unpublished"
-      heads: readonly string[]
-      reason: string
-    }>
-  | Readonly<{
-      state: "unknown"
-      heads: readonly string[]
-      reason: string
-    }>
 
 /**
  * The manifest path of the copy this proof retained (#38198). A proof that recorded no copy has no path: the union
@@ -266,47 +249,6 @@ export function retainedManifestOf(proof: WorktreeRemovalProof): string {
  */
 export function retainedCopyOf(proof: WorktreeRemovalProof): WorktreeRemovalProof & Readonly<{ manifest: string }> {
   return { ...proof, manifest: retainedManifestOf(proof) }
-}
-
-/**
- * The proof for a `--retain` the nothing-unpublished predicate proved unnecessary (#38198). No copy exists, so there is
- * no manifest and no retention window: the reason and the remote refs behind it ARE the record, and `retention` says
- * `not-retained` so nothing has to interpret an empty path as "nothing was kept".
- */
-export function notRetainedRemovalProof(
-  input: Readonly<{
-    path: string
-    head: string
-    modules: string
-    writerLocks: readonly WriterLockProof[]
-    createdWriterLocks: readonly WriterLockProof[]
-    notCompared: readonly NotCompared[]
-    rehomedBorrowers?: readonly string[]
-    reason: string
-    provedBy: readonly string[]
-    publicationDecision?: RetentionPublicationDecision
-    componentCustody?: ComponentCustodyProof | typeof WALK_NOT_RUN
-    attribution?: RetentionAttribution
-  }>,
-): WorktreeRemovalProof {
-  return {
-    path: input.path,
-    head: input.head,
-    repositories: [],
-    modules: input.modules,
-    retained: null,
-    createdAt: new Date().toISOString(),
-    retention: { kind: "not-retained", reason: input.reason, provedBy: [...input.provedBy] },
-    ...(input.publicationDecision === undefined ? {} : { publicationDecision: input.publicationDecision }),
-    ...(input.rehomedBorrowers === undefined || input.rehomedBorrowers.length === 0
-      ? {}
-      : { rehomedBorrowers: input.rehomedBorrowers }),
-    writerLocks: input.writerLocks,
-    createdWriterLocks: input.createdWriterLocks,
-    notCompared: input.notCompared,
-    ...(input.componentCustody === undefined ? {} : { componentCustody: input.componentCustody }),
-    ...(input.attribution === undefined ? {} : { attribution: checkRetentionAttribution(input.attribution) }),
-  }
 }
 
 /**
@@ -1006,14 +948,12 @@ export async function inspectRemovalStatusWithGit(
   excludedSubmodules: readonly string[] = [],
   custody: PathCustodyOptions = {},
 ): Promise<SuperStatusResult> {
-  const status = knownRemovalStatus(
-    path,
-    await statusWithGit(
-      { repo: path, excludedSubmodules, readIgnored: custody.derivable !== undefined },
-      git,
-      DEFAULT_REMOVAL_STATUS_TIMEOUT_MS,
-    ),
+  const found = await statusWithGit(
+    { repo: path, excludedSubmodules, readIgnored: custody.derivable !== undefined },
+    git,
+    DEFAULT_REMOVAL_STATUS_TIMEOUT_MS,
   )
+  const status = knownRemovalStatus(path, (await withoutPinOnly(git, path, found)).status)
   return driveAsync(admitOnRemoteSelectionsTraversal(status, custody), git, DEFAULT_REMOVAL_STATUS_TIMEOUT_MS)
 }
 
@@ -1685,11 +1625,12 @@ async function cleanSnapshot(
         : excludedSubmodules
             .filter((excluded) => excluded.startsWith(`${prefix}/`))
             .map((excluded) => excluded.slice(prefix.length + 1))
-    const checked = await statusWithGit(
+    const found = await statusWithGit(
       { repo: entry.root, excludedSubmodules: localExclusions },
       git,
       DEFAULT_REMOVAL_STATUS_TIMEOUT_MS,
     )
+    const { status: checked } = await withoutPinOnly(git, entry.root, found)
     if (checked.submoduleProblems.length > 0) {
       throw new Error(
         `worktree ${entry.root} has unknown submodule state: ${checked.submoduleProblems.map((problem) => `${problem.path}: ${problem.reason}`).join("; ")}; preserve and resolve it before removal`,
@@ -2620,8 +2561,9 @@ export async function prepareWorktreeModulesRetention(
   componentCustody?: ComponentCustodyProof | typeof WALK_NOT_RUN,
   preparation: Readonly<{
     unpublished: boolean
+    /** Refuse as the removal would, and stop before the first write. */
+    preview?: boolean
     execution?: RemovalExecution
-    publicationDecision?: RetentionPublicationDecision
   }> = { unpublished: true },
 ): Promise<{ verify: () => Promise<void>; complete: () => Promise<WorktreeRemovalProof>; discard: () => void }> {
   const { unpublished } = preparation
@@ -2668,8 +2610,8 @@ export async function prepareWorktreeModulesRetention(
     preserved,
     destroyedHead: destroyed?.head,
     componentCustody,
-    publicationDecision: preparation.publicationDecision,
     unpublished,
+    preview: preparation.preview,
     execution: preparation.execution,
   })
 }
@@ -2693,8 +2635,8 @@ async function prepareResolvedWorktreeModules(context: {
   preserved: readonly string[]
   destroyedHead: string | undefined
   componentCustody: ComponentCustodyProof | typeof WALK_NOT_RUN | undefined
-  publicationDecision?: RetentionPublicationDecision | undefined
   unpublished: boolean
+  preview?: boolean | undefined
   execution?: RemovalExecution | undefined
 }): Promise<{ verify: () => Promise<void>; complete: () => Promise<WorktreeRemovalProof>; discard: () => void }> {
   const {
@@ -2803,6 +2745,10 @@ async function prepareResolvedWorktreeModules(context: {
         )
       : false
   if (typeof linkedDependency === "string") throw new Error(linkedDependency)
+  if (context.preview === true) {
+    const nothingMade = () => Promise.reject(new Error("a preview prepared no copy"))
+    return { verify: nothingMade, complete: nothingMade, discard: () => undefined }
+  }
   onRetainedPath?.(canonical)
   const retainedRoot = mkdtempSync(join(canonical, `${basename(gitDir)}-`))
   const preparationPath = join(retainedRoot, "preparation.json")
@@ -3088,7 +3034,6 @@ async function prepareResolvedWorktreeModules(context: {
             manifest: join(retainedRoot, "manifest.json"),
             retainUntil: new Date(Date.now() + RETAINED_COPY_FLOOR_MS).toISOString(),
           },
-          ...(context.publicationDecision === undefined ? {} : { publicationDecision: context.publicationDecision }),
           ...(rehomedBorrowers.length === 0 ? {} : { rehomedBorrowers }),
           writerLocks,
           createdWriterLocks,

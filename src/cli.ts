@@ -948,7 +948,7 @@ async function runInvocation(
     .argument("<path>", "registered clean worktree to remove")
     .option(
       "--dry-run",
-      "report every nested component worktree as 'will remove (clean, contained)' or 'blocks (reason)' and remove nothing",
+      "report every nested component worktree as 'will remove (clean, contained)' or 'blocks (reason)', refuse for the reason the removal would refuse for, and write and remove nothing",
     )
     .action((path, _options, command) => {
       const globals = command.optsWithGlobals() as { repo: string; json?: boolean }

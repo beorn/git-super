@@ -33,24 +33,16 @@ import {
   readStoredManifest,
   rehomeBorrowers,
   checkRemovalExecution,
-  notRetainedRemovalProof,
   retainedCopyOf,
   deleteStagedTree,
   type ComponentCustodyProof,
   WALK_NOT_RUN,
   type RemovalExecution,
-  type RetentionPublicationDecision,
   type WorktreeRemovalProof,
   type WorktreeRetention,
 } from "./worktree-removal.ts"
 export { inspectRemovalStatus, inspectRemovalStatusWithGit, type PathCustodyOptions } from "./worktree-removal.ts"
 import { compactRetainedModules, type CompactionResult } from "./retention-compact.ts"
-import {
-  describeVerdict,
-  fetchRemotesIn,
-  nothingUnpublished,
-  type NothingUnpublishedVerdict,
-} from "./nothing-unpublished.ts"
 import { cleanGitEnvironment, cleanGitRepositoryEnvironment, probeRepository } from "./git.ts"
 import { createLocalGitProcess, type GitProcess, type GitProcessResult } from "./process.ts"
 import {
@@ -83,7 +75,7 @@ import {
 } from "./ref-delete-requests.ts"
 import { shellQuote } from "./shell-command.ts"
 import { WORKTREE_COMMIT_REF_PREFIX } from "./archive-ref.ts"
-import { describeKeptCommit, keepComponentCommits } from "./keep-commits.ts"
+import { commitsOnlyInLogs, describeKeptCommit, keepComponentCommits } from "./keep-commits.ts"
 import { removalWork, type RemovalWorkCheck } from "./removal-work.ts"
 import { materializeSubmodulesWithProcess } from "./submodules.ts"
 import type { IgnoredAllowlist, SuperStatusResult } from "./status.ts"
@@ -1739,15 +1731,37 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
     adminDir: string,
     path: string,
     copied: boolean,
-  ): Promise<void> => {
+  ): Promise<NonNullable<WorktreeRemovalProof["commits"]>> => {
     const head = await unheldHead(commonDir, adminDir)
     if (head !== undefined) await git.run(commonDir, ["update-ref", `${WORKTREE_COMMIT_REF_PREFIX}/${head}`, head])
-    for (const kept of [
+    const kept = [
       ...(head === undefined ? [] : [{ repository: repo, commit: head }]),
       ...(await keepComponentCommits(git, adminDir, commonDir, copied)),
-    ]) {
-      options.report?.(describeKeptCommit(path, kept))
+    ]
+    for (const commit of kept) options.report?.(describeKeptCommit(path, commit))
+    const onlyInRootLog = await commitsOnlyInLogs(git, commonDir, adminDir)
+    if (onlyInRootLog.length > 0) {
+      options.report?.(
+        `${path}: ${String(onlyInRootLog.length)} commit(s) only its own log knew, still in ${commonDir} without a name: ${onlyInRootLog.join(" ")}\n`,
+      )
     }
+    return { kept, onlyInRootLog, notCompared: "loose objects other than commits" }
+  }
+  /** Add to the certificate of a retained copy what only a later step knows. */
+  const amendCertificate = async (
+    path: string,
+    head: string,
+    manifestPath: string,
+    known: Pick<WorktreeRemovalProof, "commits" | "nestedCheckouts">,
+  ): Promise<void> => {
+    const stored = readStoredManifest(dirname(manifestPath))
+    if (!stored.ok) throw new Error(`retired worktree ${path}: ${stored.reason}`)
+    if (stored.manifest.path !== resolve(path) || stored.manifest.head !== head) {
+      throw new Error(`retired worktree ${path}: retained proof identity changed at ${manifestPath}`)
+    }
+    const nextManifest = join(dirname(manifestPath), `manifest.${randomUUID()}.json.tmp`)
+    await writeFile(nextManifest, `${JSON.stringify({ ...stored.manifest, ...known }, null, 2)}\n`, { flag: "wx" })
+    renameSync(nextManifest, manifestPath)
   }
   const prepareRemoval = async (path: string, excludedSubmodules?: readonly string[], retained = false) => {
     await assertRemovalRoot(path)
@@ -2190,7 +2204,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       }
       let work: RemovalWorkCheck | undefined
       let workUnread: unknown
-      if (removeOptions.dryRun !== true && removeOptions.throwaway !== true) {
+      if (removeOptions.throwaway !== true) {
         try {
           work = await removalWork(path, git, timeouts.operation, {
             ...(removeOptions.keepIgnoredPayload === true ? { refuseIgnored: true } : {}),
@@ -2217,36 +2231,6 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         }
         await checkWorkAt(work, at, signal, removeOptions.keepIgnoredPayload === true)
       }
-      // #38198: before writing the retained copy, ask whether it would hold anything that exists nowhere else. Only a
-      // positive `published` answer skips the copy; `unpublished` and every broken read (`unknown`: a failed fetch, no
-      // remote-tracking refs, an unreadable submodule) retain exactly as before, because a predicate that guessed on a
-      // failed read would delete the one copy of somebody's work. The fetch runs here, before the root writer lease, so
-      // network time never blocks other root writers; every verdict is logged so a skipped copy is never silent.
-      let retentionVerdict: NothingUnpublishedVerdict | undefined
-      let retentionOverrideReason: string | undefined
-      if (removeOptions.retention !== undefined) {
-        // #38246: the module stores are read too, because removal deletes them with the slot whether or not a
-        // submodule checkout names them. Git resolves the per-worktree modules root, so a slot's own stores count.
-        const modulesRoot = (
-          await git.text(path, ["rev-parse", "--path-format=absolute", "--git-path", "modules"])
-        ).trim()
-        retentionVerdict = await nothingUnpublished({
-          git,
-          path,
-          checkWorktree: true,
-          ...(modulesRoot === "" ? {} : { modulesRoot }),
-          ...(removeOptions.localOnly === true || removeOptions.dryRun === true
-            ? { localOnly: true }
-            : { refreshRemotes: fetchRemotesIn(git, path) }),
-        })
-      }
-      let retentionSkip =
-        retentionVerdict?.state === "published"
-          ? {
-              reason: `every head is on ${retentionVerdict.provedBy.join(", ") || "a remote ref"} and the worktree is clean`,
-              provedBy: retentionVerdict.provedBy,
-            }
-          : undefined
       // The selected checkout can be the removal target. Its registry outlives it.
       const removalRepo = await git.text(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
       const admitCaller = async () => {
@@ -2306,18 +2290,9 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         removalProof = { ...proof, nestedCheckouts }
         if (proof.retention?.kind === "retained") {
           const manifestPath = proof.retention.manifest
-          await mutate(`record nested checkout removal for ${path}`, async () => {
-            const stored = readStoredManifest(dirname(manifestPath))
-            if (!stored.ok) throw new Error(`retired worktree ${path}: ${stored.reason}`)
-            if (stored.manifest.path !== resolve(path) || stored.manifest.head !== proof.head) {
-              throw new Error(`retired worktree ${path}: retained proof identity changed at ${manifestPath}`)
-            }
-            const nextManifest = join(dirname(manifestPath), `manifest.${randomUUID()}.json.tmp`)
-            await writeFile(nextManifest, `${JSON.stringify({ ...stored.manifest, nestedCheckouts }, null, 2)}\n`, {
-              flag: "wx",
-            })
-            renameSync(nextManifest, manifestPath)
-          })
+          await mutate(`record nested checkout removal for ${path}`, () =>
+            amendCertificate(path, proof.head, manifestPath, { nestedCheckouts }),
+          )
         }
         await Promise.resolve(removeOptions.retention?.report(removalProof))
       }
@@ -2331,12 +2306,10 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           return removeOptions.checkStagedWorktree?.(stagedPath, stagedSignal) ?? { ok: true }
         }
         const prepareStarted = Date.now()
-        // A skipped retained copy destroys the module stores with the slot, so it needs the same inventory and
-        // ref-recoverability proof a plain removal gets.
-        let retentionCopy = removeOptions.retention !== undefined && retentionSkip === undefined
-        const prepared = await prepareRemoval(path, removeOptions.excludedSubmodules, retentionCopy)
+        const retention = removeOptions.retention
+        const prepared = await prepareRemoval(path, removeOptions.excludedSubmodules, retention !== undefined)
         const { gitDir, rehome, notCompared } = prepared
-        let stores = prepared.stores
+        const { stores } = prepared
         if (notCompared.some((entry) => entry.reason !== "excluded")) {
           throw Object.assign(
             new Error(
@@ -2352,45 +2325,11 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         markPhase("prepareRemoval", prepareStarted)
         // #37970: a slot's module stores die with it, so every ref they keep is proven recoverable first. A caller
         // that already owns the decision — component custody, or retention keeping a copy — is not second-guessed.
-        if (removeOptions.componentCustody === undefined && !retentionCopy) {
+        if (removeOptions.componentCustody === undefined && retention === undefined) {
           const recoverableStarted = Date.now()
-          try {
-            await driveAsync(assertModuleRefsRecoverable(path, gitDir), git, timeouts.operation)
-          } catch (error) {
-            if (retentionSkip === undefined) throw error
-            // #38198: every HEAD is published and the worktree is clean, but a module store still keeps refs that die
-            // with the slot. The copy is the only thing that keeps them, so the predicate cannot skip it: retain, and
-            // say why the cheaper path was refused rather than silently destroying the refs.
-            const overrideMessage = error instanceof Error ? error.message : String(error)
-            retentionOverrideReason = overrideMessage
-            options.report?.(`${path}: retained copy kept — ${overrideMessage}\n`)
-            retentionSkip = undefined
-            // Retention copies every store, so the value-preservation pass a plain removal runs must not also run.
-            stores = []
-            retentionCopy = true
-          }
+          await driveAsync(assertModuleRefsRecoverable(path, gitDir), git, timeouts.operation)
           markPhase("moduleStoreRecoverability", recoverableStarted)
         }
-        const publicationDecision: RetentionPublicationDecision | undefined =
-          retentionVerdict === undefined
-            ? undefined
-            : retentionVerdict.state === "published"
-              ? {
-                  state: "published",
-                  heads: [...retentionVerdict.heads],
-                  provedBy: [...retentionVerdict.provedBy],
-                  ...(retentionOverrideReason !== undefined && retentionOverrideReason.trim() !== ""
-                    ? { overrideReason: retentionOverrideReason.trim() }
-                    : {}),
-                }
-              : {
-                  state: retentionVerdict.state,
-                  heads: [...retentionVerdict.heads],
-                  reason: retentionVerdict.reason,
-                }
-        // The copy this removal will actually write, or undefined when none is needed: the sites below pass this
-        // binding, so "retention was requested" and "a copy will be written" can never drift apart again.
-        const retention = removeOptions.retention !== undefined && retentionCopy ? removeOptions.retention : undefined
         if (removeOptions.dryRun !== true) {
           const preserveStarted = Date.now()
           preserveModuleStoreValueBeforeDelete(stores)
@@ -2439,7 +2378,41 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           if (removeOptions.dryRun !== true) await admitCaller()
           prepared.recheckIncompleteBorrowers(nested.map(({ path: checkoutPath }) => checkoutPath))
         }
-        if (removeOptions.dryRun === true) return
+        if (removeOptions.dryRun === true) {
+          // What the removal looks at from here on, up to its first write.
+          if (retention !== undefined) {
+            if (removeOptions.noRehome === true) {
+              const borrowers = await rehome.inspect()
+              if (borrowers.length > 0) {
+                borrowed = { borrowers }
+                return
+              }
+            }
+            await prepareWorktreeModulesRetention(
+              git,
+              repo,
+              path,
+              retention,
+              (repository, target) => inspectWorktree(git, repository, target),
+              [],
+              [],
+              undefined,
+              removeOptions.excludedSubmodules,
+              notCompared,
+              undefined,
+              undefined,
+              undefined,
+              removeOptions.preserved,
+              undefined,
+              undefined,
+              { unpublished: true, preview: true, execution },
+            )
+          }
+          await checkWork(path, ignoredReadSignal())
+          if (removeOptions.throwaway !== true)
+            await keepComponentCommits(git, gitDir, removalRepo, retention !== undefined, true)
+          return
+        }
         if (nested.length > 0) {
           await checkWork(path, ignoredReadSignal())
           if (removeOptions.throwaway !== true) await keepUnheldCommits(removalRepo, gitDir, path, false)
@@ -2599,7 +2572,9 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                 const walk = removeOptions.componentCustody.walk !== false
                 if (!walk) {
                   componentCustodyProof = WALK_NOT_RUN
-                  options.report?.(`${path}: commits in components not compared one by one: ${WALK_NOT_RUN} (#48698)\n`)
+                  options.report?.(
+                    `${path}: commits only its components have get a name in the store that stays; loose objects other than commits aren't compared\n`,
+                  )
                 }
                 const contents =
                   ledgerSources.length === 0 || !walk
@@ -2740,9 +2715,6 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                   }
                 }
                 if (custodyRefusal === undefined && retention !== undefined) {
-                  if (retentionVerdict !== undefined && retentionVerdict.state !== "published") {
-                    options.report?.(`${path}: ${describeVerdict(path, retentionVerdict)}\n`)
-                  }
                   mutationLease = await acquireMutationLock(mutationDirectory, holder)
                   heldFrom = Date.now()
                   const preparationStarted = Date.now()
@@ -2766,7 +2738,6 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                     {
                       unpublished: true,
                       execution,
-                      ...(publicationDecision === undefined ? {} : { publicationDecision }),
                     },
                   )
                   markPhase("retainedPreparation", preparationStarted)
@@ -2938,12 +2909,6 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                 return
               }
             }
-            // Fail-safe: a broken read (a failed fetch, no remote-tracking refs) or unpublished state retains, and says
-            // so. Logged only once the removal is really going to write the copy, so a refusal before this line stays
-            // silent.
-            if (retentionVerdict !== undefined && retentionVerdict.state !== "published") {
-              options.report?.(`${path}: ${describeVerdict(path, retentionVerdict)}\n`)
-            }
             // Donor-dependent copying/normalization stays under the root writer.
             const preparationStarted = Date.now()
             preparedRetention = await prepareWorktreeModulesRetention(
@@ -2966,7 +2931,6 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
               {
                 unpublished: true,
                 execution,
-                ...(publicationDecision === undefined ? {} : { publicationDecision }),
               },
             )
             markPhase("retainedPreparation", preparationStarted)
@@ -2996,32 +2960,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             phases.retainedCopy = Date.now() - retainedCopyStarted
           } else {
             if (removeOptions.unlock === true) await unlockWorktree(git, repo, path)
-            const rehomed = removeOptions.noRehome !== true ? await rehome.run() : []
-            // #38198: the caller asked for `--retain` and the predicate proved no copy is needed. The proof still
-            // reaches the caller with `retention: { kind: "not-retained" }`, so the absence of a copy is a recorded
-            // fact with its evidence rather than a missing manifest.
-            if (retentionSkip !== undefined && removeOptions.retention !== undefined) {
-              if (retentionVerdict !== undefined) {
-                options.report?.(`${path}: ${describeVerdict(path, retentionVerdict)}\n`)
-              }
-              removalProof = notRetainedRemovalProof({
-                path,
-                head: await git.commit(path, "HEAD"),
-                modules: join(gitDir, "modules"),
-                rehomedBorrowers: rehomed,
-                writerLocks: writerLeases.proof,
-                createdWriterLocks: writerLeases.created,
-                notCompared,
-                reason: retentionSkip.reason,
-                provedBy: retentionSkip.provedBy,
-                ...(publicationDecision === undefined ? {} : { publicationDecision }),
-                ...(componentCustodyProof === undefined ? {} : { componentCustody: componentCustodyProof }),
-                ...(removeOptions.retention.attribution === undefined
-                  ? {}
-                  : { attribution: removeOptions.retention.attribution }),
-              })
-              await Promise.resolve(removeOptions.retention.report(removalProof))
-            }
+            if (removeOptions.noRehome !== true) await rehome.run()
           }
           children = await captureLinkedChildren(resolvedPath, gitDir, removeOptions.excludedSubmodules ?? [])
           // Retention verification releases the root writer. A checkout added or moved while it was released
@@ -3082,7 +3021,13 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
           await checkStagedWorktree(stagedCheck, stagingPath ?? resolvedPath, execution)
           if (removeOptions.throwaway !== true) {
             const keepStarted = Date.now()
-            await keepUnheldCommits(removalRepo, gitDir, path, preparedRetention !== undefined)
+            const commits = await keepUnheldCommits(removalRepo, gitDir, path, preparedRetention !== undefined)
+            if (removalProof !== undefined) {
+              removalProof = { ...removalProof, commits }
+              if (removalProof.retention?.kind === "retained") {
+                await amendCertificate(path, removalProof.head, removalProof.retention.manifest, { commits })
+              }
+            }
             markPhase("keepCommits", keepStarted)
           }
 
@@ -3691,6 +3636,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         }
         const writerLeases = acquireRemovalWriterLeases(directory)
         let preparedRetention: Awaited<ReturnType<typeof prepareWorktreeModulesRetention>> | undefined
+        let completed: WorktreeRemovalProof | undefined
         let releasedHold: { head: string; pointer: string; body: Uint8Array } | undefined
         try {
           if (retention === undefined) {
@@ -3750,14 +3696,17 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             // Verification released the fleet writer. Reject a replacement before publishing custody;
             // the existing post-report check still fences callbacks before native removal.
             await assertRecoveryIdentity(directory)
-            await preparedRetention.complete()
+            completed = await preparedRetention.complete()
             await assertRecoveryIdentity(directory)
             if (lock !== undefined) {
               releasedHold = { head, pointer, body: lock }
               await unlockWorktree(git, repo, path)
             }
           }
-          await keepUnheldCommits(common, directory, path, preparedRetention !== undefined)
+          const commits = await keepUnheldCommits(common, directory, path, preparedRetention !== undefined)
+          if (completed?.retention?.kind === "retained") {
+            await amendCertificate(path, completed.head, completed.retention.manifest, { commits })
+          }
           await git.run(repo, ["worktree", "remove", "--force", path], false, timeouts.cleanup)
           if ((await inspectWorktree(git, repo, path)).registered) {
             throw new Error(`yrd: destroyed worktree '${path}' survived explicit recovery`)

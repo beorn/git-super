@@ -1,8 +1,9 @@
-import { lstatSync, readFileSync, readdirSync } from "node:fs"
+import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { GitRun } from "./retention-contents.ts"
 import { parsePorcelain, porcelainStatusArgs, statusWithGit } from "./status-traversal.ts"
-import { ignoredIsDerivable, type IgnoredAllowlist } from "./status.ts"
+import { ignoredIsDerivable, type IgnoredAllowlist, type SuperStatusResult } from "./status.ts"
 import type { Git } from "./worktree.ts"
 
 type Checkout = Readonly<{
@@ -91,6 +92,84 @@ function embeddedWork(at: string, name: string, gitDir: string, derivable?: Igno
   return found
 }
 
+/** A component whose checkout was interrupted before it got a commit, and the commit it should stand on. */
+export type PinOnly = Readonly<{ path: string; gitDir: string; pin: string }>
+
+/** Everything `git submodule update` makes in a new store before the first checkout, and the lock file of a removal. */
+const EMPTY_STORE =
+  /^(?:HEAD|config|description|packed-refs|(?:hooks|info|yrd-worktree-mutations)\/.+|objects\/info\/alternates|(?:logs\/)?refs\/remotes\/.+)$/u
+
+/**
+ * What a component without a commit holds that its pin doesn't, or undefined when there's nothing: every file is the
+ * pinned one and its store has no object, name or log of its own. What can't be read or compared is named too.
+ */
+async function beyondPin(
+  run: GitRun,
+  at: string,
+  { gitDir, pin }: PinOnly,
+  refusedWhenIgnored: (path: string) => boolean = () => false,
+): Promise<string | undefined> {
+  const pending = [""]
+  while (pending.length > 0) {
+    const directory = pending.pop()!
+    for (const entry of readdirSync(join(gitDir, directory), { withFileTypes: true })) {
+      const file = join(directory, entry.name).replaceAll("\\", "/")
+      if (entry.isDirectory()) pending.push(file)
+      else if (!entry.isFile() || !EMPTY_STORE.test(file)) return `${file} in its own store`
+    }
+  }
+  const packed = join(gitDir, "packed-refs")
+  const names = existsSync(packed) ? readFileSync(packed, "utf8").split("\n") : []
+  const name = names.find((line) => /^[0-9a-f]/u.test(line) && !/^\S+ refs\/remotes\//u.test(line))
+  if (name !== undefined) return `${name.split(" ")[1]!} in its own store`
+  const scratch = mkdtempSync(join(tmpdir(), "git-super-pin-"))
+  try {
+    const ask = async (args: readonly string[]): Promise<string> => {
+      const env = { GIT_INDEX_FILE: join(scratch, "index") }
+      const answer = await run(["--no-replace-objects", "--git-dir", gitDir, "--work-tree", at, ...args], { env })
+      if (answer.code !== 0 || answer.stderr.trim() !== "")
+        throw new Error(answer.stderr.trim() || `git exit ${String(answer.code)}`)
+      return answer.stdout
+    }
+    await ask(["read-tree", pin])
+    // Git doesn't look into the place of a component inside this one.
+    const inner = (await ask(["ls-files", "--stage", "-z"])).split("\0").find((line) => line.startsWith("160000 "))
+    if (inner !== undefined) return `a component of its own at ${inner.split("\t")[1]!}`
+    const other = parsePorcelain(await ask(porcelainStatusArgs(true))).find((record) =>
+      record.startsWith("!! ") ? refusedWhenIgnored(record.slice(3)) : !record.startsWith("A  "),
+    )
+    return other === undefined ? undefined : `${JSON.stringify(other.slice(3))}, which isn't the pinned file`
+  } catch (error) {
+    return `what can't be compared with ${pin}: ${error instanceof Error ? error.message : String(error)}`
+  } finally {
+    // raw-delete-allow: this call's own mkdtemp folder.
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+/** Take a component without a commit off the problems when it holds nothing beyond its pin; otherwise say what it holds. */
+export async function withoutPinOnly(
+  git: Git,
+  root: string,
+  status: SuperStatusResult,
+): Promise<Readonly<{ status: SuperStatusResult; pinOnly: readonly PinOnly[] }>> {
+  const pinOnly: PinOnly[] = []
+  const submoduleProblems: SuperStatusResult["submoduleProblems"][number][] = []
+  for (const problem of status.submoduleProblems) {
+    const { kind, path, gitDir, pin } = problem
+    if (kind !== "unborn-head" || gitDir === undefined || pin === undefined) {
+      submoduleProblems.push(problem)
+      continue
+    }
+    const at = checkoutPath(root, path)
+    const run: GitRun = (args, options) => git.run(at, args, true, undefined, options)
+    const found = await beyondPin(run, at, { path, gitDir, pin })
+    if (found === undefined) pinOnly.push({ path, gitDir, pin })
+    else submoduleProblems.push({ ...problem, reason: `it holds ${found}; ${problem.reason}` })
+  }
+  return { status: { ...status, submoduleProblems }, pinOnly }
+}
+
 /** Where an embedded repository's Git directory is while the worktree still stands at its own place. */
 function embeddedGitDir(at: string): string | undefined {
   const marker = join(at, ".git")
@@ -111,7 +190,7 @@ export async function removalWork(
   options: RemovalWorkOptions = {},
 ): Promise<RemovalWorkCheck> {
   const { refuseIgnored = false, derivable } = options
-  const status = await statusWithGit(
+  const found = await statusWithGit(
     {
       repo: path,
       ...(options.excludedSubmodules === undefined ? {} : { excludedSubmodules: options.excludedSubmodules }),
@@ -119,6 +198,7 @@ export async function removalWork(
     git,
     timeoutMs,
   )
+  const { status, pinOnly } = await withoutPinOnly(git, path, found)
   const problem = status.submoduleProblems[0]
   if (problem !== undefined) throw new Error(`cannot inspect ignored paths in ${problem.path}: ${problem.reason}`)
   const notCompared = status.notCompared.find((entry) => refuseIgnored || entry.reason !== "excluded")
@@ -141,6 +221,10 @@ export async function removalWork(
     ).split("\n")
     if (gitDir === undefined || index === undefined || !isAbsolute(gitDir) || !isAbsolute(index))
       throw new Error(`cannot identify Git directory and index for ${root}`)
+    const inCheckout = relative(realpathSync(path), realpathSync(gitDir))
+    if (!inCheckout.startsWith("..") && !isAbsolute(inCheckout)) {
+      throw new Error(`${component} keeps its whole Git store in its own folder, ${inCheckout}, and would lose it`)
+    }
     const inAdmin = relative(join(checkouts[0]?.gitDir ?? gitDir, "modules"), gitDir)
     checkouts.push({
       component,
@@ -262,6 +346,15 @@ export async function removalWork(
           throw new Error(
             `cannot inspect contents of uninitialized component ${JSON.stringify(component)}; worktree kept`,
           )
+        }
+      }
+      for (const component of pinOnly) {
+        signal.throwIfAborted()
+        const at = checkoutPath(root, component.path)
+        const kept = (ignored: string) => refuseIgnored && !ignoredIsDerivable(join(component.path, ignored), derivable)
+        const holds = await beyondPin(runAt(at), at, component, kept)
+        if (holds !== undefined) {
+          throw new Error(`${component.path} has no commit, and it holds ${holds}; worktree kept`)
         }
       }
       const present = checkouts.filter(

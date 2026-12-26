@@ -399,7 +399,7 @@ export class CustodyRunScope {
 
 const HEX40 = /^[0-9a-f]{40}$/u
 /** The only durable witness namespaces the contract admits: branches, tags and GitSuper pins. */
-const DURABLE_REF = /^refs\/(?:heads|tags)\//u
+const DURABLE_REF = /^refs\/(?:heads|tags|archive)\//u
 const PIN_REF = /^refs\/git-super\/pins\//u
 const MISSING_INLINE = 100
 /**
@@ -1538,7 +1538,7 @@ async function readWitnessStore(
       listed.push({ ref, tip, objectType })
     }
     // A transient operation ref, remote-tracking ref or detached HEAD is never a durable
-    // witness: only a named branch, tag or GitSuper pin qualifies (contract gate 5).
+    // witness: only a named branch, tag, archive name or GitSuper pin qualifies (contract gate 5).
     const durable: WitnessRef[] = listed.filter((entry) =>
       witnessPolicy === undefined
         ? isDurableRef(entry.ref)

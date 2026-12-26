@@ -114,6 +114,8 @@ export type SuperStatusResult = Readonly<{
     path: string
     reason: string
     gitDir?: string
+    /** For `unborn-head`: the commit the component should stand on. */
+    pin?: string
   }>[]
   /** Ignored entries in the inspected root, each marked derivable (a build product) or not. Present after a path-custody read. */
   ignored?: readonly Readonly<{ path: string; derivable: boolean }>[]

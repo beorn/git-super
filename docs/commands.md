@@ -254,7 +254,8 @@ Other options:
 
 - `--no-rehome` keeps a store that other stores borrow from, instead of moving their objects.
 - `--preserved <ref>` lets a dirty store be removed only if `<ref>` resolves to a commit in that store.
-- `--dry-run` reports every nested component worktree as `will remove (clean, contained)` or `blocks (<reason>)` and removes nothing; one blocker still refuses.
+- `--dry-run` reports every nested component worktree as `will remove (clean, contained)` or `blocks (<reason>)`. It looks at everything the removal looks at before its first write, refuses for the same reason, and writes and removes nothing.
+- A component without a commit doesn't block when every file in it is the pinned one and its own store is empty.
 
 ### Retention commands
 
@@ -290,7 +291,7 @@ Verify and retire exclude a dangling alternates line (its resolved path does not
 
 JSON is the existing `GitSuperResult`: proof paths are in `detail.paths`, with the held certificate in `detail.evidence`. A kept row names `legacy-unrecorded`, `incomplete`, `unexpired`, `borrower`, `identity-unknown`, `custody-unknown`, `lease-missing`, `lease-held`, or `census-shifted`. Exit 0 means retired; 1 means kept; 2 means failure or uncertain/partial state. A failure after deletion reports the entry's actual state and any failed pointer path with `partial:true`; no deletion retry or rollback is attempted.
 
-`git super worktree retention retire-batch <entries...> --root <retained-root> --common <git-common-dir> --namespace <managed-root> --artifact-dir <external-evidence-dir>` shares one estate scan across the exact selected entries. Repeat `--namespace` for the complete managed estate. It defaults to a dry run; `--apply` enables deletion after lease-held revalidation. The batch scan alone allows 300,000 alternates files and 15 minutes. Other entry gates retain their existing bounds.
+`git super worktree retention retire-batch <entries...> --root <retained-root> --common <git-common-dir> --namespace <managed-root> --artifact-dir <external-evidence-dir>` shares one estate scan across the exact selected entries. Repeat `--namespace` for the complete managed estate. It defaults to a dry run; `--apply` enables deletion after lease-held revalidation. Before a copy goes, every commit it knows must be reachable from the target branch, a pin or a name under `refs/archive/` in the store that stays: `--apply` gives the others such a name and reads them back, the dry run lists them. Anything that can't be read or kept keeps the copy. The batch scan alone allows 300,000 alternates files and 15 minutes. Other entry gates retain their existing bounds.
 
 Repeat `--borrower-namespace <path>` to cover additional borrower roots in the preliminary and lease-held proofs. A missing root makes the proof incomplete. `.retired` ageing remains confined to the managed `--namespace` roots.
 
