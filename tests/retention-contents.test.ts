@@ -845,6 +845,25 @@ describe("gate 4 never parses an incomplete read (#41781)", () => {
     expect(captured.some((args) => args.includes("ls-files"))).toBe(false)
   })
 
+  test.each([
+    ["after a good row", [`100644 ${"a".repeat(40)} 0\tone.txt`]],
+    ["before any row", []],
+  ])("an index read that fails %s is unknown, never a store without an index (#48697)", async (_, rows) => {
+    const { root } = repoWithCommit("git-super-contents-failed-index-")
+    const stderr = "fatal: .git/index: index file open failed: Permission denied"
+    const stream: GitStreamFactory = (args, options) =>
+      args.includes("ls-files") ? lineStreamFrom(rows, { code: 128, stderr }) : gitLineStream(args, options)
+    const result = await scan(root, componentEntries(".git"), { run: defaultGitRun, stream })
+    expect(result.status).toBe("unknown")
+    expect(result.detail).toContain(stderr)
+  })
+
+  test("a store without an index still passes", async () => {
+    const { root } = repoWithCommit("git-super-contents-no-index-")
+    rmSync(join(root, ".git", "index"))
+    expect((await scan(root, componentEntries(".git"), {})).status).toBe("pass")
+  })
+
   test("an index stream cut at its row cap is unknown, never a partial root set", async () => {
     const { root } = repoWithCommit("git-super-contents-capped-index-")
     const stream: GitStreamFactory = (args, options) =>

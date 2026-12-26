@@ -8,6 +8,8 @@
   there on no branch, tag or log were dropped, or stayed without a parent or files. They now get a name under
   `refs/archive/preserve-worktree/` in that worktree's own submodule store first, with everything they need. If one can't
   be read whole, the removal stops and names it.
+- `retire-batch` took a failed read of a submodule's index as "no index", so files staged only there could be missed. A
+  copy whose index can't be read now stays.
 
 ## 0.12.0 — 2026-12-26
 

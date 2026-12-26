@@ -3741,7 +3741,7 @@ describe("createGitWorktreeStore", () => {
       const loan = await readFile(alternates, "utf8")
 
       await expect(rehomeBorrowers(root, join(root, "lender"), lenderModules)).rejects.toThrow(
-        `holds 1 commit(s) on no branch or tag that can't be read whole (${broken.slice(0, 12)})`,
+        `holds 1 commit(s) on no branch or tag that couldn't be read whole (${broken.slice(0, 12)})`,
       )
       expect(await readFile(alternates, "utf8")).toBe(loan)
       expect(git(work, ["for-each-ref", "--format=%(objectname)", "refs/archive"]).trim()).toBe(whole)

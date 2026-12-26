@@ -528,18 +528,12 @@ async function* rootOidLines(
     // It is not an object the superproject's own object database must carry.
     if (mode !== "160000" && oid !== undefined && !ZERO_OID.test(oid)) yield `${oid}\tindex`
   }
+  // A store without an index answers with nothing and exit 0, so every failure means it was not read whole.
   const outcome = await index.outcome
-  if (outcome.code !== 0 && !outcome.timedOut && !outcome.capped) {
-    if (/index file smaller|bad index|unknown index|fatal: index/u.test(outcome.stderr)) {
-      throw new UnknownError(`unreadable index in ${gitDir}: ${outcome.stderr.trim()}`)
-    }
-    // No index to read (a store without one): it records no roots.
-    return
-  }
   assertStreamComplete(outcome, {
     timedOut: `ls-files --stage in ${gitDir} hit the component bound`,
     capped: `ls-files --stage in ${gitDir} ran past ${String(options.maxEffectiveOids)} rows`,
-    failed: `ls-files --stage in ${gitDir} exited ${String(outcome.code)}`,
+    failed: `unreadable index in ${gitDir}: ls-files --stage exited ${String(outcome.code)}: ${outcome.stderr.trim()}`,
     warned: `ls-files --stage in ${gitDir} exited 0 with unexpected stderr: ${outcome.stderr.trim()}`,
   })
 }

@@ -238,7 +238,7 @@ export async function nameOwnCommits(git: CopyGit, store: string): Promise<void>
     }
     if (broken.length > 0) {
       throw new Error(
-        `${store} holds ${String(broken.length)} commit(s) on no branch or tag that can't be read whole (${broken.map((commit) => commit.slice(0, 12)).join(", ")})`,
+        `${store} holds ${String(broken.length)} commit(s) on no branch or tag that couldn't be read whole (${broken.map((commit) => commit.slice(0, 12)).join(", ")})`,
       )
     }
   } finally {
@@ -247,7 +247,7 @@ export async function nameOwnCommits(git: CopyGit, store: string): Promise<void>
   }
 }
 
-/** Those of `commits` that lack a parent, a folder or a file in `store`. */
+/** Those of `commits` that Git couldn't read whole in `store`: a parent, a folder or a file is missing, or it took too long. */
 async function unreadable(git: CopyGit, store: string, commits: readonly string[], named: readonly string[]) {
   const read = (some: readonly string[]) =>
     git(
