@@ -3916,12 +3916,14 @@ describe("createGitWorktreeStore", () => {
       const store = createLocalGitWorktreeStore({ repo: createProductFixture(root).product })
       const { linked } = await addAlphaWorktree(store, root, "target")
       const checkout = join(linked, "packages/alpha")
-      await writeFile(
-        git(checkout, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]).trim(),
-        "node_modules/\n",
-      )
-      await mkdir(join(checkout, "lib", "node_modules", ".bin"), { recursive: true })
-      await writeFile(join(checkout, "lib", "node_modules", ".bin", "tool"), "installed\n")
+      const ignore = git(checkout, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]).trim()
+      await writeFile(ignore, "node_modules/\n")
+      const pnpm = ".bun/pnpm@9.15.9/node_modules/pnpm/dist/node_modules/.modules.yaml"
+      for (const file of [".bin/tool", pnpm, ".vitest-cache/result"]) {
+        const installed = join(checkout, "lib/node_modules", file)
+        await mkdir(dirname(installed), { recursive: true })
+        await writeFile(installed, "installed\n")
+      }
       await store.remove(linked, { keepIgnoredPayload: true, derivable: { segments: ["node_modules"] } })
       expect(existsSync(linked)).toBe(false)
     } finally {

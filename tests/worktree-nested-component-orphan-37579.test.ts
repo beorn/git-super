@@ -337,16 +337,14 @@ describe("#37579 nested component worktree outside the removed parent", () => {
         git(external, "worktree", "add", "--detach", sibling, "HEAD")
         const children = readdirSync(dirname(admin))
         const at = join(root, children[kind === "late ignored" ? 0 : 1]!)
-        const file =
-          kind === "modified"
-            ? "alpha.ts"
-            : kind === "untracked"
-              ? "new.txt"
-              : kind === "ignored file"
-                ? "node_modules"
-                : kind === "ignored dot"
-                  ? "node_modules/.draft/note"
-                  : "private.txt"
+        const file = {
+          modified: "alpha.ts",
+          untracked: "new.txt",
+          ignored: "private.txt",
+          "ignored file": "node_modules",
+          "ignored dot": "node_modules/.draft/note",
+          "late ignored": "private.txt",
+        }[kind]
         let edited = false
         const edit = async () => {
           if (edited) return
