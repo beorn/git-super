@@ -78,9 +78,18 @@ export type IgnoredAllowlist = Readonly<{
   segments?: readonly string[]
 }>
 
+const installedEntry = /^\.(?:bin|bun|vite|vite-temp|vitest|package-lock\.json|hab-workspace-install)$/u
+
 /** True when an ignored path is a build product the allowlist calls derivable (its loss is not a loss). */
 export function ignoredIsDerivable(path: string, allow: IgnoredAllowlist | undefined): boolean {
   if (allow === undefined) return false
+  const parts = path.split("/")
+  if (parts.includes("node_modules")) {
+    if (path.endsWith("/") || parts.some((name) => /^\.(?:env|(?:cache|auth|git)$)/u.test(name))) return false
+  }
+  for (const [i, child] of parts.entries()) {
+    if (parts[i - 1] === "node_modules" && child.startsWith(".") && !installedEntry.test(child)) return false
+  }
   const normalized = path.replace(/\/+$/u, "")
   const underDir = (allow.dirs ?? []).some((dir) => {
     const base = dir.replace(/\/+$/u, "")
@@ -90,7 +99,7 @@ export function ignoredIsDerivable(path: string, allow: IgnoredAllowlist | undef
     underDir ||
     (allow.paths ?? []).includes(normalized) ||
     (allow.suffixes ?? []).some((suffix) => normalized.endsWith(suffix)) ||
-    (allow.segments ?? []).some((segment) => normalized.split("/").includes(segment))
+    (allow.segments ?? []).some((segment) => parts.slice(0, -1).includes(segment))
   )
 }
 

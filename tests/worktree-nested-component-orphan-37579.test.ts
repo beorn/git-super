@@ -327,7 +327,7 @@ describe("#37579 nested component worktree outside the removed parent", () => {
     }
   })
 
-  it.each(["modified", "untracked", "ignored", "ignored file named node_modules", "late ignored"] as const)(
+  it.each(["modified", "untracked", "ignored", "ignored file", "ignored dot", "late ignored"] as const)(
     "refuses %s work without deleting the parent or a clean sibling (#48867)",
     async (kind) => {
       const root = await mkdtemp(join(canonicalTmpdir(), "git-super-37579-dirty-"))
@@ -342,12 +342,15 @@ describe("#37579 nested component worktree outside the removed parent", () => {
             ? "alpha.ts"
             : kind === "untracked"
               ? "new.txt"
-              : kind === "ignored file named node_modules"
+              : kind === "ignored file"
                 ? "node_modules"
-                : "private.txt"
+                : kind === "ignored dot"
+                  ? "node_modules/.draft/note"
+                  : "private.txt"
         let edited = false
         const edit = async () => {
           if (edited) return
+          mkdirSync(dirname(join(at, file)), { recursive: true })
           writeFileSync(join(at, file), "work\n")
           edited = true
         }

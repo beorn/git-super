@@ -79,7 +79,7 @@ import { commitsOnlyInLogs, describeKeptCommit, keepComponentCommits } from "./k
 import { removalWork, type RemovalWorkCheck } from "./removal-work.ts"
 import { materializeSubmodulesWithProcess } from "./submodules.ts"
 import { ignoredIsDerivable, type IgnoredAllowlist, type SuperStatusResult } from "./status.ts"
-import { driveAsync, parsePorcelain, statusWithGit } from "./status-traversal.ts"
+import { driveAsync, parsePorcelain, porcelainStatusArgs, statusWithGit } from "./status-traversal.ts"
 import { removalBorrowers } from "./worktree-administration.ts"
 import {
   assertModuleRefsRecoverable,
@@ -1863,21 +1863,13 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             "refs/tags",
           ])
           if (!containing) reason = "HEAD is not reachable from a ref this component store keeps"
-          const { stdout, stderr } = await git.run(checkout, [
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=normal",
-            "--ignored=matching",
-            "--ignore-submodules=none",
-          ])
+          const { stdout, stderr } = await git.run(checkout, porcelainStatusArgs(true, "none"))
           if (stderr.trim() || (stdout && !stdout.endsWith("\0"))) throw new Error(stderr.trim() || "incomplete status")
           const allowed = { segments: derivable?.segments ?? [] }
           for (const record of parsePorcelain(stdout)) {
             if (record.startsWith("!! ")) {
               const file = record.slice(3)
-              if (ignoredIsDerivable(file.slice(0, file.lastIndexOf("/") + 1), allowed)) continue
+              if (ignoredIsDerivable(file, allowed)) continue
               reason = `ignored work: ${JSON.stringify(file)}`
             } else reason = "dirty or untracked work"
             break

@@ -604,7 +604,7 @@ export function parsePorcelain(value: string): string[] {
   return records
 }
 
-export function porcelainStatusArgs(readIgnored: boolean): string[] {
+export function porcelainStatusArgs(readIgnored: boolean, ignoreSubmodules: "all" | "none" = "all"): string[] {
   return [
     "--no-optional-locks",
     "-c",
@@ -613,7 +613,7 @@ export function porcelainStatusArgs(readIgnored: boolean): string[] {
     "--porcelain=v1",
     "-z",
     "--untracked-files=all",
-    "--ignore-submodules=all",
+    `--ignore-submodules=${ignoreSubmodules}`,
     ...(readIgnored ? ["--ignored"] : []),
   ]
 }

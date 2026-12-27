@@ -3860,9 +3860,11 @@ describe("createGitWorktreeStore", () => {
     }
   })
 
+  const account = "node_modules/.cache/wrangler/wrangler-account.json"
+  const env = "node_modules/pkg/.env.local"
   /** @failure Automatic removal could erase ignored notes, including a note added during staging.
    * @level l2 @consumer Yrd automatic worktree removal @testonly none */
-  it.each(["root", "component", "late component", "clear"] as const)(
+  it.each(["root", "component", "late component", "clear", "node_modules/.notes", account, env] as const)(
     "keeps ignored payload through native staging (%s)",
     async (mode) => {
       const root = await createOwnedTmpRoot("git-super-ignored-payload-")
@@ -3872,19 +3874,21 @@ describe("createGitWorktreeStore", () => {
         const { linked } = await addAlphaWorktree(store, root, "target")
         const component = mode === "root" ? "" : "packages/alpha"
         const checkout = join(linked, component)
-        const note = join(checkout, "generated", "notes.txt")
+        const file = mode.startsWith("node_modules/") ? mode : "generated/notes.txt"
+        const note = join(checkout, file)
         const ignore = git(checkout, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]).trim()
         await mkdir(dirname(ignore), { recursive: true })
-        await writeFile(ignore, "/generated/\n")
+        await writeFile(ignore, "/generated/\nnode_modules/\n")
         const addNote = async () => {
           await mkdir(dirname(note), { recursive: true })
           await writeFile(note, "authored bytes\n")
         }
-        if (mode === "root" || mode === "component") await addNote()
+        if (mode !== "clear" && mode !== "late component") await addNote()
         const before = git(fixture.product, ["worktree", "list", "--porcelain"])
         let admissions = 0
         const close = store.remove(linked, {
           keepIgnoredPayload: true,
+          derivable: { segments: ["node_modules"] },
           beforeRemove: async () => {
             if (++admissions === 2 && mode === "late component") await addNote()
           },
@@ -3894,9 +3898,7 @@ describe("createGitWorktreeStore", () => {
           expect(existsSync(linked)).toBe(false)
           return
         }
-        await expect(close).rejects.toThrow(
-          `ignored payload at ${JSON.stringify(join(component, "generated/notes.txt"))}`,
-        )
+        await expect(close).rejects.toThrow(`ignored payload at ${JSON.stringify(join(component, file))}`)
         if (mode === "late component") expect(admissions).toBe(2)
         expect(await readFile(note, "utf8")).toBe("authored bytes\n")
         expect(git(fixture.product, ["worktree", "list", "--porcelain"])).toBe(before)
