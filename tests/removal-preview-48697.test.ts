@@ -19,7 +19,7 @@ import {
 } from "node:fs"
 import { rm } from "node:fs/promises"
 import { join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { createLocalGitProcess } from "../src/process.ts"
 import { createGitWorktreeStore } from "../src/worktree.ts"
 import { canonicalTmpdir, createRepository, git, retainRoot } from "./fixture.ts"
@@ -106,9 +106,13 @@ async function both(change: (places: Places) => void, retained: boolean, late?: 
 
 const alpha = (places: Places, file: string) => join(places.env, "alpha", file)
 
-const GOES: readonly [string, (places: Places) => void][] = [
-  ["nothing was done in it", () => undefined],
-  ["a component has no commit, and holds only its pin", interrupted],
+const GOES: readonly [string, (places: Places) => void, readonly RegExp[]][] = [
+  ["nothing was done in it", () => undefined, []],
+  [
+    "a component has no commit, and holds only its pin",
+    interrupted,
+    [/^git-super: retained compaction failed for .*\/alpha: compact: rev-parse HEAD failed/u],
+  ],
 ]
 
 const STAYS: readonly [string, (places: Places) => void, RegExp][] = [
@@ -207,8 +211,14 @@ describe("a removal and its preview", () => {
   describe.each([true, false])("with a retained copy: %s", (retained) => {
     it.each(GOES)(
       "both go when %s",
-      async (_what, change) => {
-        expect(await both(change, retained)).toEqual({ preview: undefined, real: undefined, there: false })
+      async (_what, change, warnings) => {
+        const warned = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+        try {
+          expect(await both(change, retained)).toEqual({ preview: undefined, real: undefined, there: false })
+          expect(warned.mock.calls.flat()).toEqual(retained ? warnings.map((said) => expect.stringMatching(said)) : [])
+        } finally {
+          warned.mockRestore()
+        }
       },
       30_000,
     )

@@ -130,6 +130,7 @@ async function retire(
       chmodSync(object, 0o644)
       writeFileSync(object, options.damage)
     }
+    const said: string[] = []
     const batch = await retireRetainedBatch({
       entries: [dirname(manifest)],
       root: kept,
@@ -139,6 +140,7 @@ async function retire(
       apply: options.apply ?? true,
       allowTemporaryArtifactDir: true,
       clock: new Date(Date.now() + 5 * 86_400_000),
+      report: (line) => void said.push(line),
     })
     const names =
       made === undefined
@@ -149,6 +151,7 @@ async function retire(
     return {
       row: batch.rows[0],
       stopped: batch.stopped,
+      said,
       copy: existsSync(dirname(manifest)),
       made,
       names,
@@ -177,6 +180,7 @@ describe("a retained copy that is the last to hold a commit", { timeout: 30_000 
     it.each(KINDS)("goes only once the lasting store has the commit under a name: %s", async (_what, make) => {
       const after = await retire(component, make, { collected: true })
       expect(after.stopped).toBeUndefined()
+      expect(after.said).toEqual([expect.stringContaining(`kept as refs/archive/preserve-worktree/${after.made}`)])
       expect(after.names, after.row?.reason).toEqual([`refs/archive/preserve-worktree/${after.made}`])
       expect(after.whole).toBe(true)
       expect(after.copy).toBe(false)
@@ -191,6 +195,7 @@ describe("a retained copy that is the last to hold a commit", { timeout: 30_000 
     ["another branch of the server had it", "refs/remotes/origin/another"],
   ])("isn't safe because %s", async (_what, elsewhere) => {
     const after = await retire("alpha", workLeft, { ...(elsewhere === undefined ? {} : { elsewhere }) })
+    expect(after.said).toEqual([expect.stringContaining(`kept as refs/archive/preserve-worktree/${after.made}`)])
     expect(after.names.filter((name) => name !== elsewhere)).toEqual([`refs/archive/preserve-worktree/${after.made}`])
     expect(after.copy).toBe(false)
   })
@@ -198,6 +203,7 @@ describe("a retained copy that is the last to hold a commit", { timeout: 30_000 
   it("stays in a preview, which writes no name and says how many commits need one", async () => {
     const after = await retire("alpha", workLeft, { collected: true, apply: false })
     expect(after.names).toEqual([])
+    expect(after.said).toEqual([])
     expect(after.copy).toBe(true)
     expect(after.row?.reason).toContain("1 commit(s) need a name first")
   })
@@ -208,12 +214,14 @@ describe("a retained copy that is the last to hold a commit", { timeout: 30_000 
   ])("stays when an object of its commit %s in the lasting store", async (_what, damage) => {
     const after = await retire("alpha", branched, { damage })
     expect(after.row?.outcome).toBe("kept")
+    expect(after.said).toEqual([])
     expect(after.row?.reason).toMatch(/its work could not be given a name or read back/u)
     expect(after.copy).toBe(true)
   })
 
   it("goes without a new name when it holds nothing of its own", async () => {
     const after = await retire("alpha", () => undefined, { collected: true })
+    expect(after.said).toEqual([])
     expect(after.row?.outcome).toBe("retired")
     expect(after.copy).toBe(false)
   })
