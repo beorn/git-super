@@ -78,8 +78,8 @@ import { WORKTREE_COMMIT_REF_PREFIX } from "./archive-ref.ts"
 import { commitsOnlyInLogs, describeKeptCommit, keepComponentCommits } from "./keep-commits.ts"
 import { removalWork, type RemovalWorkCheck } from "./removal-work.ts"
 import { materializeSubmodulesWithProcess } from "./submodules.ts"
-import type { IgnoredAllowlist, SuperStatusResult } from "./status.ts"
-import { driveAsync, statusWithGit } from "./status-traversal.ts"
+import { ignoredIsDerivable, type IgnoredAllowlist, type SuperStatusResult } from "./status.ts"
+import { driveAsync, parsePorcelain, statusWithGit } from "./status-traversal.ts"
 import { removalBorrowers } from "./worktree-administration.ts"
 import {
   assertModuleRefsRecoverable,
@@ -1812,7 +1812,12 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
    * left with a .git pointing at a gitdir that no longer exists and git can never clean it up again.
    * Each one is either removed here, through its own component store, or it blocks the whole removal by name.
    */
-  const nestedComponentCheckouts = async (path: string, gitDir: string) => {
+  const nestedComponentCheckouts = async (
+    path: string,
+    gitDir: string,
+    derivable?: IgnoredAllowlist,
+    only?: { store: string; path: string },
+  ) => {
     const modules = join(gitDir, "modules")
     const root = realpathSync(path)
     const roots: string[] = []
@@ -1825,7 +1830,8 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         walk(child, depth + 1)
       }
     }
-    walk(modules, 0)
+    if (only === undefined) walk(modules, 0)
+    else roots.push(only.store)
     const checkouts: Array<NestedCheckoutIdentity & { store: string; reason?: string }> = []
     for (const store of roots) {
       const worktrees = join(store, "worktrees")
@@ -1837,46 +1843,49 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         if (gitfile === "" || !isAbsolute(gitfile)) continue
         if (!existsSync(gitfile)) continue
         const checkout = realpathSync(dirname(gitfile))
+        if (only !== undefined && checkout !== only.path) continue
         if (checkout === root || isStrictlyInside(checkout, root)) continue
         const component = relative(modules, store).split(`${sep}modules${sep}`).join(sep)
         // The checkout's HEAD lives in <store>/worktrees/<entry>/HEAD, never in the store's own HEAD: reading
         // the store would compare the main worktree's commit and let a detached, unreachable tip through.
-        const head = await git.text(checkout, ["rev-parse", "HEAD"]).catch(() => "")
-        const status = await git
-          .text(checkout, ["status", "--porcelain", "--untracked-files=all"])
-          .catch((cause: unknown) => `ERR ${String(cause)}`)
-        const refs = await git
-          .text(store, [
+        let head = ""
+        let reason: string | undefined
+        try {
+          head = await git.commit(checkout, "HEAD")
+          const containing = await git.text(store, [
             "--git-dir=" + store,
             "for-each-ref",
+            "--count=1",
+            "--contains=" + head,
             "--format=%(objectname)",
             "refs/heads",
             "refs/remotes",
             "refs/tags",
           ])
-          .catch(() => "")
-        let contained = false
-        for (const tip of refs
-          .split("\n")
-          .map((line) => line.trim())
-          .filter((line) => line !== "")) {
-          const ancestry = await git
-            .run(store, ["--git-dir=" + store, "merge-base", "--is-ancestor", head, tip])
-            .catch(() => ({ code: 1 }))
-          if (ancestry.code === 0) {
-            contained = true
+          if (!containing) reason = "HEAD is not reachable from a ref this component store keeps"
+          const { stdout, stderr } = await git.run(checkout, [
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=normal",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+          ])
+          if (stderr.trim() || (stdout && !stdout.endsWith("\0"))) throw new Error(stderr.trim() || "incomplete status")
+          const allowed = { segments: derivable?.segments ?? [] }
+          for (const record of parsePorcelain(stdout)) {
+            if (record.startsWith("!! ")) {
+              const file = record.slice(3)
+              if (ignoredIsDerivable(file.slice(0, file.lastIndexOf("/") + 1), allowed)) continue
+              reason = `ignored work: ${JSON.stringify(file)}`
+            } else reason = "dirty or untracked work"
             break
           }
+          if (only && (await git.commit(checkout, "HEAD")) !== head) reason = "HEAD changed during inspection"
+        } catch (cause) {
+          reason = `checkout unreadable: ${String(cause)}`
         }
-        const reason = status.startsWith("ERR ")
-          ? `status unreadable: ${status.slice(4)}`
-          : status.trim() !== ""
-            ? "dirty or untracked work"
-            : head === ""
-              ? "HEAD unreadable"
-              : !contained
-                ? "HEAD is not reachable from a ref this component store keeps"
-                : undefined
         checkouts.push({
           path: checkout,
           store,
@@ -2338,7 +2347,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         // #37579: decide every nested component checkout before anything is destroyed.
         const nestedStarted = Date.now()
         // The caller's root liveness check already covers checkouts inside that directory.
-        const nested = await nestedComponentCheckouts(path, gitDir)
+        const nested = await nestedComponentCheckouts(path, gitDir, removeOptions.derivable)
         for (const entry of nested) {
           options.report?.(
             `${entry.path}: ${entry.reason === undefined ? "will remove (clean, contained)" : `blocks (${entry.reason})`}\n`,
@@ -2409,8 +2418,9 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             )
           }
           await checkWork(path, ignoredReadSignal())
-          if (removeOptions.throwaway !== true)
+          if (removeOptions.throwaway !== true) {
             await keepComponentCommits(git, gitDir, removalRepo, retention !== undefined, true)
+          }
           return
         }
         if (nested.length > 0) {
@@ -2419,17 +2429,18 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         }
         for (const entry of nested) {
           checkRemovalExecution(execution)
-          // A component whose own checkout carries initialized submodules (km and its vendors) makes plain
-          // `git worktree remove` refuse with "working trees containing submodules cannot be moved or removed".
-          // Every entry here is already proven clean and contained above, so --force bypasses only that rule;
-          // without it a landing with materialized components leaks forever (37970, 95283a71).
-          const step = await git.run(entry.store, [
-            "--git-dir=" + entry.store,
-            "worktree",
-            "remove",
-            "--force",
-            entry.path,
-          ])
+          const { path: checkout, component, sha, insideRoot } = entry
+          const latest = await inspectNestedCheckoutHolders([{ path: checkout, component, sha, insideRoot }], execution)
+          const [fresh] = latest.observations
+          if (fresh === undefined) throw new Error(`${checkout}: missing holder census; root worktree kept`)
+          nestedObservations = nestedObservations.map((row) => (row.path === checkout ? fresh : row))
+          if (latest.refusals.length > 0) throw new Error(latest.refusals.join("; "))
+          const [current] = await nestedComponentCheckouts(path, gitDir, removeOptions.derivable, entry)
+          if (current?.sha !== sha || current.reason !== undefined) {
+            throw new Error(`${checkout}: ${current?.reason ?? "nested checkout changed"}; root worktree kept`)
+          }
+          checkRemovalExecution(execution)
+          const step = await git.run(entry.store, ["--git-dir=" + entry.store, "worktree", "remove", entry.path], true)
           if (step.code !== 0) {
             throw new Error(
               `worktree ${path} removal stopped: nested component worktree ${entry.path} could not be removed ` +

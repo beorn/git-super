@@ -6,7 +6,7 @@
  * @reach fs-walk <fixture-only: isolated Git repositories and their retained children>
  * @testonly none
  */
-import { existsSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -31,18 +31,18 @@ vi.mock("removely", async (original) => ({
 }))
 
 /** One super worktree holding a component worktree whose checkout sits outside it, registered under its admin dir. */
-function nestedFixture(root: string, insideRoot = false) {
-  const fixture = createProductFixture(root)
+function nestedFixture(root: string, kind: "outside" | "inside" | "submodule" = "outside") {
+  const product = createProductFixture(root)
+  const fixture = kind === "submodule" ? addNestedAlphaSubmodule(product) : product
   const target = join(root, "target")
   git(fixture.product, "worktree", "add", "--detach", target)
   git(target, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
-  const external = join(insideRoot ? target : root, "alpha-external")
-  if (insideRoot) {
-    const excludes = join(root, "fixture-excludes")
-    writeFileSync(excludes, "/alpha-external/\n")
-    git(target, "config", "core.excludesFile", excludes)
-  }
+  const external = join(kind === "inside" ? target : root, "alpha-external")
+  const excludes = join(root, "fixture-excludes")
+  writeFileSync(excludes, "/alpha-external/\n/private.txt\n/node_modules\n")
+  if (kind === "inside") git(target, "config", "core.excludesFile", excludes)
   git(join(target, "packages/alpha"), "worktree", "add", "-b", "task/external", external, "HEAD")
+  git(external, "config", "core.excludesFile", excludes)
   const admin = git(external, "rev-parse", "--absolute-git-dir")
   expect(admin).toContain("/modules/")
   expect(admin).toContain("/worktrees/")
@@ -180,7 +180,7 @@ describe("#37579 nested component worktree outside the removed parent", () => {
   it("retires a root with only an inside checkout without running a holder census", async () => {
     const root = await mkdtemp(join(canonicalTmpdir(), "git-super-40869-inside-only-"))
     try {
-      const { fixture, target, external } = nestedFixture(root, true)
+      const { fixture, target, external } = nestedFixture(root, "inside")
       vi.mocked(inspectPathHolderCensus).mockRejectedValue(new Error("host-wide census unavailable"))
       const store = createGitWorktreeStore({ repo: fixture.product, gitProcess: createLocalGitProcess() })
       await store.remove(target)
@@ -193,19 +193,24 @@ describe("#37579 nested component worktree outside the removed parent", () => {
     }
   })
 
-  it("removes a clean component worktree whose HEAD the component store still keeps", async () => {
+  it("removes a contained checkout with derivable node_modules without forcing the child (#48867)", async () => {
     const root = await mkdtemp(join(canonicalTmpdir(), "git-super-37579-clean-"))
     try {
       const { fixture, target, external } = nestedFixture(root)
       const sha = git(external, "rev-parse", "HEAD")
+      mkdirSync(join(external, "node_modules"))
+      writeFileSync(join(external, "node_modules", "generated.js"), "built")
+      const gitProcess = createLocalGitProcess()
+      const run = vi.spyOn(gitProcess, "run")
       const lines: string[] = []
       const store = createGitWorktreeStore({
         repo: fixture.product,
-        gitProcess: createLocalGitProcess(),
+        gitProcess,
         report: (line) => lines.push(line),
       })
       let proof: WorktreeRemovalProof | undefined
       await store.remove(target, {
+        derivable: { segments: ["node_modules"] },
         retention: {
           root: retainRoot(root),
           report: (result) => {
@@ -215,6 +220,8 @@ describe("#37579 nested component worktree outside the removed parent", () => {
       })
       expect(existsSync(target)).toBe(false)
       expect(existsSync(external)).toBe(false)
+      const removals = run.mock.calls.map(([request]) => request.args).filter((args) => args.includes("remove"))
+      expect(removals.filter((args) => args.includes(external))).toEqual([expect.not.arrayContaining(["--force"])])
       expect(lines.join("")).toContain(`${external}: will remove (clean, contained)`)
       expect(lines.join("")).toContain(`${external}: removed (clean, contained)`)
       expect(proof?.nestedCheckouts).toMatchObject([
@@ -305,67 +312,59 @@ describe("#37579 nested component worktree outside the removed parent", () => {
     }
   })
 
-  it("removes a clean component worktree whose own checkout carries an initialized submodule", async () => {
-    // 37970 / 95283a71: km and its vendors are submodules, so a km worktree registered under a landing's store
-    // refuses plain `git worktree remove` with "working trees containing submodules cannot be moved or removed".
-    // The landing then never reaps and deferred never reaches 0.
+  it("keeps both checkouts when Git refuses a child with initialized submodules (#37970, #48867)", async () => {
     const root = await mkdtemp(join(canonicalTmpdir(), "git-super-37579-submodule-component-"))
     try {
-      const fixture = addNestedAlphaSubmodule(createProductFixture(root))
-      const target = join(root, "target")
-      git(fixture.product, "worktree", "add", "--detach", target)
-      git(target, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
-      const external = join(root, "alpha-external")
-      git(join(target, "packages/alpha"), "worktree", "add", "-b", "task/external", external, "HEAD")
+      const { fixture, target, external } = nestedFixture(root, "submodule")
       git(external, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive")
-      const lines: string[] = []
-      const store = createGitWorktreeStore({
-        repo: fixture.product,
-        gitProcess: createLocalGitProcess(),
-        report: (line) => lines.push(line),
-      })
-      await store.remove(target)
-      expect(existsSync(target)).toBe(false)
-      expect(existsSync(external)).toBe(false)
-      expect(lines.join("")).toContain(`${external}: will remove (clean, contained)`)
-      expect(lines.join("")).toContain(`${external}: removed (clean, contained)`)
+      const store = createGitWorktreeStore({ repo: fixture.product, gitProcess: createLocalGitProcess() })
+      await expect(store.remove(target)).rejects.toThrow(/containing submodules|initialized submodule/i)
+      expect(existsSync(join(target, ".git"))).toBe(true)
+      expect(git(join(external, "apps/maddoc"), "rev-parse", "--show-toplevel")).toBe(join(external, "apps/maddoc"))
     } finally {
       // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root
       await rm(root, { recursive: true, force: true })
     }
   })
 
-  it.each([
-    [
-      "modified",
-      (root: string, external: string) => writeFileSync(join(external, "dirty.txt"), "work\n"),
-      "dirty or untracked work",
-    ],
-    [
-      "untracked",
-      (_root: string, external: string) => writeFileSync(join(external, "new.txt"), "untracked\n"),
-      "dirty or untracked work",
-    ],
-  ])("refuses on %s work and leaves the parent intact", async (_name, dirty, reason) => {
-    const root = await mkdtemp(join(canonicalTmpdir(), "git-super-37579-dirty-"))
-    try {
-      const { fixture, target, external } = nestedFixture(root)
-      dirty(root, external)
-      const store = createGitWorktreeStore({ repo: fixture.product, gitProcess: createLocalGitProcess() })
-      const error = await store.remove(target).then(
-        () => "",
-        (cause: unknown) => String(cause),
-      )
-      expect(error).toContain("nested component worktree(s)")
-      expect(error).toContain(reason)
-      expect(error).toContain(external)
-      expect(existsSync(target)).toBe(true)
-      expect(existsSync(join(external, ".git"))).toBe(true)
-    } finally {
-      // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root
-      await rm(root, { recursive: true, force: true })
-    }
-  })
+  it.each(["modified", "untracked", "ignored", "ignored file named node_modules", "late ignored"] as const)(
+    "refuses %s work without deleting the parent or a clean sibling (#48867)",
+    async (kind) => {
+      const root = await mkdtemp(join(canonicalTmpdir(), "git-super-37579-dirty-"))
+      try {
+        const { fixture, target, external, admin } = nestedFixture(root)
+        const sibling = join(root, "alpha-sibling")
+        git(external, "worktree", "add", "--detach", sibling, "HEAD")
+        const children = readdirSync(dirname(admin))
+        const at = join(root, children[kind === "late ignored" ? 0 : 1]!)
+        const file =
+          kind === "modified"
+            ? "alpha.ts"
+            : kind === "untracked"
+              ? "new.txt"
+              : kind === "ignored file named node_modules"
+                ? "node_modules"
+                : "private.txt"
+        let edited = false
+        const edit = async () => {
+          if (edited) return
+          writeFileSync(join(at, file), "work\n")
+          edited = true
+        }
+        if (kind !== "late ignored") await edit()
+        const store = createGitWorktreeStore({ repo: fixture.product, gitProcess: createLocalGitProcess() })
+        const removal = store.remove(target, { beforeRemove: edit, derivable: { segments: ["node_modules"] } })
+        if (kind !== "late ignored") await expect(removal).rejects.toThrow("nested component worktree(s)")
+        await expect(removal).rejects.toThrow(kind.includes("ignored") ? file : "dirty or untracked work")
+        await expect(removal).rejects.toThrow(at)
+        expect(await readFile(join(at, file), "utf8")).toBe("work\n")
+        for (const path of [target, external, sibling]) expect(existsSync(join(path, ".git"))).toBe(true)
+      } finally {
+        // raw-delete-allow: this isolated mkdtemp fixture owns every path beneath root
+        await rm(root, { recursive: true, force: true })
+      }
+    },
+  )
 
   it("refuses when the component HEAD is not reachable from a ref the store keeps", async () => {
     const root = await mkdtemp(join(canonicalTmpdir(), "git-super-37579-unreachable-"))
