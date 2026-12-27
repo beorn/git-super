@@ -1017,7 +1017,12 @@ describe("git super merge", () => {
           git: process,
           timeoutMs: 12345,
           ...(failure === "continue"
-            ? { continue: true, expectedHead: rootBefore, expectedBranch: "refs/heads/task/added-gitlink" }
+            ? {
+                continue: true,
+                expectedHead: rootBefore,
+                expectedBranch: "refs/heads/task/added-gitlink",
+                report: () => {},
+              }
             : {}),
         })
         if (failure === "stage0") {
@@ -5283,6 +5288,59 @@ describe("git super merge — a diverged gitlink the merge composes", () => {
       `160000 commit ${composed}\tpackages/alpha`,
     )
     expect(git(fixture.product, "status", "--porcelain=v1")).toBe("")
+  })
+
+  it("continues a catch-up offline after origin/main moved on, by the commit its own remedy names (#42806)", async () => {
+    const fixtureRoot = mkdtempSync(join(tmpdir(), "git-super-merge-continue-offline-"))
+    roots.push(fixtureRoot)
+    const fixture = createProductFixture(fixtureRoot)
+    const { product } = fixture
+    const submodule = join(product, "packages/alpha")
+    for (const path of ["packages/alpha", "vendor/beta"]) {
+      git(product, "config", "--file", ".gitmodules", `submodule.${path}.branch`, "main")
+    }
+    writeFileSync(join(product, "shared.txt"), "base\n")
+    git(product, "add", ".gitmodules", "shared.txt")
+    git(product, "commit", "-q", "-m", "declare component branches")
+    git(product, "switch", "-q", "-c", "task")
+    const head = advanceRepository(product, "shared.txt", "task\n")
+    // Main moved the component and the same file; then, while the conflict is solved, it moves on.
+    git(product, "switch", "-q", "main")
+    const pin = advanceRepository(fixture.alpha, "main-side.ts", "export const main = 1\n")
+    git(submodule, "fetch", "-q", "origin")
+    git(submodule, "checkout", "-q", pin)
+    git(product, "add", "packages/alpha")
+    const target = advanceRepository(product, "shared.txt", "main\n")
+    const moved = advanceRepository(product, "later.txt", "main moved on\n")
+    git(product, "update-ref", "refs/remotes/origin/main", target)
+    git(product, "switch", "-q", "task")
+    git(submodule, "checkout", "-q", fixture.alphaBase)
+    git(submodule, "config", "--unset", `url.${fixture.alpha}.insteadOf`)
+    git(submodule, "config", "url.github-refused-use-yrd-or-hallo-app://.insteadOf", "https://git-super.test/")
+    git(submodule, "update-ref", "refs/remotes/origin/main", fixture.alphaBase)
+    const report = () => {}
+
+    const pending = await superMerge({ repo: product, commit: "origin/main", preserveConflicts: true, report })
+    expect(pending).toMatchObject({ state: "failed", partial: true, pending: { head, target } })
+    expect(pending.detail?.message).toContain(`'merge' '${target}' '--continue'`)
+    writeFileSync(join(product, "shared.txt"), "main and task\n")
+    git(product, "add", "shared.txt")
+    const resume = (origin: string) => {
+      git(product, "update-ref", "refs/remotes/origin/main", origin)
+      const lease = { expectedHead: head, expectedBranch: "refs/heads/task" }
+      return superMerge({ repo: product, commit: target, continue: true, ...lease, report })
+    }
+
+    // Main never stood at this commit, so nothing is published by it: the component's own remote decides.
+    const elsewhere = await resume(fixture.productBase)
+    expect(elsewhere).toMatchObject({ state: "failed", pending: { head, target } })
+    expect(elsewhere.detail?.message).toContain("submodule-main-unreadable")
+
+    const result = await resume(moved)
+    expect(result.detail?.message).toBeUndefined()
+    expect(result.state).toBe("updated")
+    expect(git(product, "rev-parse", "HEAD:packages/alpha")).toBe(pin)
+    expect(git(product, "rev-list", "--parents", "-n", "1", "HEAD").split(" ").slice(1)).toEqual([head, target])
   })
 
   /**

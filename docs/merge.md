@@ -52,7 +52,7 @@ Each submodule commit is compared with its fetched branch:
 5. Check out affected submodules at their staged commits, including nested submodules at the commits their parents record. Native checkout refuses to overwrite changes or to fetch missing nested objects.
 6. Commit, running hooks.
 
-**A continuation** (`--continue`) starts from the resolved native index and writes only its own proven forward moves.
+**A continuation** (`--continue`) starts from the resolved native index and writes only its own proven forward moves. If `origin/main` has moved on in the meantime, submodule mains still come from the commit being merged, without asking a remote.
 
 Forward moves and kept differences are listed in `Settled:` trailers. The merge also records what [push](#ordered-publication) needs, in a `Git-Super-Push:` trailer.
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `merge --continue` with the commit its own message names reads submodule mains from that commit, without asking a
+  remote, also when `origin/main` has moved on since the merge started.
+
 ## 0.12.1 — 2026-12-26
 
 ### Security

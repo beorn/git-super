@@ -802,7 +802,7 @@ async function mergeObserved(
             ),
           }
   const published =
-    predecessor === undefined ? await publishedMergeTarget(git, root, options.commit, timeoutMs) : undefined
+    predecessor === undefined ? await publishedMergeTarget(git, root, options, target, timeoutMs) : undefined
   const knownMains: MergeMains = {
     known: new Map(),
     ...(predecessor === undefined ? {} : { predecessor }),
@@ -4329,16 +4329,20 @@ async function publishedSubmoduleMain(
 async function publishedMergeTarget(
   git: GitProcess,
   root: string,
-  commit: string,
+  options: Pick<SuperMergeOptions, "commit" | "continue">,
+  target: string,
   timeoutMs: number,
 ): Promise<string | undefined> {
-  const named = await run(git, root, ["rev-parse", "--symbolic-full-name", commit], timeoutMs)
+  const named = await run(git, root, ["rev-parse", "--symbolic-full-name", options.commit], timeoutMs)
   const ref = named.code === 0 ? named.stdout.trim() : ""
-  const remote = /^refs\/remotes\/([^/]+)\//.exec(ref)?.[1]
+  const resumed = options.continue === true && ref === ""
+  const remote = resumed ? "origin" : /^refs\/remotes\/([^/]+)\//.exec(ref)?.[1]
   if (remote === undefined) return undefined
   const head = await run(git, root, ["symbolic-ref", "-q", `refs/remotes/${remote}/HEAD`], timeoutMs)
   const main = head.code === 0 && head.stdout.trim() !== "" ? head.stdout.trim() : `refs/remotes/${remote}/main`
-  return ref === main ? ref : undefined
+  if (!resumed) return ref === main ? ref : undefined
+  const everMain = await run(git, root, ["rev-list", "--first-parent", main], timeoutMs)
+  return everMain.code === 0 && everMain.stdout.split("\n").includes(target) ? main : undefined
 }
 
 /**
