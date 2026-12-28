@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.12.3 — 2026-12-28
+
+### Security
+
+- `retire-batch` works only on plain folders: `.retired` and every entry must not be links, and an entry whose `modules`
+  is a link stays. Each folder is checked once more right before it is removed.
+- `retire-batch` still reports what it removed when a `.retired` folder can't be listed.
+
 ## 0.12.2 — 2026-12-28
 
 - Repairs around removing work folders.
