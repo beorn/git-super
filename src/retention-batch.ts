@@ -31,7 +31,7 @@ import { measureRetainedBytes } from "./retention-bytes.ts"
 import { CustodyIndexScope } from "./retention-custody.ts"
 import { hash } from "node:crypto"
 import {
-  existsSync,
+  type Stats,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -397,6 +397,18 @@ export function fragmentUseText(fragments: Readonly<{ walked: number; reused: nu
   )}% reuse)`
 }
 
+/** A directory below an already resolved root: refused by name when it, or a folder above it, is a link or was swapped. */
+function plainDirectory(path: string, expected?: Stats): string {
+  const stat = lstatSync(path)
+  if (!stat.isDirectory() || realpathSync(path) !== path) {
+    throw new Error(`cleanup requires a plain directory without links: ${path}`)
+  }
+  if (expected !== undefined && (expected.dev !== stat.dev || expected.ino !== stat.ino)) {
+    throw new Error(`cleanup directory changed: ${path}`)
+  }
+  return path
+}
+
 /**
  * #34127 (@cto b682a7ed): age `.retired/<date>` directories. Both the name date and the mtime must be older than the
  * limit; a name that is not a date is skipped by name, never deleted. Deletable is a fixed point: an aged directory goes
@@ -412,9 +424,9 @@ async function ageRetiredNamespace(input: {
 }): Promise<RetiredAgedRow[]> {
   const days = `${String(Math.round(input.maxAgeMs / 86_400_000))} d`
   const rows = new Map<string, RetiredAgedRow>()
-  const aged: string[] = []
+  const aged = new Map<string, Stats>()
   for (const retiredRoot of input.retiredRoots) {
-    for (const name of readdirSync(retiredRoot).sort()) {
+    for (const name of readdirSync(plainDirectory(retiredRoot)).sort()) {
       const path = join(retiredRoot, name)
       const stat = lstatSync(path)
       if (!stat.isDirectory()) {
@@ -436,10 +448,10 @@ async function ageRetiredNamespace(input: {
           outcome: "kept",
           reason: `mtime ${new Date(stat.mtimeMs).toISOString()} is within ${days}`,
         })
-      } else aged.push(path)
+      } else aged.set(path, stat)
     }
   }
-  const deletable = new Set(aged)
+  const deletable = new Set(aged.keys())
   const outsideBorrower = (path: string) =>
     input.borrowers.find(
       (edge) =>
@@ -455,7 +467,7 @@ async function ageRetiredNamespace(input: {
       changed = true
     }
   }
-  for (const path of aged) {
+  for (const [path, stat] of aged) {
     const edge = outsideBorrower(path)
     if (edge !== undefined) {
       rows.set(path, {
@@ -464,14 +476,15 @@ async function ageRetiredNamespace(input: {
         reason: `aged past ${days}, but ${edge.borrower} still borrows from ${edge.target}`,
       })
     } else {
-      const measured = await measureRetainedBytes([path])
-      const bytes = measured.bytes + (measured.sharedBytes ?? 0)
-      const reason = `name date and mtime older than ${days}; no live borrower${measured.unreadable === 0 ? "" : `; ${String(measured.unreadable)} path(s) unreadable, so bytes understate it`}`
-      if (!input.apply) {
-        rows.set(path, { path, outcome: "would-retire", reason, bytes })
-        continue
-      }
       try {
+        const measured = await measureRetainedBytes([plainDirectory(path, stat)])
+        const bytes = measured.bytes + (measured.sharedBytes ?? 0)
+        const reason = `name date and mtime older than ${days}; no live borrower${measured.unreadable === 0 ? "" : `; ${String(measured.unreadable)} path(s) unreadable, so bytes understate it`}`
+        if (!input.apply) {
+          rows.set(path, { path, outcome: "would-retire", reason, bytes })
+          continue
+        }
+        plainDirectory(path, stat)
         // raw-delete-allow: a dated .retired directory this pass just proved past the age limit by name and mtime with
         // no live borrower (@cto b682a7ed); git-super carries no removely dependency, as with the retained-entry delete.
         rmSync(path, { recursive: true, force: false })
@@ -692,7 +705,10 @@ export async function retireRetainedBatch(
     })
     return lines
   }
-  const entries = options.entries.map((entry) => realpathSync(resolve(entry)))
+  const entries = options.entries.map((entry) => {
+    const path = resolve(entry)
+    return plainDirectory(join(realpathSync(dirname(path)), basename(path)))
+  })
   for (const entry of entries) {
     if (dirname(entry) !== root) throw new Error(`batch entry ${entry} is not a direct child of ${root}`)
   }
@@ -893,9 +909,10 @@ export async function retireRetainedBatch(
   const retiredRoots = [
     ...new Set(
       options.namespaceRoots
-        .filter((namespace) => existsSync(namespace))
+        .filter((namespace) => !provenAbsent(namespace))
         .map((namespace) => join(realpathSync(namespace), RETIRED_DIR))
-        .filter((retiredRoot) => existsSync(retiredRoot)),
+        .filter((retiredRoot) => !provenAbsent(retiredRoot))
+        .map((retiredRoot) => plainDirectory(retiredRoot)),
     ),
   ].sort()
   const retiredSummary: { current?: readonly RetiredAgedRow[] } = {}
@@ -1088,7 +1105,9 @@ export async function retireRetainedBatch(
       if ((options.clock ?? new Date()).getTime() <= Date.parse(retainUntil ?? "")) return undefined
       const scratch = join(options.artifactDir, basename(entry))
       mkdirSync(scratch, { recursive: true })
-      const commits = await keepCopyCommits(copyGit, join(entry, "modules"), common, { targetBranch, scratch, apply })
+      const modules = join(entry, "modules")
+      if (!provenAbsent(modules)) plainDirectory(modules)
+      const commits = await keepCopyCommits(copyGit, modules, common, { targetBranch, scratch, apply })
       copyCommits.set(entry, commits)
       if (!apply) return undefined
       for (const kept of commits.unnamed) report(describeKeptCommit(entry, kept).trimEnd())
@@ -1793,6 +1812,7 @@ export async function retireRetainedBatch(
             let phase = "deletion"
             const deleteStarted = monotonic()
             try {
+              plainDirectory(entry, stat)
               // Invalidate selection before bulk removal: a kill/partial removal leaves a named manifest-less
               // remainder for the next census, never another automatically selected expired store (@cto d35ae483).
               rmSync(join(entry, "manifest.json"), { force: false })

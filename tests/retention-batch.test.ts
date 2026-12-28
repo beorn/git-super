@@ -23,6 +23,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs"
@@ -2512,6 +2513,61 @@ describe("retired-namespace ageing (#34127)", () => {
   }
   const row = (result: Awaited<ReturnType<typeof retireRetainedBatch>>, dir: string) =>
     result.retiredAged?.find((entry) => entry.path === dir)
+
+  it.each(["link", "dangling link", "file"])("refuses a .retired that is a %s, by name", async (kind) => {
+    const old = eligible.getTime() - AGE - DAY
+    const { dir } = retiredStore(dateName(old), old)
+    const retired = join(fixtureRoot, ".retired")
+    const elsewhere = join(fixtureRoot, "unrelated")
+    if (kind === "file") {
+      rmSync(retired, { recursive: true })
+      writeFileSync(retired, "keep")
+    } else {
+      renameSync(retired, elsewhere)
+      symlinkSync(kind === "link" ? elsewhere : join(fixtureRoot, "nowhere"), retired, "dir")
+    }
+    await expect(retireRetainedBatch(options({ apply: true, retiredMaxAgeMs: AGE }))).rejects.toThrow(retired)
+    if (kind !== "file") expect(existsSync(join(elsewhere, basename(dir)))).toBe(true)
+  })
+
+  it("refuses an entry that is a link, by name", async () => {
+    const alias = join(root, "alias")
+    symlinkSync(options().entries[0]!, alias, "dir")
+    await expect(retireRetainedBatch(options({ entries: [alias] }))).rejects.toThrow(alias)
+  })
+
+  it("keeps a copy whose modules folder is a link, and says so", async () => {
+    const entry = options().entries[0]!
+    renameSync(join(entry, "modules"), join(fixtureRoot, "unrelated"))
+    symlinkSync(join(fixtureRoot, "unrelated"), join(entry, "modules"), "dir")
+    const result = await retireRetainedBatch(options({ apply: true }))
+    const kept = result.rows.find((candidate) => candidate.entry === entry)
+    expect(kept?.outcome, kept?.reason).toBe("kept")
+    expect(kept?.reason).toContain(join(entry, "modules"))
+    expect(existsSync(join(fixtureRoot, "unrelated"))).toBe(true)
+  })
+
+  it("deletes nothing more once .retired itself was swapped during the pass", async () => {
+    const now = eligible.getTime()
+    const first = retiredStore(dateName(now - AGE - 2 * DAY), now - AGE - 2 * DAY)
+    const second = retiredStore(dateName(now - AGE - DAY), now - AGE - DAY)
+    const elsewhere = join(fixtureRoot, "unrelated")
+    const original = vi.mocked(rmSync).getMockImplementation()!
+    vi.mocked(rmSync).mockImplementation((path, how) => {
+      original(path, how)
+      if (path !== first.dir) return
+      renameSync(dirname(first.dir), elsewhere)
+      symlinkSync(elsewhere, dirname(first.dir), "dir")
+    })
+    try {
+      const result = await retireRetainedBatch(options({ apply: true, retiredMaxAgeMs: AGE }))
+      expect(row(result, first.dir)?.outcome).toBe("retired")
+      expect(row(result, second.dir)?.outcome, row(result, second.dir)?.reason).not.toBe("retired")
+    } finally {
+      vi.mocked(rmSync).mockImplementation(original)
+    }
+    expect(existsSync(join(elsewhere, basename(second.dir)))).toBe(true)
+  })
 
   it("leaves a .retired lender out of the owner proof, names it, and keeps it while an outside store borrows it", async () => {
     const old = eligible.getTime() - AGE - DAY
