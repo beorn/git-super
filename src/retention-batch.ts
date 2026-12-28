@@ -409,6 +409,11 @@ function plainDirectory(path: string, expected?: Stats): string {
   return path
 }
 
+/** A `.retired` that can't be listed is a row of its own: a throw here would lose the rows of what is already deleted. */
+function unreadRetired(path: string, error: unknown): RetiredAgedRow {
+  return { path, outcome: "failed", reason: `not listed: ${error instanceof Error ? error.message : String(error)}` }
+}
+
 /**
  * #34127 (@cto b682a7ed): age `.retired/<date>` directories. Both the name date and the mtime must be older than the
  * limit; a name that is not a date is skipped by name, never deleted. Deletable is a fixed point: an aged directory goes
@@ -426,29 +431,33 @@ async function ageRetiredNamespace(input: {
   const rows = new Map<string, RetiredAgedRow>()
   const aged = new Map<string, Stats>()
   for (const retiredRoot of input.retiredRoots) {
-    for (const name of readdirSync(plainDirectory(retiredRoot)).sort()) {
-      const path = join(retiredRoot, name)
-      const stat = lstatSync(path)
-      if (!stat.isDirectory()) {
-        rows.set(path, { path, outcome: "skipped", reason: "not a directory; only dated directories are aged" })
-        continue
+    try {
+      for (const name of readdirSync(plainDirectory(retiredRoot)).sort()) {
+        const path = join(retiredRoot, name)
+        const stat = lstatSync(path)
+        if (!stat.isDirectory()) {
+          rows.set(path, { path, outcome: "skipped", reason: "not a directory; only dated directories are aged" })
+          continue
+        }
+        const nameMs = RETIRED_DATE_NAME.test(name) ? Date.parse(`${name}T00:00:00Z`) : Number.NaN
+        if (Number.isNaN(nameMs)) {
+          rows.set(path, {
+            path,
+            outcome: "skipped",
+            reason: `no date in its name (${name}); an undated entry is never aged`,
+          })
+        } else if (input.clockMs - nameMs <= input.maxAgeMs) {
+          rows.set(path, { path, outcome: "kept", reason: `name date ${name} is within ${days}` })
+        } else if (input.clockMs - stat.mtimeMs <= input.maxAgeMs) {
+          rows.set(path, {
+            path,
+            outcome: "kept",
+            reason: `mtime ${new Date(stat.mtimeMs).toISOString()} is within ${days}`,
+          })
+        } else aged.set(path, stat)
       }
-      const nameMs = RETIRED_DATE_NAME.test(name) ? Date.parse(`${name}T00:00:00Z`) : Number.NaN
-      if (Number.isNaN(nameMs)) {
-        rows.set(path, {
-          path,
-          outcome: "skipped",
-          reason: `no date in its name (${name}); an undated entry is never aged`,
-        })
-      } else if (input.clockMs - nameMs <= input.maxAgeMs) {
-        rows.set(path, { path, outcome: "kept", reason: `name date ${name} is within ${days}` })
-      } else if (input.clockMs - stat.mtimeMs <= input.maxAgeMs) {
-        rows.set(path, {
-          path,
-          outcome: "kept",
-          reason: `mtime ${new Date(stat.mtimeMs).toISOString()} is within ${days}`,
-        })
-      } else aged.set(path, stat)
+    } catch (error) {
+      rows.set(retiredRoot, unreadRetired(retiredRoot, error))
     }
   }
   const deletable = new Set(aged.keys())
@@ -1018,15 +1027,19 @@ export async function retireRetainedBatch(
           // A batch that stopped first never aged: each directory says so by name, rather than the list going missing.
           retiredAged:
             retiredSummary.current ??
-            retiredRoots.flatMap((retiredRoot) =>
-              readdirSync(retiredRoot)
-                .sort()
-                .map((name) => ({
-                  path: join(retiredRoot, name),
-                  outcome: "skipped" as const,
-                  reason: `not aged: the batch stopped first (${stopped ?? "before its scan"})`,
-                })),
-            ),
+            retiredRoots.flatMap((retiredRoot): RetiredAgedRow[] => {
+              try {
+                return readdirSync(retiredRoot)
+                  .sort()
+                  .map((name) => ({
+                    path: join(retiredRoot, name),
+                    outcome: "skipped",
+                    reason: `not aged: the batch stopped first (${stopped ?? "before its scan"})`,
+                  }))
+              } catch (error) {
+                return [unreadRetired(retiredRoot, error)]
+              }
+            }),
         }),
     ...(byteSummary.current === undefined
       ? {}

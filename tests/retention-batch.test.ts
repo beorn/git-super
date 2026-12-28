@@ -2569,6 +2569,30 @@ describe("retired-namespace ageing (#34127)", () => {
     expect(existsSync(join(elsewhere, basename(second.dir)))).toBe(true)
   })
 
+  it.each(["goes on", "stops"])(
+    "keeps the rows of what it deleted when .retired can't be listed and the batch %s",
+    async (then) => {
+      const input = options({ apply: true, retiredMaxAgeMs: AGE })
+      const first = input.entries[0]!
+      const retired = dirname(retiredStore(dateName(eligible.getTime() - AGE - DAY), eligible.getTime()).dir)
+      const original = vi.mocked(rmSync).getMockImplementation()!
+      vi.mocked(rmSync).mockImplementation((path, how) => {
+        original(path, how)
+        if (path !== first) return
+        original(retired, { recursive: true })
+        writeFileSync(retired, "no folder any more")
+        if (then === "stops") throw new Error("fixture interruption")
+      })
+      try {
+        const result = await retireRetainedBatch(input)
+        expect(result.rows[0]).toMatchObject({ entry: first, outcome: then === "stops" ? "failed" : "retired" })
+        expect(result.retiredAged).toMatchObject([{ path: retired, outcome: "failed" }])
+      } finally {
+        vi.mocked(rmSync).mockImplementation(original)
+      }
+    },
+  )
+
   it("leaves a .retired lender out of the owner proof, names it, and keeps it while an outside store borrows it", async () => {
     const old = eligible.getTime() - AGE - DAY
     const lender = retiredStore(dateName(old), old)
