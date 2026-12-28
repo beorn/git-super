@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## 0.12.2 — 2026-12-28
+
+- Repairs around removing work folders.
 - `merge --continue` with the commit its own message names reads submodule mains from that commit, without asking a
   remote, also when `origin/main` has moved on since the merge started.
 
