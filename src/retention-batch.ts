@@ -457,6 +457,7 @@ async function ageRetiredNamespace(input: {
         } else aged.set(path, stat)
       }
     } catch (error) {
+      // delete-fallback-allow: an entry that was not read never enters `aged`, so a failed read can only shrink what is deleted.
       rows.set(retiredRoot, unreadRetired(retiredRoot, error))
     }
   }

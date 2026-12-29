@@ -2519,15 +2519,11 @@ describe("retired-namespace ageing (#34127)", () => {
     const { dir } = retiredStore(dateName(old), old)
     const retired = join(fixtureRoot, ".retired")
     const elsewhere = join(fixtureRoot, "unrelated")
-    if (kind === "file") {
-      rmSync(retired, { recursive: true })
-      writeFileSync(retired, "keep")
-    } else {
-      renameSync(retired, elsewhere)
-      symlinkSync(kind === "link" ? elsewhere : join(fixtureRoot, "nowhere"), retired, "dir")
-    }
+    renameSync(retired, elsewhere)
+    if (kind === "file") writeFileSync(retired, "keep")
+    else symlinkSync(kind === "link" ? elsewhere : join(fixtureRoot, "nowhere"), retired, "dir")
     await expect(retireRetainedBatch(options({ apply: true, retiredMaxAgeMs: AGE }))).rejects.toThrow(retired)
-    if (kind !== "file") expect(existsSync(join(elsewhere, basename(dir)))).toBe(true)
+    expect(existsSync(join(elsewhere, basename(dir)))).toBe(true)
   })
 
   it("refuses an entry that is a link, by name", async () => {
