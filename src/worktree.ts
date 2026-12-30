@@ -3827,3 +3827,4 @@ export {
   type PrivateStoreCustody,
   type PrivateStoreRefusal,
 } from "./worktree-removal.ts"
+export { IgnoredPayloadError } from "./removal-work.ts"

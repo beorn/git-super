@@ -6,6 +6,11 @@ import { parsePorcelain, porcelainStatusArgs, statusWithGit } from "./status-tra
 import { ignoredIsDerivable, type IgnoredAllowlist, type SuperStatusResult } from "./status.ts"
 import type { Git } from "./worktree.ts"
 
+/** A worktree kept for an ignored file that nothing declares derivable: only its owner can say what the file is. */
+export class IgnoredPayloadError extends Error {
+  override readonly name = "IgnoredPayloadError"
+}
+
 type Checkout = Readonly<{
   component: string
   gitDir: string
@@ -127,8 +132,9 @@ async function beyondPin(
     const ask = async (args: readonly string[]): Promise<string> => {
       const env = { GIT_INDEX_FILE: join(scratch, "index") }
       const answer = await run(["--no-replace-objects", "--git-dir", gitDir, "--work-tree", at, ...args], { env })
-      if (answer.code !== 0 || answer.stderr.trim() !== "")
+      if (answer.code !== 0 || answer.stderr.trim() !== "") {
         throw new Error(answer.stderr.trim() || `git exit ${String(answer.code)}`)
+      }
       return answer.stdout
     }
     await ask(["read-tree", pin])
@@ -202,8 +208,9 @@ export async function removalWork(
   const problem = status.submoduleProblems[0]
   if (problem !== undefined) throw new Error(`cannot inspect ignored paths in ${problem.path}: ${problem.reason}`)
   const notCompared = status.notCompared.find((entry) => refuseIgnored || entry.reason !== "excluded")
-  if (notCompared !== undefined)
+  if (notCompared !== undefined) {
     throw new Error(`cannot inspect ignored paths in ${notCompared.path}: ${notCompared.message}`)
+  }
 
   const checkouts: Checkout[] = []
   for (const repo of status.consultedRepositories) {
@@ -219,8 +226,9 @@ export async function removalWork(
         timeoutMs,
       )
     ).split("\n")
-    if (gitDir === undefined || index === undefined || !isAbsolute(gitDir) || !isAbsolute(index))
+    if (gitDir === undefined || index === undefined || !isAbsolute(gitDir) || !isAbsolute(index)) {
       throw new Error(`cannot identify Git directory and index for ${root}`)
+    }
     const inCheckout = relative(realpathSync(path), realpathSync(gitDir))
     if (!inCheckout.startsWith("..") && !isAbsolute(inCheckout)) {
       throw new Error(`${component} keeps its whole Git store in its own folder, ${inCheckout}, and would lose it`)
@@ -290,7 +298,9 @@ export async function removalWork(
     const kept = (record: string) => !ignoredIsDerivable(join(checkout.component, record.slice(3)), derivable)
     const ignored = refuseIgnored ? records.find((record) => record.startsWith("!! ") && kept(record)) : undefined
     if (ignored !== undefined) {
-      throw new Error(`ignored payload at ${JSON.stringify(join(checkout.component, ignored.slice(3)))}; worktree kept`)
+      throw new IgnoredPayloadError(
+        `ignored payload at ${JSON.stringify(join(checkout.component, ignored.slice(3)))}; worktree kept`,
+      )
     }
     const repositories = records.filter((record) => record.startsWith("?? ") && record.endsWith("/"))
     if (refuseIgnored && repositories[0] !== undefined) {
