@@ -3481,7 +3481,10 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       path: string,
       inspectOptions: Readonly<{ excludedSubmodules?: readonly string[] }> = {},
     ): Promise<
-      Pick<SuperStatusResult, "records" | "notCompared" | "consultedRepositories" | "uninitializedSubmodules"> &
+      Pick<
+        SuperStatusResult,
+        "records" | "offRemote" | "notCompared" | "consultedRepositories" | "uninitializedSubmodules"
+      > &
         Readonly<{ borrowers: readonly string[]; moduleStores: readonly ModuleStore[] }>
     > {
       const prepared = await prepareRemoval(path, inspectOptions.excludedSubmodules)
@@ -3498,6 +3501,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         borrowers: prepared.rehome === undefined ? [] : await prepared.rehome.inspect(),
         moduleStores: prepared.stores,
         records: status.records,
+        ...(status.offRemote === undefined ? {} : { offRemote: status.offRemote }),
         notCompared: [...prepared.notCompared, ...status.notCompared],
         consultedRepositories: status.consultedRepositories,
         uninitializedSubmodules: status.uninitializedSubmodules,
