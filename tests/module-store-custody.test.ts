@@ -188,6 +188,33 @@ describe("slot module store custody", () => {
     ])
   })
 
+  test("a store whose HEAD or branch can't be read is never counted as empty", async () => {
+    const slot = await linkedSlot(fixtureRoot("module-unreadable-head"))
+    const store = join(slot.modules, "packages/alpha")
+    const tip = localCommit(slot.child)
+    git(slot.child, "checkout", "-q", "-B", "side", tip)
+    git(slot.child, "checkout", "-q", "--detach", tip)
+    git(slot.child, "branch", "-q", "-D", "side")
+    dropAlphaFromHead(slot.linked)
+    const local = createLocalGitProcess()
+    const guarded = createGitWorktreeStore({
+      repo: slot.fixture.product,
+      gitProcess: {
+        async run(request) {
+          const asksHead =
+            request.args.includes(store) && request.args.at(-2) === "--quiet" && request.args.at(-1) === "HEAD"
+          return asksHead ? { code: 128, stdout: "", stderr: "fatal: no answer" } : local.run(request)
+        },
+      },
+    })
+    await expect(guarded.remove(slot.linked)).rejects.toThrow("has an unreadable HEAD (fatal: no answer)")
+    git(slot.linked, "--git-dir", store, "symbolic-ref", "HEAD", "refs/heads/nothing-yet")
+    expect(moduleStoreValue(store).valueCommits).toBe(0)
+    writeFileSync(join(store, "refs/heads/nothing-yet"), "")
+    expect(refusal(() => moduleStoreValue(store))).toContain("has unreadable refs")
+    expect(existsSync(slot.linked)).toBe(true)
+  })
+
   test("a store whose work is all on its remote main is released and named", async () => {
     const slot = await linkedSlot(fixtureRoot("module-released"))
     const tip = git(slot.child, "rev-parse", "HEAD").trim()

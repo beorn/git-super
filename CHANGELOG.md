@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Removing a worktree stops, and keeps it, when the HEAD or a branch of one of its component stores can't be read.
+
 ## 0.12.3 — 2026-12-28
 
 ### Security

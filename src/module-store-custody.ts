@@ -142,7 +142,8 @@ function* moduleEntries(
 
 function* refsMatching(gitDir: string, prefixes: readonly string[]): Traversal<string[]> {
   const listed = yield* storeGit(gitDir, ["for-each-ref", "--format=%(refname)", ...prefixes])
-  if (listed.status !== 0) {
+  // Git leaves a ref it can't read out of the list and still exits 0; only its warning says so.
+  if (listed.status !== 0 || /ignoring broken ref/u.test(listed.stderr)) {
     throw new Error(`module store ${gitDir} has unreadable refs (${listed.stderr.trim()}); worktree preserved`)
   }
   return listed.stdout.split("\n").filter((ref) => ref.trim() !== "")
@@ -288,7 +289,11 @@ function* localPinNames(gitDir: string, remote: string, refs: readonly LocalRef[
 function* localRefs(gitDir: string): Traversal<LocalRef[]> {
   const refs = yield* refsMatching(gitDir, ["refs/heads", "refs/tags", "refs/archive"])
   const head = yield* storeGit(gitDir, ["rev-parse", "--verify", "--quiet", "HEAD"])
-  const headTip = head.status === 0 ? head.stdout.trim() : ""
+  // Exit 1 without a word is Git's answer for a HEAD on a branch that has no commit yet. Anything else is no answer.
+  if (head.status !== 0 && (head.status !== 1 || head.stdout.trim() !== "" || head.stderr.trim() !== "")) {
+    throw new Error(`module store ${gitDir} has an unreadable HEAD (${head.stderr.trim()}); worktree preserved`)
+  }
+  const headTip = head.stdout.trim()
   // Stash entries are commits reachable only through refs/stash's reflog, so its tip alone is not enough.
   const hasStash = yield* storeGit(gitDir, ["reflog", "exists", "refs/stash"])
   const stash: LocalRef[] = []
