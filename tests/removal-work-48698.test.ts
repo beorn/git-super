@@ -488,3 +488,19 @@ describe("input for a streamed read (#48167)", () => {
     })
   })
 })
+
+describe("a read that never started (#37965)", () => {
+  const run = createLocalGitProcess().run
+  const refused = () => {
+    throw new Error("no room for a process")
+  }
+
+  it.each([
+    { why: "no room for a process", gitProcess: { run, stream: refused } },
+    { why: "does not support bounded output streaming", gitProcess: { run } },
+  ])("says so in `failure`, so nobody takes it for Git's own answer: $why", async ({ why, gitProcess }) => {
+    const selected = selectedCustodyAdapters(gitProcess, "/", process.env, undefined, Date.now() + 20_000)
+    const result = await selected.run(["rev-parse", "HEAD"])
+    expect(result.failure).toContain(why)
+  })
+})

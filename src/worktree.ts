@@ -517,7 +517,7 @@ export function selectedCustodyAdapters(
     const left = remaining()
     if (left <= 0) return incompleteSelectedRun("component custody proof deadline is exhausted", true)
     if (gitProcess.stream === undefined) {
-      return incompleteSelectedRun("selected Git process does not support bounded output streaming")
+      return cutSelectedRun("selected Git process does not support bounded output streaming")
     }
     // Only existing NUL-producing query verbs opt in. Stop at the path separator:
     // a filename named -z or --null must never select a different protocol.
@@ -542,7 +542,7 @@ export function selectedCustodyAdapters(
         maxLines: COMPONENT_QUERY_MAX_LINES,
       })
     } catch (error) {
-      return incompleteSelectedRun(
+      return cutSelectedRun(
         `selected bounded Git query could not start: ${error instanceof Error ? error.message : String(error)}`,
       )
     }

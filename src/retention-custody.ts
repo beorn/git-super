@@ -991,8 +991,6 @@ async function objectFormat(
     // alone — never existsSync, which swallows EACCES as false. An unreadable (chmod 000) store is never vanished.
     const dirAbsent = isPathAbsentEnoent(gitDir)
     if (dirAbsent) return { status: "unknown", detail, vanished: gitDir, dirVanished: true }
-    // A child the shared budget killed is a scheduling result, never a folder that failed to open.
-    if (result.timedOut === true) return { status: "unknown", detail }
     const headAbsent = isPathAbsentEnoent(join(gitDir, "HEAD"))
     // #44485 part 1 and 1b (@cto e22aae8c, fae5f893): a folder that fails to open as a repository is classified and
     // sized here; a WITNESS read excludes it by name (it proves nothing), a candidate's own store still refuses.
@@ -1252,9 +1250,9 @@ async function independentRefs(
       ...commitRefs.keys(),
     ])
     refuseSuccessfulStderr(reduced, `merge-base --independent in witness store ${gitDir}`)
-    if (reduced.code !== 0 || reduced.timedOut === true) {
+    if (reduced.code !== 0) {
       throw new UnknownError(
-        `merge-base --independent did not complete in ${gitDir} (exit ${reduced.code}, timedOut ${reduced.timedOut === true}): ${reduced.stderr.trim()}`,
+        `merge-base --independent did not complete in ${gitDir} (exit ${reduced.code}): ${reduced.stderr.trim()}`,
       )
     }
     const tips = reduced.stdout.trim().split("\n")
