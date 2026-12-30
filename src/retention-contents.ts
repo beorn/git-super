@@ -50,12 +50,6 @@ export interface GitRunResult {
   /** True when the runner killed the child at `GitRunOptions.timeoutMs`, not on the child's own exit. */
   readonly timedOut?: boolean
   /**
-   * 37792 (@cto 2026-11-22 9573ed64): set by a caller whose factory clamped this child's timeout to a SHARED proof
-   * deadline instead of the command's own bound. A kill classified here is a scheduling result, never a store
-   * refusing to be read, so a later entry must not inherit it.
-   */
-  readonly sharedDeadlineCut?: boolean
-  /**
    * #41781: set by a runner whose read is incomplete although git exited 0, such as yrd's adapter when its capture
    * dropped the middle of stdout past the byte limit (the 2026-12-07 witness: an 18.7 MB `ls-files --stage` kept
    * 16 MiB and gate 4 parsed the rest as the whole index). A scan never reads stdout that carries it.

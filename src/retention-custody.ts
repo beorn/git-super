@@ -1866,7 +1866,7 @@ async function indexWitnessStoresReported(
           if (isDeadlineExhaustion(error)) throw error
           // A child that failed to read is a store that cannot be read. A deadline, a cap or an exit-0 warning is a proof
           // limit, and keeps the entry unknown exactly as it always did.
-          if (error instanceof UnknownError || (error instanceof IncompleteStreamError && error.fault === "failed")) {
+          if (error instanceof IncompleteStreamError && error.fault === "failed") {
             throw new CorruptStoreError(`${gitDir}: ${error.message}`)
           }
           throw error
@@ -3094,7 +3094,13 @@ async function runCustody(
     })
     // 37792 (@cto 2026-11-22 9573ed64): classify from the bound that was actually in force at dispatch. `left` at or
     // below the requested bound means the SHARED deadline set it, so a kill here is the schedule, not the store.
-    return left <= requested && result.timedOut === true ? { ...result, sharedDeadlineCut: true } : result
+    if (result.timedOut === true) {
+      if (left <= requested)
+        throw new ProofDeadlineError(`shared proof deadline is exhausted during git ${args.join(" ")}`)
+      throw new UnknownError(`git ${args.join(" ")} ran into its time limit of ${requested} ms`)
+    }
+    if (result.failure !== undefined) throw new UnknownError(`git ${args.join(" ")}: ${result.failure}`)
+    return result
   }
   const proofStream: GitStreamFactory = (args, streamOptions = {}) => {
     const requested = streamOptions.timeoutMs ?? Number.POSITIVE_INFINITY

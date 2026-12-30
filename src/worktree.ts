@@ -463,6 +463,10 @@ function incompleteSelectedRun(message: string, timedOut = false): GitRunResult 
   return { code: 1, stdout: "", stderr: message, ...(timedOut ? { timedOut: true } : {}) }
 }
 
+function cutSelectedRun(message: string): GitRunResult {
+  return { ...incompleteSelectedRun(message), failure: message }
+}
+
 /** A fail-closed, selected GitProcess adapter for Gate 4/5; every answer is bounded. */
 export function selectedCustodyAdapters(
   gitProcess: GitProcess,
@@ -559,14 +563,12 @@ export function selectedCustodyAdapters(
       streamFailure = `selected bounded Git query stream failed: ${String(error)}`
     }
     const outcome = await bounded.outcome
-    if (streamFailure !== undefined) return incompleteSelectedRun(streamFailure)
+    if (streamFailure !== undefined) return cutSelectedRun(streamFailure)
     if (Date.now() >= deadline) return incompleteSelectedRun("component custody proof deadline is exhausted", true)
-    if (outcome.timedOut || outcome.capped || outputExceeded) {
-      return incompleteSelectedRun(
-        outcome.timedOut
-          ? `selected Git query timed out: ${outcome.stderr}`
-          : `selected Git query exceeded its output cap: repository=${JSON.stringify(repo)} argv=${JSON.stringify(["git", "-C", repo, ...args])}: ${outcome.stderr}`,
-        outcome.timedOut,
+    if (outcome.timedOut) return incompleteSelectedRun(`selected Git query timed out: ${outcome.stderr}`, true)
+    if (outcome.capped || outputExceeded) {
+      return cutSelectedRun(
+        `selected Git query exceeded its output cap: repository=${JSON.stringify(repo)} argv=${JSON.stringify(["git", "-C", repo, ...args])}: ${outcome.stderr}`,
       )
     }
     if (outcome.code === 0 && outcome.stderr !== "") {

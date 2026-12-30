@@ -931,7 +931,8 @@ describe("retention custody scan — gate 5 (#27443(b))", () => {
   test.each([
     { killedBy: "the shared deadline", deadline: 50_000, reachableMs: 300_000, says: "shared proof deadline" },
     { killedBy: "its own walk bound", deadline: 900_000, reachableMs: 40_000, says: "exceeded the 40000 ms bound" },
-  ])("a ref walk killed by $killedBy names that limit", async ({ deadline, reachableMs, says }) => {
+    { killedBy: "nobody, past its bound", deadline: 900_000, reachableMs: 40_000, says: "exceeded the 40000 ms bound" },
+  ])("a ref walk killed by $killedBy names that limit", async ({ killedBy, deadline, reachableMs, says }) => {
     const store = repoWithCommit("git-super-custody-walk-limit-")
     const sidecarDir = tmp("git-super-custody-walk-limit-sidecars-")
     const component = await componentOf([store.head], sidecarDir)
@@ -946,6 +947,10 @@ describe("retention custody scan — gate 5 (#27443(b))", () => {
         if (!(args.includes("rev-list") && args.includes("--objects"))) return defaultGitStream(args, options)
         // The child runs until its (clamped) timeout and is killed there.
         clock += options?.timeoutMs ?? 0
+        if (killedBy.startsWith("nobody")) {
+          clock += 1
+          return defaultGitStream(args, options)
+        }
         return {
           lines: (async function* () {})(),
           outcome: Promise.resolve({ code: 1, bytes: 0, lines: 0, stderr: "", timedOut: true, capped: false }),
@@ -955,6 +960,27 @@ describe("retention custody scan — gate 5 (#27443(b))", () => {
     expect(scan.status).toBe("unknown")
     expect(scan.detail).toContain(says)
     if (says.startsWith("shared")) expect(scan.detail).not.toContain("300000 ms bound")
+  })
+
+  test.each([
+    { read: "for-each-ref", cut: { failure: "output cap" }, says: "output cap" },
+    { read: "cat-file", cut: { timedOut: true }, says: "ran into its time limit" },
+  ])("a cut $read is unknown, never a verdict about the store", async ({ read, cut, says }) => {
+    const store = repoWithCommit("git-super-custody-cut-read-")
+    const sidecarDir = tmp("git-super-custody-cut-read-sidecars-")
+    writeFileSync(join(store.root, "a.txt"), "only this tree pin keeps me\n")
+    git(store.root, ["add", "a.txt"])
+    const tree = git(store.root, ["write-tree"])
+    git(store.root, ["update-ref", `refs/git-super/pins/${tree}`, tree])
+    const component = await componentOf([tree], sidecarDir)
+    const scan = await scanCustody(store.root, [component], [join(store.root, ".git", "objects")], [], {
+      sidecarDir,
+      witnessPolicy: { targetBranch: "main" },
+      run: (args, options) =>
+        args.includes(read) ? { code: 1, stdout: "", stderr: "", ...cut } : defaultGitRun(args, options),
+    })
+    expect(scan.status, scan.detail).toBe("unknown")
+    expect(scan.detail).toContain(says)
   })
 
   test("a shallow witness graph is unknown even when its refs and fsck pass", async () => {
