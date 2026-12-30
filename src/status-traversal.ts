@@ -128,7 +128,7 @@ export async function driveAsync<T>(traversal: Traversal<T>, git: Pick<Git, "run
     const request = step.value
     try {
       const result = await git.run(request.cwd, request.args, true, request.timeoutMs ?? timeoutMs, {
-        ...(request.indexFile === undefined ? {} : { env: { GIT_INDEX_FILE: request.indexFile } }),
+        env: { LC_ALL: "C", ...(request.indexFile === undefined ? {} : { GIT_INDEX_FILE: request.indexFile }) },
         ...(request.stdin === undefined ? {} : { stdin: request.stdin }),
       })
       step = traversal.next({ status: result.code, stdout: result.stdout, stderr: result.stderr.trim() })

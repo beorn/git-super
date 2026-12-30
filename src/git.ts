@@ -197,6 +197,8 @@ export function withGitDeadline<T>(boundMs: number, run: () => T): T {
 
 export function tryGit(cwd: string, args: readonly string[], indexFile?: string, input?: string): GitResult {
   const env = cleanGitRepositoryEnvironment()
+  // Callers read Git's own words in places, so it must not translate them.
+  env.LC_ALL = "C"
   if (indexFile !== undefined) env.GIT_INDEX_FILE = indexFile
   const store = executionEnvironment.getStore()
   const deadline = store?.deadline

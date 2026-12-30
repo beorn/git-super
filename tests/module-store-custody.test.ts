@@ -197,10 +197,12 @@ describe("slot module store custody", () => {
     git(slot.child, "branch", "-q", "-D", "side")
     dropAlphaFromHead(slot.linked)
     const local = createLocalGitProcess()
+    const languages = new Set<string | undefined>()
     const guarded = createGitWorktreeStore({
       repo: slot.fixture.product,
       gitProcess: {
         async run(request) {
+          if (request.args.includes(store)) languages.add(request.env?.LC_ALL)
           const asksHead =
             request.args.includes(store) && request.args.at(-2) === "--quiet" && request.args.at(-1) === "HEAD"
           return asksHead ? { code: 128, stdout: "", stderr: "fatal: no answer" } : local.run(request)
@@ -208,6 +210,7 @@ describe("slot module store custody", () => {
       },
     })
     await expect(guarded.remove(slot.linked)).rejects.toThrow("has an unreadable HEAD (fatal: no answer)")
+    expect([...languages]).toEqual(["C"])
     git(slot.linked, "--git-dir", store, "symbolic-ref", "HEAD", "refs/heads/nothing-yet")
     expect(moduleStoreValue(store).valueCommits).toBe(0)
     writeFileSync(join(store, "refs/heads/nothing-yet"), "")
