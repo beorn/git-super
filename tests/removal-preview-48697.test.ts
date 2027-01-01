@@ -158,7 +158,7 @@ const STAYS: readonly [string, (places: Places) => void, RegExp][] = [
     (at) => {
       const pin = git(join(at.env, "alpha"), "rev-parse", "HEAD")
       interrupted(at)
-      git(join(at.env, "alpha"), "update-ref", "refs/heads/feature", pin)
+      git(join(at.env, "alpha"), "-c", "core.logAllRefUpdates=false", "update-ref", "refs/heads/feature", pin)
     },
     /it holds refs\/heads\/feature in its own store/u,
   ],
