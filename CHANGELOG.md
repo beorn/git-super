@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `worktree remove --dry-run` takes no writer lock and repairs no Git setting: it only reads, as documented.
 - Removing a worktree stops, and keeps it, when the HEAD or a branch of one of its component stores can't be read.
 
 ## 0.12.3 — 2026-12-28

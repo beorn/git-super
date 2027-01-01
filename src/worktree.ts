@@ -2266,9 +2266,9 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
       let compaction: CompactionResult | undefined
       let children: Awaited<ReturnType<typeof captureLinkedChildren>> = []
       let custodyRefusal: ComponentCustodyRefusal | undefined
-      const mutationDirectory = await mutationLock()
       const holder = removeOptions.operation ?? `worktree remove ${path}`
-      let mutationLease: WriterLock | undefined = await acquireMutationLock(mutationDirectory, holder)
+      const leaseMutation = async () => acquireMutationLock(await mutationLock(), holder)
+      let mutationLease: WriterLock | undefined = removeOptions.dryRun === true ? undefined : await leaseMutation()
       const phaseOrigin = Date.now()
       let heldFrom = phaseOrigin
       const phases: Record<string, number> = {}
@@ -2492,7 +2492,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
         try {
           writerLeases = acquireRemovalWriterLeases(gitDir, undefined, {
             ...(initialCensus === undefined ? {} : { additionalGitDirs: initialCensus.externalOwners }),
-            skip: [join(mutationDirectory, "writer.lock")],
+            skip: [join(await mutationLock(), "writer.lock")],
           })
         } catch (error) {
           if (removeOptions.componentCustody !== undefined) {
@@ -2720,7 +2720,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                   }
                 }
                 if (custodyRefusal === undefined && retention !== undefined) {
-                  mutationLease = await acquireMutationLock(mutationDirectory, holder)
+                  mutationLease = await leaseMutation()
                   heldFrom = Date.now()
                   const preparationStarted = Date.now()
                   preparedRetention = await prepareWorktreeModulesRetention(
@@ -2752,7 +2752,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
                 markPhase("unlockedProof", proofStarted)
                 let postFreshness: ComputedCustodyFreshness | undefined
                 if (custodyRefusal?.status !== "unknown") {
-                  mutationLease = await acquireMutationLock(mutationDirectory, holder)
+                  mutationLease = await leaseMutation()
                   heldFrom = Date.now()
                   const mutationCensus = await buildComponentCensus({
                     git,
@@ -2946,7 +2946,7 @@ export function createGitWorktreeStore(options: GitWorktreeStoreOptions) {
             } finally {
               markPhase("unlockedProof", proofStarted)
             }
-            mutationLease = await acquireMutationLock(mutationDirectory, holder)
+            mutationLease = await leaseMutation()
             heldFrom = Date.now()
           }
           // Shared mutation must never proceed without reacquiring the root writer after custody proof.

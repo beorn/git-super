@@ -6,7 +6,7 @@
  * @reach fs-walk <fixture-only: mkdtemp Git repositories and one local bare remote the test owns>
  * @testonly none
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { rm } from "node:fs/promises"
 import { join } from "node:path"
@@ -146,18 +146,33 @@ describe("worktree remove --retain makes no network access when the route is loc
     }
   })
 
-  it("a dry run runs no fetch or ls-remote and removes nothing", async () => {
+  it("a dry run runs no fetch or ls-remote, removes nothing and leaves every Git file as it was", async () => {
     const root = mkdtempSync(join(canonicalTmpdir(), "git-super-40856-dry-run-"))
     try {
       const { repo } = repoWithRemote(root)
       const linked = join(root, "env")
       git(repo, "worktree", "add", "-q", "-b", "dev", linked, "main")
       const { env, calls } = recordingGitEnv(root)
-      const store = createLocalGitWorktreeStore({ repo, env })
-      await store.remove(linked, {
-        dryRun: true,
-        retention: { root: retainRoot(root), report: () => undefined },
-      })
+      const retention = { root: retainRoot(root), report: () => undefined }
+      const gitFiles = () =>
+        Object.fromEntries(
+          readdirSync(join(repo, ".git"), { recursive: true, withFileTypes: true })
+            .filter((entry) => entry.isFile())
+            .map((entry) => join(entry.parentPath, entry.name))
+            .map((file) => [file, readFileSync(file).toString("base64")]),
+        )
+      const before = gitFiles()
+      await createLocalGitWorktreeStore({ repo, env }).remove(linked, { dryRun: true, retention })
+      expect(gitFiles()).toEqual(before)
+
+      git(repo, "config", "extensions.worktreeConfig", "true")
+      git(repo, "config", "core.bare", "true")
+      const bare = gitFiles()
+      const refused = createLocalGitWorktreeStore({ repo, env }).remove(linked, { dryRun: true, retention })
+      await expect(refused).rejects.toThrow(/work tree/u)
+      expect(gitFiles()).toEqual(bare)
+      git(repo, "config", "--unset", "core.bare")
+
       expect(transportCalls(calls())).toEqual([])
       expect(existsSync(linked)).toBe(true)
       expect(git(repo, "worktree", "list", "--porcelain")).toContain(linked)
